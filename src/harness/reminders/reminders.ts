@@ -72,26 +72,15 @@ export function renderSkillsReminder(skills: readonly SkillListingEntry[]): stri
 }
 
 // Reminder renders own the `<system-reminder>` envelope; this is the one
-// inverse for consumers that re-wrap or deliver the content bare.
-export function renderUserContextInner(
-  vars: { currentDate?: string; memory?: string } = {},
-): string {
-  const memory = vars.memory ?? "";
-  const memorySection = memory.length === 0 ? "" : `${memory}\n`;
-  const currentDate = vars.currentDate ?? "";
-  const currentDateSection =
-    currentDate.length === 0 ? "" : `# currentDate\nToday's date is ${currentDate}.\n`;
-  return `${memorySection}${currentDateSection}`;
+// inverse for consumers that re-wrap or deliver the content bare. The memory
+// section carries its own `# otherside` heading; git status is keyed here.
+export function renderUserContextInner(vars: { memory?: string; gitStatus?: string } = {}): string {
+  const entries: string[] = [];
+  if (vars.memory) entries.push(vars.memory.trimEnd());
+  if (vars.gitStatus) entries.push(`# gitStatus\n${vars.gitStatus}`);
+  return entries.join("\n");
 }
 
-export function renderDeferredToolsReminder(
-  baseNames: readonly string[],
-  exclude: ReadonlySet<string> = new Set(),
-  extraNames: string[] = [],
-): string {
-  const names = [
-    ...baseNames.filter((name) => !exclude.has(name)),
-    ...extraNames.filter((name) => !exclude.has(name)).sort((a, b) => a.localeCompare(b)),
-  ];
-  return `<system-reminder>\nThe following deferred tools are now available via ToolSearch. Their schemas are NOT loaded — calling them directly will fail with InputValidationError. Use ToolSearch with query "select:<name>[,<name>...]" to load tool schemas before calling them:\n${names.join("\n")}\n</system-reminder>`;
+export function renderCurrentDateReminder(date: string): string {
+  return `<system-reminder>\nToday's date is ${date}.\n</system-reminder>`;
 }

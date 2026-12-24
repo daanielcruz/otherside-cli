@@ -1,10 +1,11 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createWorktree, type Worktree } from "@/engine/background/subagents/worktree.ts";
 import { getTrackedCwd, setTrackedCwd } from "@/kernel/std/state/cwd-state.ts";
+import { removeScratch } from "@/kernel/std/testing/remove-scratch.ts";
 import type { ToolCall, ToolResult } from "@/kernel/std/types/message.ts";
 import type { RequestContext } from "@/kernel/std/types/request.ts";
 import { disposeShellStreams, SHELLS } from "../background.ts";
@@ -115,7 +116,7 @@ describe("Agent worktree Bash execution", () => {
       if (shell) disposeShellStreams(shell);
       SHELLS.delete(id);
     }
-    rmSync(sourceRoot, { recursive: true, force: true });
+    removeScratch(sourceRoot);
   });
 
   test("uses ctx.cwd for foreground, explicit background, and promoted shell effects", async () => {

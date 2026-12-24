@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import type { Provider } from "@/engine/contract/types.ts";
@@ -26,6 +26,7 @@ import {
 import { sessionRecordsToMessages } from "@/engine/session/transcript/to-messages.ts";
 import { assembleProviderTurn } from "@/engine/translator/index.ts";
 import { makeQueue } from "@/harness/composer/queue.ts";
+import { removeScratch } from "@/kernel/std/testing/remove-scratch.ts";
 import type { AgentEvent, ProviderEvent } from "@/kernel/std/types/events.ts";
 
 registerAllProviders();
@@ -62,7 +63,7 @@ afterEach(() => {
   clearLastUsage();
   restoreEnv("OTHERSIDE_CONFIG_DIR", savedConfigDir);
   restoreEnv("OTHERSIDE_TOOL_RESULTS_DIR", savedToolResultsDir);
-  rmSync(base, { recursive: true, force: true });
+  removeScratch(base);
 });
 
 describe("auto compact failure state", () => {
@@ -390,10 +391,6 @@ describe("auto compact failure state", () => {
   it("rolls back the complete auto compact plan when its boundary cannot append", async () => {
     const bodies: unknown[] = [];
     const { deps, session, injections } = makeDeps("auto-append-reject");
-    let nestedMemoryClears = 0;
-    deps.clearNestedMemory = () => {
-      nestedMemoryClears += 1;
-    };
     session.toolOutputArchive = {
       observedCallIds: new Set(["existing-call"]),
       notices: new Map([["existing-call", "existing replacement"]]),
@@ -415,7 +412,6 @@ describe("auto compact failure state", () => {
     expect(events.find((event) => event.kind === "compact_done")?.mode).toBe("failed");
     expect(events.some((event) => event.kind === "retry_status")).toBe(false);
     expect(bodies).toHaveLength(1);
-    expect(nestedMemoryClears).toBe(0);
     expect(compactSnapshot(session, injections.peek(), deps.state)).toEqual(before);
     expect(serializedBoundaryCount(session.records, session)).toBe(0);
   });
@@ -434,10 +430,6 @@ describe("auto compact failure state", () => {
     deps.state.rapidRefillCount = 2;
     deps.state.turnsSinceLast = 4;
     deps.state.lastAutoCompactAttemptTurnId = "prior-turn";
-    let nestedMemoryClears = 0;
-    deps.clearNestedMemory = () => {
-      nestedMemoryClears += 1;
-    };
     session.toolOutputArchive = {
       observedCallIds: new Set(["existing-call"]),
       notices: new Map([["existing-call", "existing replacement"]]),
@@ -462,7 +454,6 @@ describe("auto compact failure state", () => {
     expect(bodies).toHaveLength(1);
     expect(providerSuccesses).toBe(0);
     expect(outcomes).toEqual([]);
-    expect(nestedMemoryClears).toBe(0);
     expect(compactSnapshot(session, injections.peek(), deps.state)).toEqual(before);
     expect(serializedBoundaryCount(session.records, session)).toBe(0);
   });
@@ -493,7 +484,7 @@ function makeDeps(turnId: string): {
           effort: "high",
           fastMode: false,
           permissionMode: "default",
-          orchestrationMode: "disabled",
+          multiProvider: false,
           ultracode: false,
         }),
         dispatch: () => {},

@@ -1,26 +1,43 @@
-import { authUnavailableReason, currentUserId, forceRefreshAuth, loadFreshAuth } from "./auth.ts";
+import {
+  authUnavailableReason,
+  currentUserId,
+  decodeUserId,
+  forceRefreshAuth,
+  loadAuth,
+  loadFreshAuth,
+} from "./auth.ts";
 import { CortexApiError, cortexFetch } from "./cortex.ts";
 import type { SessionWrap } from "./e2ee.ts";
 
 export class RemoteApiError extends Error {
   readonly code: string;
   readonly requestId: string;
-  constructor(code: string, message: string, requestId: string) {
+  readonly httpStatus: number;
+  readonly retryAfterMs: number | undefined;
+  constructor(
+    code: string,
+    message: string,
+    requestId: string,
+    httpStatus = 0,
+    retryAfterMs?: number,
+  ) {
     super(message);
     this.name = "RemoteApiError";
     this.code = code;
     this.requestId = requestId;
+    this.httpStatus = httpStatus;
+    this.retryAfterMs = retryAfterMs;
   }
 }
 
 function authUnavailableError(): RemoteApiError {
   switch (authUnavailableReason()) {
     case "signed_out":
-      return new RemoteApiError("unauthorized", "CLI is not paired — run /remote pair", "");
+      return new RemoteApiError("unauthorized", "CLI is not linked — run /remote to link it", "");
     case "rejected":
       return new RemoteApiError(
         "unauthorized",
-        "sign-in expired — run /remote pair to sign in again",
+        "sign-in expired — run /remote to sign in again",
         "",
       );
     case "refresh_pending":
@@ -32,19 +49,29 @@ function authUnavailableError(): RemoteApiError {
 export async function withAccessToken<T>(
   run: (accessToken: string) => Promise<T>,
   rejectedAccessToken?: string,
+  userId = currentUserId(),
 ): Promise<T> {
   const auth = rejectedAccessToken
     ? await forceRefreshAuth(rejectedAccessToken)
     : await loadFreshAuth();
   if (!auth) throw authUnavailableError();
+  if (decodeUserId(auth.accessToken) !== userId) {
+    throw new RemoteApiError("account_changed", "the signed-in account changed", "");
+  }
   try {
     return await run(auth.accessToken);
   } catch (err) {
     if (!(err instanceof CortexApiError)) throw err;
     if (err.code === "unauthorized" && !rejectedAccessToken) {
-      return withAccessToken(run, auth.accessToken);
+      return withAccessToken(run, auth.accessToken, userId);
     }
-    throw new RemoteApiError(err.code, err.message, err.requestId);
+    throw new RemoteApiError(
+      err.code,
+      err.message,
+      err.requestId,
+      err.httpStatus,
+      err.retryAfterMs,
+    );
   }
 }
 
@@ -86,6 +113,7 @@ export interface SessionEventPageOptions {
 export function listSessionEvents(
   sessionId: string,
   options: SessionEventPageOptions = {},
+  userId = currentUserId(),
 ): Promise<SessionEventRow[]> {
   const query = new URLSearchParams();
   query.set("limit", String(options.limit ?? 50));
@@ -93,13 +121,16 @@ export function listSessionEvents(
     query.set("after_ts", options.after.ts);
     query.set("after_id", options.after.id);
   }
-  return withAccessToken((accessToken) =>
-    cortexFetch<SessionEventRow[]>(`/v1/sessions/${sessionId}/events?${query.toString()}`, {
-      method: "GET",
-      token: accessToken,
-      client: "cli",
-      signal: AbortSignal.timeout(SESSION_EVENTS_TIMEOUT_MS),
-    }),
+  return withAccessToken(
+    (accessToken) =>
+      cortexFetch<SessionEventRow[]>(`/v1/sessions/${sessionId}/events?${query.toString()}`, {
+        method: "GET",
+        token: accessToken,
+        client: "cli",
+        timeoutMs: SESSION_EVENTS_TIMEOUT_MS,
+      }),
+    undefined,
+    userId,
   );
 }
 
@@ -115,49 +146,48 @@ export interface RegisterEnvironmentResult {
   created: boolean;
 }
 
-const REGISTER_ENVIRONMENT_DEDUPE_MS = 5 * 60 * 1000;
-
-interface RegisterDedupeEntry {
-  expiresAt: number;
-  promise: Promise<RegisterEnvironmentResult>;
-}
-
-const registerEnvironmentDedupeCache = new Map<string, RegisterDedupeEntry>();
+// Share concurrent registrations, not completed results bound to an ended sign-in.
+const registerEnvironmentDedupeCache = new Map<string, Promise<RegisterEnvironmentResult>>();
 
 function registerDedupeKey(input: RegisterEnvironmentInput): string {
-  return `${currentUserId() ?? ""}|${input.id ?? ""}|${input.kind ?? "cli"}|${input.fingerprint_hash}|${input.device_label}`;
+  return JSON.stringify([loadAuth(), input]);
 }
 
 export function registerEnvironment(
   input: RegisterEnvironmentInput,
 ): Promise<RegisterEnvironmentResult> {
   const key = registerDedupeKey(input);
-  const now = Date.now();
   const cached = registerEnvironmentDedupeCache.get(key);
-  if (cached && cached.expiresAt > now) {
-    return cached.promise;
-  }
-  const promise = callCortex<{ id?: string; environment_id?: string; created?: boolean }>(
-    "/v1/environments",
-    {
-      id: input.id,
-      device_label: input.device_label,
-      fingerprint_hash: input.fingerprint_hash,
-      kind: input.kind ?? "cli",
-    },
-  )
+  if (cached) return cached;
+  const userId = currentUserId();
+  const promise = withAccessToken((accessToken) => {
+    if (!userId || decodeUserId(accessToken) !== userId || currentUserId() !== userId) {
+      throw new RemoteApiError(
+        "account_changed",
+        "Account changed during registration — retry",
+        "",
+      );
+    }
+    return cortexFetch<{ id?: string; environment_id?: string; created?: boolean }>(
+      "/v1/environments",
+      {
+        method: "POST",
+        token: accessToken,
+        body: { ...input, kind: input.kind ?? "cli" },
+        idempotencyKey: crypto.randomUUID(),
+        client: "cli",
+      },
+    );
+  })
     .then((data) => ({
       environment_id: data.environment_id ?? data.id ?? input.id ?? "",
       created: data.created ?? true,
     }))
-    .catch((err) => {
-      registerEnvironmentDedupeCache.delete(key);
-      throw err;
+    .finally(() => {
+      if (registerEnvironmentDedupeCache.get(key) === promise)
+        registerEnvironmentDedupeCache.delete(key);
     });
-  registerEnvironmentDedupeCache.set(key, {
-    expiresAt: now + REGISTER_ENVIRONMENT_DEDUPE_MS,
-    promise,
-  });
+  registerEnvironmentDedupeCache.set(key, promise);
   return promise;
 }
 

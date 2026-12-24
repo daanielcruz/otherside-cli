@@ -1,20 +1,21 @@
 import { basename } from "node:path";
-import { userFacingToolName } from "@/engine/tools/tool-label.ts";
 import {
   type PendingPermission,
   type PermissionResult,
   PermissionResults,
 } from "@/kernel/channels/permission.ts";
+import { READ_PATH_TOOLS } from "@/kernel/permissions/path-rules.ts";
 import { parseRuleValueText } from "@/kernel/permissions/types.ts";
 import { homeShortened } from "@/kernel/std/fs/paths.ts";
 import { sharedGraphemeSegmenter } from "@/kernel/std/intl.ts";
+import { findSecrets } from "@/kernel/std/secrets/index.ts";
+import { PERMISSION_MODE_DISPLAY } from "@/kernel/std/types/permission-mode.ts";
 import { stringWidth } from "@/terminal-runtime/text/cell-width.js";
 import { displayNameFor } from "@/ui/transcript/tool-render/args.ts";
 
 export type PermissionOptionKind =
   | "allow"
   | "allow_session"
-  | "allow_session_tool"
   | "allow_session_edits"
   | "allow_always"
   | "deny";
@@ -50,7 +51,6 @@ export interface PermissionOptionsInput {
     | "cwd"
   > &
     Partial<Pick<PendingPermission, "input">>;
-  isDesign: boolean;
   mcp: { label: string; cwd: string } | null;
   /** Cells a grant that names the working directory may take on its one row. */
   grantLabelWidth: number;
@@ -60,42 +60,17 @@ type UnnumberedRow = Omit<PermissionOptionRow, "key">;
 
 const EDIT_TOOLS = new Set(["Edit", "MultiEdit", "Write", "NotebookEdit"]);
 
-/** How the session's accept-edits mode is named where an approval switches to it. */
-const ACCEPT_EDITS_MODE = "accept edits (auto-approve file edits and common file commands)";
-
 export function buildGenericOptions({
   pending,
-  isDesign,
   mcp,
   grantLabelWidth,
 }: PermissionOptionsInput): PermissionOptionRow[] {
-  const rows = isDesign
-    ? designRows(pending)
-    : [
-        plainRow("allow", "Yes"),
-        ...approvalRows(pending, mcp, grantLabelWidth),
-        denyRow(pending.toolName),
-      ];
+  const rows = [
+    plainRow("allow", "Yes"),
+    ...approvalRows(pending, mcp, grantLabelWidth),
+    denyRow(pending.toolName),
+  ];
   return rows.map((row, index) => ({ key: String(index + 1), ...row }));
-}
-
-function designRows(pending: PermissionOptionsInput["pending"]): UnnumberedRow[] {
-  const { rule, toolName } = pending;
-  const rows = [plainRow("allow", "Allow once (this turn)")];
-  if (rule) {
-    rows.push(plainRow("allow_session", "Allow for this design session"));
-    if (pending.readOnly) {
-      rows.push(
-        plainRow(
-          "allow_session_tool",
-          `Allow all ${userFacingToolName(toolName)} for this design session`,
-        ),
-      );
-    }
-    rows.push(plainRow("allow_always", `Always allow (persist for ${ruleDisplay(rule)})`));
-  }
-  rows.push(plainRow("deny", "Deny"));
-  return rows;
 }
 
 /** The rows between "Yes" and "No": what a lasting or session-wide approval opens. */
@@ -105,9 +80,10 @@ function approvalRows(
   grantLabelWidth: number,
 ): UnnumberedRow[] {
   if (EDIT_TOOLS.has(pending.toolName)) return [sessionEditsRow(pending.editDirectory)];
-  if (pending.toolName === "Read") return readRows(pending);
+  if (READ_PATH_TOOLS.has(pending.toolName)) return readRows(pending);
   if (pending.toolName === "Bash") return commandRows(pending);
   if (pending.toolName === "WebFetch") return fetchRows(pending.rule);
+  if (pending.toolName === "ComputerUse") return [];
   return toolRows(pending, mcp, grantLabelWidth);
 }
 
@@ -121,7 +97,7 @@ function sessionEditsRow(editDirectory: string | null | undefined): UnnumberedRo
   }
   return styledRow("allow_session_edits", [
     { text: "Yes, and switch to " },
-    { text: ACCEPT_EDITS_MODE, bold: true },
+    { text: PERMISSION_MODE_DISPLAY["accept-edits"].phrase, bold: true },
     { text: " for this session " },
     { text: "(shift+tab)", bold: true },
   ]);
@@ -149,9 +125,13 @@ function readRows(pending: PermissionOptionsInput["pending"]): UnnumberedRow[] {
 function commandRows(pending: PermissionOptionsInput["pending"]): UnnumberedRow[] {
   const rows: UnnumberedRow[] = [];
   const { rule } = pending;
-  if (rule !== null && pending.readOnly) {
+  // A command carrying a credential is approved for this session only: a lasting rule
+  // would write the credential into the settings file.
+  const carriesCredential = rule !== null && findSecrets(rule).length > 0;
+  if (rule !== null && (pending.readOnly || carriesCredential)) {
     rows.push(plainRow("allow_session", "Yes, during this session"));
   }
+  if (carriesCredential) return rows;
   if (rule !== null) {
     rows.push(plainRow("allow_always", `Yes, and don't ask again for: ${bashRuleContentOf(rule)}`));
     return rows;
@@ -323,9 +303,6 @@ export function resultFor(
   }
   if (kind === "allow_session" && (rule !== null || suggestions !== undefined)) {
     return withFeedback(PermissionResults.allowSession(rule, suggestions), feedback);
-  }
-  if (kind === "allow_session_tool" && toolName) {
-    return withFeedback(PermissionResults.allowSession(toolName), feedback);
   }
   if (kind === "allow_session_edits") {
     const result =

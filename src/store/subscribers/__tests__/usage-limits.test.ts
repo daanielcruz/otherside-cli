@@ -17,6 +17,8 @@ mock.module("@/store/app-store/right-region-notices.ts", () => ({
   },
 }));
 
+import { closeSessionSignIns, openSessionSignIns } from "@/engine/accounts/session-sign-in.ts";
+import { setTaskOutputSession } from "@/engine/background/tasks/output-files.ts";
 import {
   clearRoutingUsage,
   clearUsageLimits,
@@ -53,6 +55,8 @@ describe("usage-limits subscriber (show-once-per-text passive warning)", () => {
   afterEach(() => {
     stop?.();
     stop = null;
+    closeSessionSignIns("usage-limits-signin-session");
+    setTaskOutputSession({ sessionId: "", cwd: process.cwd() });
     submitQuotaWarningCalls.length = 0;
     clearQuotaWarningCalls = 0;
     setProviderAllocationsSource(null);
@@ -115,5 +119,25 @@ describe("usage-limits subscriber (show-once-per-text passive warning)", () => {
     applyScopedQuotaWarnings("anthropic", [warningScope(72)]);
     expect(submitQuotaWarningCalls).toHaveLength(3);
     expect(submitQuotaWarningCalls[2]?.message).toBe("[Anthropic] 72% Session · resets unknown");
+  });
+
+  it("suppresses the standard sign-in warning on an extra sign-in and surfaces it on switch to standard", () => {
+    const sessionId = "usage-limits-signin-session";
+    setTaskOutputSession({ sessionId, cwd: process.cwd() });
+    openSessionSignIns(sessionId, { anthropic: "x2" });
+    applyScopedQuotaWarnings("anthropic", [warningScope(100, "seven_day_fable")]);
+
+    stop = startUsageLimitsSubscriber(anthropicOnlyBroker());
+    expect(submitQuotaWarningCalls).toHaveLength(0);
+
+    // Switching the session to the standard sign-in surfaces the warning immediately.
+    openSessionSignIns(sessionId, {});
+    expect(submitQuotaWarningCalls).toHaveLength(1);
+    expect(submitQuotaWarningCalls[0]?.message).toContain("[Anthropic]");
+
+    // Switching back to the extra sign-in clears the warning at once.
+    const clearsBefore = clearQuotaWarningCalls;
+    openSessionSignIns(sessionId, { anthropic: "x2" });
+    expect(clearQuotaWarningCalls).toBeGreaterThan(clearsBefore);
   });
 });

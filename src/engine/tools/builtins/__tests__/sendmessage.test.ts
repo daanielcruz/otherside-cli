@@ -6,6 +6,13 @@ import {
   registerMainAgent,
 } from "@/engine/agents/inbox.ts";
 import * as realLifecycle from "@/engine/background/subagents/lifecycle.ts";
+import {
+  clear as clearBackgroundTasks,
+  completeTask,
+  removeTask,
+  startTask,
+} from "@/engine/background/tasks/background.ts";
+import { validateToolInput } from "@/engine/tools/_infra/validate.ts";
 import type { RequestContext } from "@/kernel/std/types/request.ts";
 import { SendMessage } from "../sendmessage.ts";
 
@@ -175,6 +182,122 @@ describe("SendMessage tool", () => {
     expect(msg?.from).toBe("fork-sender-2");
   });
 
+  test("keeps a main-directed message inside the sender's conversation", async () => {
+    const received: string[] = [];
+    registerMainAgent("new-session", (message) => received.push(message.message));
+    const ctx = {
+      sessionId: "old-session",
+      agentId: "old-worker",
+    } as RequestContext;
+
+    const result = await SendMessage.run(
+      { id: "old-main-message", name: "SendMessage", input: { to: "main", message: "old result" } },
+      ctx,
+    );
+
+    expect(JSON.parse(String(result.content)).delivered).toBe(false);
+    expect(received).toEqual([]);
+  });
+
+  test("refuses parent from the main conversation", async () => {
+    const result = await SendMessage.run(
+      { id: "no-parent", name: "SendMessage", input: { to: "parent", message: "hello" } },
+      { sessionId: "session-main" } as RequestContext,
+    );
+    expect(result.is_error).toBe(true);
+    expect(String(result.content)).toContain("main conversation — it has no parent");
+    expect(resumeForkWithMessageMock).not.toHaveBeenCalled();
+  });
+
+  test.each([
+    ["top-level", "child", undefined, "session-main"],
+    ["nested", "grandchild", "child", "child"],
+    ["two levels nested", "great-grandchild", "grandchild", "grandchild"],
+  ])("routes parent to the immediate spawner: %s", async (_label, agentId, parentAgentOwnerId, target) => {
+    registerMainAgent("session-main");
+    registerAgent("child");
+    registerAgent("grandchild");
+    const result = await SendMessage.run(
+      {
+        id: "parent-message",
+        name: "SendMessage",
+        input: { to: "parent", message: "progress", reply_to: "original" },
+      },
+      { sessionId: "session-main", agentId, parentAgentOwnerId } as RequestContext,
+    );
+    expect(JSON.parse(String(result.content))).toMatchObject({ delivered: true, to: target });
+    expect(dequeue(target!)).toMatchObject({
+      from: agentId,
+      message: "progress",
+      replyTo: "original",
+    });
+    expect(resumeForkWithMessageMock).not.toHaveBeenCalled();
+  });
+
+  describe("to the parent of a nested agent", () => {
+    afterEach(() => {
+      clearBackgroundTasks();
+    });
+
+    function parentTask(): string {
+      return startTask({
+        parentToolCallId: "main-agent-call",
+        agentName: "coordinator",
+        sessionId: "session-main",
+        isBackgrounded: true,
+      }).id;
+    }
+
+    async function sendToParent(parentAgentOwnerId: string): Promise<unknown> {
+      registerMainAgent("session-main");
+      const result = await SendMessage.run(
+        { id: "to-parent", name: "SendMessage", input: { to: "parent", message: "progress" } },
+        { sessionId: "session-main", agentId: "helper", parentAgentOwnerId } as RequestContext,
+      );
+      return JSON.parse(String(result.content));
+    }
+
+    test("goes to the parent while its run is running", async () => {
+      const parentId = parentTask();
+      await sendToParent(parentId);
+      expect(resumeForkWithMessageMock.mock.calls[0]?.[0]).toBe(parentId);
+      expect(dequeue("session-main")).toBeNull();
+    });
+
+    test("goes to main once the parent's run has ended, without reopening it", async () => {
+      const parentId = parentTask();
+      completeTask(parentId, { content: "<answer>", isError: false });
+      expect(await sendToParent(parentId)).toMatchObject({ delivered: true, to: "session-main" });
+      expect(resumeForkWithMessageMock).not.toHaveBeenCalled();
+    });
+
+    test("goes to main once the parent's record left memory with no run open", async () => {
+      const parentId = parentTask();
+      completeTask(parentId, { content: "<answer>", isError: false });
+      removeTask(parentId);
+      expect(await sendToParent(parentId)).toMatchObject({ delivered: true, to: "session-main" });
+      expect(resumeForkWithMessageMock).not.toHaveBeenCalled();
+    });
+  });
+
+  test("main remains the root when the caller is nested", async () => {
+    registerMainAgent("session-main");
+    registerAgent("coordinator");
+    const result = await SendMessage.run(
+      { id: "root-message", name: "SendMessage", input: { to: "main", message: "root only" } },
+      {
+        sessionId: "session-main",
+        agentId: "helper",
+        parentAgentOwnerId: "coordinator",
+      } as RequestContext,
+    );
+    expect(JSON.parse(String(result.content))).toMatchObject({
+      delivered: true,
+      to: "session-main",
+    });
+    expect(dequeue("coordinator")).toBeNull();
+  });
+
   test("a routing pair skips the inbox fast path and rides the resume call", async () => {
     const ctx: RequestContext = {
       sessionId: "session-main",
@@ -192,7 +315,7 @@ describe("SendMessage tool", () => {
         input: {
           to: "fork-routed",
           message: "switch and continue",
-          routing: { provider: "codex", model: "gpt-5.6-terra" },
+          routing: { provider: "codex", model: "gpt-6.1-terra" },
         },
       },
       ctx,
@@ -202,7 +325,7 @@ describe("SendMessage tool", () => {
     expect(resumeForkWithMessageMock).toHaveBeenCalledTimes(1);
     expect(resumeForkWithMessageMock.mock.calls[0]?.[3]).toEqual({
       provider: "codex",
-      model: "gpt-5.6-terra",
+      model: "gpt-6.1-terra",
     });
     // The inbox was never used, so nothing is sitting in the target's queue.
     expect(dequeue("fork-routed")).toBeNull();
@@ -215,7 +338,7 @@ describe("SendMessage tool", () => {
     } as unknown as RequestContext;
     registerAgent("fork-noop");
     const warning =
-      "routing ignored: agent fork-noop already runs codex/gpt-5.6-terra. Omit `routing` unless the agent must move to a different provider/model.";
+      "routing ignored: agent fork-noop already runs codex/gpt-6.1-terra. Omit `routing` unless the agent must move to a different provider/model.";
     resumeForkWithMessageMock.mockImplementationOnce(() =>
       Promise.resolve({ delivered: true, agentId: "fork-noop", resumed: false, warning }),
     );
@@ -227,7 +350,7 @@ describe("SendMessage tool", () => {
         input: {
           to: "fork-noop",
           message: "keep going",
-          routing: { provider: "codex", model: "gpt-5.6-terra" },
+          routing: { provider: "codex", model: "gpt-6.1-terra" },
         },
       },
       ctx,
@@ -249,7 +372,7 @@ describe("SendMessage tool", () => {
       {
         id: "call-partial",
         name: "SendMessage",
-        input: { to: "fork-partial", message: "hi", routing: { model: "gpt-5.6-terra" } },
+        input: { to: "fork-partial", message: "hi", routing: { model: "gpt-6.1-terra" } },
       },
       ctx,
     );
@@ -258,5 +381,34 @@ describe("SendMessage tool", () => {
     expect(String(result.content)).toContain("{provider, model} pair");
     expect(resumeForkWithMessageMock).toHaveBeenCalledTimes(0);
     expect(dequeue("fork-partial")).toBeNull();
+  });
+
+  test("accepts a summary label, as the agent launch receipt asks for", () => {
+    const issues = validateToolInput(SendMessage.schema.inputSchema, {
+      to: "fork-1",
+      summary: "Use the mcp add command",
+      message: "hi",
+    });
+    expect(issues).toEqual([]);
+  });
+
+  test("keeps the summary out of the delivered message", async () => {
+    const ctx: RequestContext = {
+      sessionId: "session-main",
+      agentId: undefined,
+    } as unknown as RequestContext;
+    registerAgent("fork-labeled");
+
+    const result = await SendMessage.run(
+      {
+        id: "call-labeled",
+        name: "SendMessage",
+        input: { to: "fork-labeled", summary: "Label only", message: "the body" },
+      },
+      ctx,
+    );
+
+    expect(result.is_error).toBeUndefined();
+    expect(dequeue("fork-labeled")?.message).toBe("the body");
   });
 });

@@ -1,4 +1,5 @@
 import { truncateEllipsis } from "@/kernel/std/text/text.ts";
+import truncateAnsiString from "@/terminal-runtime/text/ansi-slice.js";
 import { stringWidth } from "@/terminal-runtime/text/cell-width.js";
 import { renderTextWithStyles } from "@/terminal-runtime/text/color-codes.js";
 import { panelRuleSegment } from "@/ui/chrome/string-view-panel.ts";
@@ -108,7 +109,10 @@ function interiorRow(left: SplitPaneColumn, right: SplitPaneColumn, row: number)
 function paneCell(column: SplitPaneColumn, row: number): string {
   const content = column.rows[row] ?? "";
   const room = column.width;
-  const fitted = stringWidth(content) > room ? truncateEllipsis(content, room) : content;
+  const fitted =
+    stringWidth(content) > room
+      ? `${truncateAnsiString(content, 0, Math.max(0, room - 1))}…`
+      : content;
   const filler = " ".repeat(Math.max(0, room - stringWidth(fitted)));
   return " ".repeat(PANE_PAD) + fitted + filler + " ".repeat(PANE_PAD);
 }

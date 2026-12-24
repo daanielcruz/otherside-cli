@@ -46,6 +46,11 @@ export function projectsRoot(): string {
 
 export const MAX_PERSISTED_TOOL_OUTPUT_BYTES = 64 * 1024 * 1024;
 
+/** Where helper executables the compiled cli carries are written to run. */
+export function nativeHelpersRoot(): string {
+  return join(configRoot(), "native");
+}
+
 export function imageCacheRoot(): string {
   return join(configRoot(), "image-cache");
 }
@@ -126,6 +131,16 @@ export function ephemeralAwareProjectPath(cwd: string): string {
 
 export function startsWithDir(cwd: string, prefix: string): boolean {
   return cwd === prefix || cwd.startsWith(prefix + sep);
+}
+
+/** The directory a path names: itself when it is one, otherwise the one holding it. */
+export function directoryForPath(path: string): string {
+  try {
+    if (statSync(path).isDirectory()) return path;
+  } catch {
+    // A path that does not exist yet, or sits where this user cannot look, names its parent.
+  }
+  return dirname(path);
 }
 
 const EPHEMERAL_SEGMENT_PREFIXES = ["otherside-finalize-", "rev-um-"];

@@ -1,5 +1,7 @@
+import { withSlashCommandLine } from "@/engine/session/command-invocation.ts";
 import { compactionSummaryRefFromUnknown } from "@/engine/session/compact/summary-spill.ts";
-import { nullableNonNegativeFiniteOrUndefined } from "@/kernel/std/value-guards.ts";
+import type { ContentBlock } from "@/kernel/std/types/message.ts";
+import { isRecord, nullableNonNegativeFiniteOrUndefined } from "@/kernel/std/value-guards.ts";
 import {
   compactionSummaryFromEnvelope,
   nonNegativeInt,
@@ -14,11 +16,11 @@ import type {
   AttachmentRecord,
   CompactionMarkRecord,
   ForeignAttachment,
+  ForeignMessageEnvelope,
   GoalStatusAttachment,
   QueuedCommandAttachment,
   SessionRecord,
   Timestamp,
-  UpstreamMessageEnvelope,
 } from "./schema.ts";
 import { nowIso, providerFromModelId } from "./schema.ts";
 
@@ -27,8 +29,15 @@ import { nowIso, providerFromModelId } from "./schema.ts";
  * envelope dialect mapping, command-markup stripping, and agent-result folding.
  */
 
+/**
+ * The account a foreign line's reasoning is stamped with. It names no account of
+ * this machine, so every provider's replay gate drops the block: the text is for
+ * reading only.
+ */
+export const FOREIGN_PRODUCER_ACCOUNT = "external-client";
+
 export function recordsFromForeignLine(obj: Record<string, unknown>): SessionRecord[] {
-  const env = obj as UpstreamMessageEnvelope;
+  const env = obj as ForeignMessageEnvelope;
   const ts = typeof env.timestamp === "string" ? env.timestamp : nowIso();
   if (env.type === "attachment") {
     const attachment = obj.attachment;
@@ -42,8 +51,29 @@ export function recordsFromForeignLine(obj: Record<string, unknown>): SessionRec
     if (env.isSidechain === true) rec.isSidechain = true;
     return [rec];
   }
-  if (env.isSidechain === true) return [];
   if (env.isMeta === true) return [];
+  const records = conversationRecordsFromForeignLine(obj, env, ts);
+  return env.isSidechain === true ? records.map(markSidechain) : records;
+}
+
+/** A subagent transcript's lines are all side-chain; the reader that opens it lifts the mark. */
+function markSidechain(record: SessionRecord): SessionRecord {
+  switch (record.type) {
+    case "user_message":
+    case "assistant_message":
+    case "tool_call":
+    case "tool_result":
+      return { ...record, isSidechain: true };
+    default:
+      return record;
+  }
+}
+
+function conversationRecordsFromForeignLine(
+  obj: Record<string, unknown>,
+  env: ForeignMessageEnvelope,
+  ts: Timestamp,
+): SessionRecord[] {
   if (env.type === "summary") {
     if (typeof env.summary !== "string") return [];
     return [
@@ -75,25 +105,30 @@ export function recordsFromForeignLine(obj: Record<string, unknown>): SessionRec
       return [{ type: "user_message", ts, content: cleaned }];
     }
     if (Array.isArray(content)) {
-      return mapUpstreamUserBlocks(content as Record<string, unknown>[], ts);
+      return mapForeignUserBlocks(content as Record<string, unknown>[], ts);
     }
     return [];
   }
   if (env.type === "assistant") {
     const content = env.message?.content;
     if (!Array.isArray(content)) return [];
-    return mapUpstreamAssistantBlocks(content as Record<string, unknown>[], ts, obj);
+    return mapForeignAssistantBlocks(content as Record<string, unknown>[], ts, obj);
   }
   return [];
 }
 
-function mapUpstreamUserBlocks(blocks: Record<string, unknown>[], ts: Timestamp): SessionRecord[] {
+function mapForeignUserBlocks(blocks: Record<string, unknown>[], ts: Timestamp): SessionRecord[] {
   const out: SessionRecord[] = [];
   const textParts: string[] = [];
+  const inlineImages: ContentBlock[] = [];
   for (const block of blocks) {
     const t = typeof block.type === "string" ? block.type : null;
     if (t === "text" && typeof block.text === "string") {
       textParts.push(block.text);
+      continue;
+    }
+    if (t === "image" && isRecord(block.source)) {
+      inlineImages.push(block as unknown as ContentBlock);
       continue;
     }
     if (t === "tool_result") {
@@ -110,11 +145,14 @@ function mapUpstreamUserBlocks(blocks: Record<string, unknown>[], ts: Timestamp)
       });
     }
   }
-  if (textParts.length > 0) {
-    const cleaned = stripCommandMarkup(textParts.join("\n"));
-    if (cleaned !== null) {
-      out.unshift({ type: "user_message", ts, content: cleaned });
-    }
+  const cleaned = textParts.length > 0 ? stripCommandMarkup(textParts.join("\n")) : null;
+  if (cleaned !== null || inlineImages.length > 0) {
+    out.unshift({
+      type: "user_message",
+      ts,
+      content: cleaned ?? "",
+      ...(inlineImages.length > 0 ? { inlineImages } : {}),
+    });
   }
   return out;
 }
@@ -123,9 +161,7 @@ function flattenToolResultContent(content: unknown): unknown {
   if (typeof content === "string") return content;
   if (!Array.isArray(content)) return content;
   if (
-    content.some(
-      (block) => block && typeof block === "object" && (block as { type?: unknown }).type === "pdf",
-    )
+    content.some((block) => isRecord(block) && (block.type === "pdf" || block.type === "image"))
   ) {
     return content;
   }
@@ -162,9 +198,6 @@ function parseAgentResultMeta(parts: string[]): Record<string, unknown> | null {
   };
 }
 
-const COMMAND_NAME_RE = /<command-name>([^<]+)<\/command-name>/i;
-const COMMAND_ARGS_RE = /<command-args>([^<]*)<\/command-args>/i;
-
 const STRIPPABLE_BLOCKS: RegExp[] = [
   /<command-message>[\s\S]*?<\/command-message>/gi,
   /<command-args>[\s\S]*?<\/command-args>/gi,
@@ -177,21 +210,13 @@ const STRIPPABLE_BLOCKS: RegExp[] = [
 ];
 
 export function stripCommandMarkup(text: string): string | null {
-  let work = text;
-  const nameMatch = work.match(COMMAND_NAME_RE);
-  if (nameMatch?.[1]) {
-    const argsMatch = work.match(COMMAND_ARGS_RE);
-    const cmd = nameMatch[1].trim();
-    const args = argsMatch?.[1]?.trim() ?? "";
-    const slashLine = args.length > 0 ? `${cmd} ${args}` : cmd;
-    work = work.replace(COMMAND_NAME_RE, slashLine);
-  }
+  let work = withSlashCommandLine(text);
   for (const re of STRIPPABLE_BLOCKS) work = work.replace(re, "");
   work = work.replace(/\n{3,}/g, "\n\n").trim();
   return work.length === 0 ? null : work;
 }
 
-function mapUpstreamAssistantBlocks(
+function mapForeignAssistantBlocks(
   blocks: Record<string, unknown>[],
   ts: Timestamp,
   envelope?: Record<string, unknown>,
@@ -199,7 +224,6 @@ function mapUpstreamAssistantBlocks(
   const out: SessionRecord[] = [];
   const textParts: string[] = [];
   let thinking: string | undefined;
-  let thinkingSignature: string | undefined;
   const message =
     envelope?.message && typeof envelope.message === "object"
       ? (envelope.message as Record<string, unknown>)
@@ -213,11 +237,13 @@ function mapUpstreamAssistantBlocks(
       textParts.push(block.text);
       continue;
     }
-    if (t === "thinking" && typeof block.thinking === "string") {
+    // Another client's signature never travels: only the reasoning text, for reading.
+    if (
+      t === "thinking" &&
+      typeof block.thinking === "string" &&
+      block.thinking.trim().length > 0
+    ) {
       thinking = thinking ? `${thinking}\n${block.thinking}` : block.thinking;
-      if (typeof block.signature === "string" && block.signature.length > 0) {
-        thinkingSignature = block.signature;
-      }
       continue;
     }
     if (t === "tool_use") {
@@ -235,27 +261,23 @@ function mapUpstreamAssistantBlocks(
       });
     }
   }
-  if (textParts.length > 0 || thinking) {
-    const joined = textParts.join("\n").trim();
-    if (joined.length > 0 && !isApiErrorBlob(joined)) {
-      const rec: AssistantMessageRecord = {
-        type: "assistant_message",
-        ts,
-        ...(typeof envelope?.uuid === "string" ? { uuid: envelope.uuid } : {}),
-        content: joined,
-        ...(thinking ? { thinking } : {}),
-        ...(thinkingSignature ? { thinkingSignature } : {}),
-        ...(upstreamUsageToStamp(message?.usage) ?? {}),
-        ...(provider ? { provider } : {}),
-        ...(model ? { model } : {}),
-      };
-      out.unshift(rec);
-    }
-  }
+  // Every line gets a message record: it carries the response's reasoning text and
+  // its usage, which the chain reader keeps on the first line of each response only.
+  const rec: AssistantMessageRecord = {
+    type: "assistant_message",
+    ts,
+    ...(typeof envelope?.uuid === "string" ? { uuid: envelope.uuid } : {}),
+    content: textParts.join("\n").trim(),
+    ...(thinking ? { thinking, producedAccount: FOREIGN_PRODUCER_ACCOUNT } : {}),
+    ...(foreignUsageToStamp(message?.usage) ?? {}),
+    ...(provider ? { provider } : {}),
+    ...(model ? { model } : {}),
+  };
+  out.unshift(rec);
   return out;
 }
 
-function upstreamUsageToStamp(usage: unknown): { usage: AssistantRequestUsage } | undefined {
+function foreignUsageToStamp(usage: unknown): { usage: AssistantRequestUsage } | undefined {
   if (!usage || typeof usage !== "object") return undefined;
   const raw = usage as Record<string, unknown>;
   const stamp: AssistantRequestUsage = {
@@ -277,10 +299,4 @@ function upstreamUsageToStamp(usage: unknown): { usage: AssistantRequestUsage } 
     if (!hasTokens) stamp.request_count = 0;
   }
   return hasTokens || contextTokens !== undefined ? { usage: stamp } : undefined;
-}
-
-function isApiErrorBlob(text: string): boolean {
-  if (text.length === 0) return false;
-  const head = text.slice(0, 200);
-  return /^API Error:|"type":"error"|"invalid_request_error"|"overloaded_error"/.test(head);
 }

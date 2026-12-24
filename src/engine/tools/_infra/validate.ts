@@ -19,6 +19,66 @@ export function validateToolInput(
   return checkNode({ node: schema, value: input, path: [] });
 }
 
+const NOTHING_LEFT_ABSENT: ReadonlySet<string> = new Set();
+
+/**
+ * The input with every property the schema gives a `default`, and the input
+ * leaves out, set to that default, inside nested objects and array items too:
+ * what a zod `.default()` makes of an absent key. `leftAbsent` names top-level
+ * properties that keep their absence despite a declared default. An input the
+ * schema has nothing to fill in comes back as the same value.
+ */
+export function withSchemaDefaults(
+  schema: Record<string, unknown>,
+  input: unknown,
+  leftAbsent: ReadonlySet<string> = NOTHING_LEFT_ABSENT,
+): unknown {
+  return fillDefaults({ node: schema, value: input, leftAbsent });
+}
+
+interface DefaultsFill {
+  node: Record<string, unknown>;
+  value: unknown;
+  leftAbsent: ReadonlySet<string>;
+}
+
+function fillDefaults({ node, value, leftAbsent }: DefaultsFill): unknown {
+  if (node.type === "object" && isRecord(value)) {
+    return fillObjectDefaults({ node, value, leftAbsent });
+  }
+  const items = node.items;
+  if (node.type !== "array" || !Array.isArray(value) || !isRecord(items)) return value;
+  const filled = value.map((element) =>
+    fillDefaults({ node: items, value: element, leftAbsent: NOTHING_LEFT_ABSENT }),
+  );
+  return filled.some((element, index) => element !== value[index]) ? filled : value;
+}
+
+function fillObjectDefaults({
+  node,
+  value,
+  leftAbsent,
+}: DefaultsFill & { value: Record<string, unknown> }): Record<string, unknown> {
+  const properties = isRecord(node.properties) ? node.properties : {};
+  let filled: Record<string, unknown> | null = null;
+  for (const [key, child] of Object.entries(properties)) {
+    if (!isRecord(child)) continue;
+    const current = value[key];
+    let next: unknown;
+    if (current !== undefined) {
+      next = fillDefaults({ node: child, value: current, leftAbsent: NOTHING_LEFT_ABSENT });
+    } else if ("default" in child && !leftAbsent.has(key)) {
+      next = structuredClone(child.default);
+    } else {
+      continue;
+    }
+    if (next === current) continue;
+    filled ??= { ...value };
+    filled[key] = next;
+  }
+  return filled ?? value;
+}
+
 function checkNode({ node, value, path }: NodeCheck): ValidationIssue[] {
   if (Array.isArray(node.enum)) return membershipIssues({ values: node.enum, value, path });
   if ("const" in node) return membershipIssues({ values: [node.const], value, path });

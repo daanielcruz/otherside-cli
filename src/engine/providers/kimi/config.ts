@@ -1,7 +1,8 @@
 import type { ApiProvider, ProviderConfig } from "@/engine/contract/types.ts";
 import type { ModelEntry } from "@/engine/model/catalog.ts";
 import { NO_EFFORT_AUTO, PERMISSIVE_DEFERRED } from "@/engine/providers/_shared/effort-defaults.ts";
-import { Auth } from "@/engine/providers/kimi/auth.ts";
+import { apiKeyForm } from "@/engine/providers/_shared/oauth/api-key.ts";
+import { Auth, extraSignIns } from "@/engine/providers/kimi/auth.ts";
 import { composeKimiMessages } from "@/engine/providers/kimi/compose.ts";
 import { fingerprint } from "@/engine/providers/kimi/fingerprint.ts";
 import { kimiPromptAdapter } from "@/engine/providers/kimi/prompt-adapter.ts";
@@ -27,10 +28,10 @@ export const MODELS: readonly ModelEntry[] = [
     id: "k3",
     displayName: "Kimi K3",
     // Kimi Code plans can cap this at 256K; Allegretto and above expose the full 1M.
-    contextWindow: 1_000_000,
-    autoCompactTokenLimit: 967_000,
+    contextWindow: 1_048_576,
+    autoCompactTokenLimit: 1_015_576,
     provider: "kimi",
-    efforts: ["high", "max"],
+    efforts: ["low", "high", "max"],
     defaultEffort: "max",
   },
   {
@@ -79,6 +80,6 @@ export const config: ProviderConfig<"anthropic-messages"> = {
     }),
   webSearch: searchKimi,
   usageDetails: { sourceLabel: "API key" },
-  beginLogin: { kind: "api_key" },
+  beginLogin: { kind: "form", forms: [apiKeyForm("kimi")], extraSignIns: extraSignIns() },
   composeMessages: composeKimiMessages,
 };

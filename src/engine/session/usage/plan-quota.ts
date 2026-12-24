@@ -1,6 +1,6 @@
+import { type QuotaSubject, subjectQuotaAccount } from "@/engine/accounts/quota-account.ts";
 import type { AnthropicRateLimitUsage } from "@/engine/providers/anthropic/usage.ts";
 import { applyQuotaWarning, type QuotaCandidate } from "@/engine/session/usage/quota-warning.ts";
-import type { ProviderId } from "@/kernel/std/types/provider-ids.ts";
 
 export interface PlanQuotaWindow {
   label: string;
@@ -14,12 +14,13 @@ export interface PlanQuotaData {
 }
 
 export function applyPlanQuotaWarning(
-  provider: ProviderId,
+  subject: QuotaSubject,
   usage: PlanQuotaData | null,
   providerLabel: string,
 ): void {
+  const account = subjectQuotaAccount(subject);
   if (!usage) {
-    applyQuotaWarning(provider, []);
+    applyQuotaWarning(account, []);
     return;
   }
   const candidates: QuotaCandidate[] = [];
@@ -28,12 +29,13 @@ export function applyPlanQuotaWarning(
     candidates.push({
       label: planQuotaLabel(providerLabel, window.label),
       utilization: window.limit.utilization,
+      utilizationPct: window.limit.utilization,
       resetsAt: window.limit.resetsAt,
-      provider,
+      provider: account.provider,
       trackingStatus: "tracked",
     });
   }
-  applyQuotaWarning(provider, candidates);
+  applyQuotaWarning(account, candidates);
 }
 
 function planQuotaLabel(providerLabel: string, windowLabel: string): string {

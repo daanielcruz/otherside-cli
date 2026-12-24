@@ -1,6 +1,9 @@
 import { existsSync, lstatSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { configPath, loadConfig, loadConfigSync, updateConfig } from "@/kernel/config/config.ts";
+import { type FolderSettingsFile, heldSettingsFiles } from "@/kernel/config/project-trust.ts";
+import { restrictingRulesOnly } from "@/kernel/config/registry.ts";
+import { keepLocalSettingsOutOfGit } from "@/kernel/config/scope.ts";
 import { upgradeLegacyPathRules } from "@/kernel/permissions/path-rule-upgrade.ts";
 import {
   atomicWriteJson,
@@ -20,12 +23,12 @@ import {
 } from "@/kernel/permissions/types.ts";
 import { withFileLockSync } from "@/kernel/std/fs/file-lock.ts";
 import { canonicalizeCwd, configRoot, isEphemeralCwd } from "@/kernel/std/fs/paths.ts";
-import { atomicWriteFileSync, mkdirSecure } from "@/kernel/std/fs/secure-fs.ts";
+import { mkdirSecure } from "@/kernel/std/fs/secure-fs.ts";
+import { findSecrets } from "@/kernel/std/secrets/index.ts";
 
 const PROJECT_MODE = 0o644;
 const LOCAL_MODE = 0o600;
 const SETTINGS_DIR_MODE = 0o755;
-const GITIGNORE_ENTRY = ".otherside/settings.local.json";
 const MANAGED_DROPIN_LIMIT = 50;
 
 let rulesCache: { key: string; rules: PermissionRule[] } | null = null;
@@ -46,8 +49,11 @@ function fileSize(filePath: string): number {
   }
 }
 
-function computeCacheKey(resolvedCwd: string | undefined): string {
-  const parts: string[] = [resolvedCwd ?? ""];
+function computeCacheKey(
+  resolvedCwd: string | undefined,
+  held: readonly FolderSettingsFile[],
+): string {
+  const parts: string[] = [resolvedCwd ?? "", `held:${held.join(",")}`];
   const configP = configPath();
   parts.push(`${configP}:${fileMtime(configP)}:${fileSize(configP)}`);
   if (resolvedCwd) {
@@ -67,7 +73,8 @@ function computeCacheKey(resolvedCwd: string | undefined): string {
 
 export function loadRulesSync(cwd?: string): PermissionRule[] {
   const resolvedCwd = cwd ? canonicalizeCwd(cwd) : undefined;
-  const cacheKey = computeCacheKey(resolvedCwd);
+  const held = resolvedCwd ? heldSettingsFiles(resolvedCwd, "untracked") : [];
+  const cacheKey = computeCacheKey(resolvedCwd, held);
   if (rulesCache && rulesCache.key === cacheKey) {
     return [...rulesCache.rules];
   }
@@ -91,18 +98,16 @@ export function loadRulesSync(cwd?: string): PermissionRule[] {
   const out: PermissionRule[] = [...policyRules];
   appendRules(out, cfg.permissions, "userSettings");
   if (resolvedCwd) {
-    const projectFilePath = join(resolvedCwd, ".otherside", "settings.json");
-    const beforeProjectCount = out.length;
-    appendRulesFromFile(out, projectFilePath, "projectSettings");
-    if (out.length === beforeProjectCount) {
-      const proj = cfg.projects?.[resolvedCwd];
-      appendRules(out, proj?.permissions, "projectSettings");
+    const projectBlock = permissionsBlockAt(join(resolvedCwd, ".otherside", "settings.json"));
+    const projectRules: PermissionRule[] = [];
+    appendRules(projectRules, projectBlock, "projectSettings");
+    if (projectRules.length > 0) {
+      appendRules(out, beforeTrust(projectBlock, held.includes("project")), "projectSettings");
+    } else {
+      appendRules(out, cfg.projects?.[resolvedCwd]?.permissions, "projectSettings");
     }
-    appendRulesFromFile(
-      out,
-      join(resolvedCwd, ".otherside", "settings.local.json"),
-      "localSettings",
-    );
+    const localBlock = permissionsBlockAt(join(resolvedCwd, ".otherside", "settings.local.json"));
+    appendRules(out, beforeTrust(localBlock, held.includes("local")), "localSettings");
   }
   const flagPath = process.env.OTHERSIDE_FLAG_SETTINGS;
   if (flagPath) appendRulesFromFile(out, flagPath, "flagSettings");
@@ -160,13 +165,17 @@ export async function loadAdditionalDirectories(cwd?: string): Promise<string[]>
   const out = new Set<string>();
   appendDirectories(out, cfg.permissions);
   if (resolvedCwd) {
-    const projectFilePath = join(resolvedCwd, ".otherside", "settings.json");
-    const beforeProjectCount = out.size;
-    appendDirectoriesFromFile(out, projectFilePath);
-    if (out.size === beforeProjectCount) {
+    const held = heldSettingsFiles(resolvedCwd, "untracked");
+    const projectBlock = permissionsBlockAt(join(resolvedCwd, ".otherside", "settings.json"));
+    const withProject = new Set(out);
+    appendDirectories(withProject, projectBlock);
+    if (withProject.size > out.size) {
+      appendDirectories(out, beforeTrust(projectBlock, held.includes("project")));
+    } else {
       appendDirectories(out, cfg.projects?.[resolvedCwd]?.permissions);
     }
-    appendDirectoriesFromFile(out, join(resolvedCwd, ".otherside", "settings.local.json"));
+    const localBlock = permissionsBlockAt(join(resolvedCwd, ".otherside", "settings.local.json"));
+    appendDirectories(out, beforeTrust(localBlock, held.includes("local")));
   }
   appendDirectoriesFromFile(out, join(configRoot(), "managed-settings.json"));
   appendDirectoriesFromFile(out, join(systemPolicyDir(), "managed-settings.json"));
@@ -190,13 +199,30 @@ function appendCliArgRuleList(
   behavior: "allow" | "deny",
 ): void {
   if (!raw) return;
-  for (const token of raw.split(",")) {
-    const trimmed = token.trim();
-    if (trimmed.length === 0) continue;
-    const value = parseRuleValueText(trimmed);
+  for (const token of splitCliRuleList(raw)) {
+    const value = parseRuleValueText(token);
     if (!value) continue;
     out.push({ source: "cliArg", ruleBehavior: behavior, ruleValue: value });
   }
+}
+
+/** Rules in one flag value are separated by commas or spaces, except inside a rule's parentheses. */
+function splitCliRuleList(raw: string): string[] {
+  const rules: string[] = [];
+  let current = "";
+  let inParens = false;
+  for (const ch of raw) {
+    if (ch === "(") inParens = true;
+    else if (ch === ")") inParens = false;
+    else if (!inParens && (ch === "," || /\s/.test(ch))) {
+      if (current.trim()) rules.push(current.trim());
+      current = "";
+      continue;
+    }
+    current += ch;
+  }
+  if (current.trim()) rules.push(current.trim());
+  return rules;
 }
 
 export function systemPolicyDir(): string {
@@ -280,7 +306,17 @@ export async function grantWorkingDirectory(directory: string): Promise<void> {
   });
 }
 
-export async function saveRules(rules: readonly PermissionRule[], cwd?: string): Promise<void> {
+/**
+ * Whether a rule names a credential: an approval such as `Bash(curl -H "Authorization:
+ * Bearer …")` saves the command as it ran, and a settings file is no place for its key.
+ */
+export function ruleNamesCredential(rule: PermissionRule): boolean {
+  return findSecrets(serializeRuleValue(rule.ruleValue)).length > 0;
+}
+
+export async function saveRules(input: readonly PermissionRule[], cwd?: string): Promise<void> {
+  // A rule naming a credential is never written to any settings file; it lives for the session.
+  const rules = input.filter((rule) => !ruleNamesCredential(rule));
   if (isManagedPermissionRulesOnly()) {
     // Policy forbids persisting new/edited rules to editable settings
     // sources while managed-only is active; policySettings rules are
@@ -369,7 +405,7 @@ function writeDirectoriesForSource(
     else delete existing.permissions;
     atomicWriteJson(filePath, existing, mode);
   });
-  if (source === "localSettings" && directories.length > 0) ensureGitignoreEntry(cwd);
+  if (source === "localSettings" && directories.length > 0) keepLocalSettingsOutOfGit(cwd);
 }
 
 function writeRulesForSource(
@@ -383,47 +419,34 @@ function writeRulesForSource(
   const filePath = join(cwd, ".otherside", fileName);
   const hasRules = Boolean(block.allow || block.ask || block.deny);
   if (!hasRules && !existsSync(filePath)) return;
+  const held = heldSettingsFiles(cwd, "untracked").includes(
+    source === "projectSettings" ? "project" : "local",
+  );
   mkdirSecure(dirname(filePath), SETTINGS_DIR_MODE);
   withFileLockSync(filePath, () => {
     const existing = readSettingsFile(filePath);
     const permissions = permissionsBlockFrom(existing.permissions);
+    // Allow rules held back were never loaded, so the list being saved cannot
+    // speak for them: they stay in the file as they are.
+    const heldAllow = held ? (permissions.allow ?? []) : [];
     delete permissions.allow;
     delete permissions.ask;
     delete permissions.deny;
     Object.assign(permissions, block);
+    if (heldAllow.length > 0) {
+      permissions.allow = [...new Set([...heldAllow, ...(block.allow ?? [])])];
+    }
     if (hasPermissions(permissions)) existing.permissions = permissions;
     else delete existing.permissions;
     atomicWriteJson(filePath, existing, mode);
   });
   if (source === "localSettings" && hasRules) {
-    ensureGitignoreEntry(cwd);
+    keepLocalSettingsOutOfGit(cwd);
   }
 }
 
 function hasPermissions(block: SettingsPermissionsBlock): boolean {
   return Boolean(block.allow || block.ask || block.deny || block.additionalDirectories);
-}
-
-function ensureGitignoreEntry(cwd: string): void {
-  if (!existsSync(join(cwd, ".git"))) return;
-  const gitignorePath = join(cwd, ".gitignore");
-  try {
-    if (lstatSync(gitignorePath).isSymbolicLink()) return;
-  } catch {
-    return;
-  }
-  withFileLockSync(gitignorePath, () => {
-    let content = "";
-    if (existsSync(gitignorePath)) {
-      content = readFileSync(gitignorePath, "utf8");
-      if (content.includes(GITIGNORE_ENTRY)) return;
-    }
-    const newContent =
-      content.length === 0 || content.endsWith("\n")
-        ? `${content}${GITIGNORE_ENTRY}\n`
-        : `${content}\n${GITIGNORE_ENTRY}\n`;
-    atomicWriteFileSync(gitignorePath, newContent);
-  });
 }
 
 export async function removeRule(rule: PermissionRule, cwd?: string): Promise<void> {
@@ -466,17 +489,27 @@ function appendRulesFromFile(
   filePath: string,
   source: RuleSourceScope,
 ): void {
-  if (!existsSync(filePath)) return;
+  appendRules(out, permissionsBlockAt(filePath), source);
+}
+
+function permissionsBlockAt(filePath: string): SettingsPermissionsBlock | undefined {
+  if (!existsSync(filePath)) return undefined;
   let parsed: unknown;
   try {
     parsed = JSON.parse(readFileSync(filePath, "utf8"));
   } catch {
-    return;
+    return undefined;
   }
   const block = parsed as { permissions?: SettingsPermissionsBlock } | null;
-  if (block && typeof block === "object") {
-    appendRules(out, block.permissions, source);
-  }
+  return block && typeof block === "object" ? block.permissions : undefined;
+}
+
+/** A folder's own file still held back keeps only what applies before trust. */
+function beforeTrust(
+  block: SettingsPermissionsBlock | undefined,
+  held: boolean,
+): SettingsPermissionsBlock | undefined {
+  return held ? restrictingRulesOnly(block) : block;
 }
 
 function pushPatterns(opts: {

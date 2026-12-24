@@ -1,4 +1,4 @@
-import { copyFileSync, existsSync, mkdirSync, readFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, readFileSync, realpathSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import type { EditorMode } from "@/kernel/config/editor-mode.ts";
 import { markInternalWrite } from "@/kernel/config/internal-writes.ts";
@@ -11,17 +11,13 @@ import { withFileLockSync } from "@/kernel/std/fs/file-lock.ts";
 import { canonicalizeCwd, configRoot } from "@/kernel/std/fs/paths.ts";
 import { atomicWriteFileSync } from "@/kernel/std/fs/secure-fs.ts";
 import type { EffortLevel } from "@/kernel/std/types/effort.ts";
-import {
-  DEFAULT_ORCHESTRATION_MODE,
-  normalizeOrchestrationMode,
-  type OrchestrationMode,
-} from "@/kernel/std/types/orchestration-mode.ts";
 import { type PermissionMode, parsePermissionMode } from "@/kernel/std/types/permission-mode.ts";
 import type {
   ImageGeneratorSelection,
   ProviderId,
   VoiceProviderSelection,
 } from "@/kernel/std/types/provider-ids.ts";
+import type { DuplexMode } from "@/kernel/std/types/voice-duplex.ts";
 
 interface StatuslineCommon {
   padding?: number;
@@ -85,6 +81,8 @@ export interface ProjectEntry {
   lastUpdatedAt?: string;
   trustAccepted?: boolean;
   mcpTrustAccepted?: boolean;
+  /** Whether the project's instruction files may import files from outside it. */
+  externalInstructionImports?: "allowed" | "refused";
   permissions?: SettingsPermissionsBlock;
   providers?: UsageProviderMap;
   activeWorktreeSession?: ActiveWorktreeSessionEntry;
@@ -154,15 +152,29 @@ export interface WorktreeSettings {
   symlinkDirectories?: string[];
 }
 
+export type OfficialMarketplaceSkipReason =
+  | "already_attempted"
+  | "already_installed"
+  | "policy_blocked"
+  | "git_unavailable"
+  | "unknown";
+
+/** Outcome of the startup install of the official marketplace, kept to pace retries. */
+export interface OfficialMarketplaceInstallState {
+  attempted?: boolean;
+  installed?: boolean;
+  failReason?: OfficialMarketplaceSkipReason;
+  retryCount?: number;
+  lastAttemptTime?: number;
+  nextRetryTime?: number;
+}
+
 export interface GlobalState {
   numStartups?: number;
   lastStartedAt?: string;
   providers?: UsageProviderMap;
   setupHookFired?: boolean;
-  /** Times the queued-edit prompt hint has been shown; it retires after three. */
-  queuedEditHintShowCount?: number;
-  /** Whether the task list stays open once every task is done. */
-  taskListExpanded?: boolean;
+  officialMarketplaceInstall?: OfficialMarketplaceInstallState;
 }
 
 export const WORKFLOW_SIZE_CLASSES = ["unrestricted", "small", "medium", "large"] as const;
@@ -179,12 +191,23 @@ export interface UsageStat {
   lastUsedNumStartups?: number;
 }
 
+import { type JobLists, normalizeJobLists } from "@/kernel/config/job-lists.ts";
+import {
+  type HostedSearchSettings,
+  isWebSearchFallbackSelection,
+  type WebSearchFallbackSelection,
+} from "@/kernel/std/types/search.ts";
+
 export interface UserConfig {
   defaultProvider: ProviderId;
   defaultModel: string;
+  /** The provider a spoken conversation uses when the session's own cannot hold one. */
+  conversationFallbackProvider?: ProviderId;
   defaultMode?: PermissionMode;
   autoCompact?: boolean;
   showTips?: boolean;
+  preferredNotifChannel?: import("./notification-channels.ts").NotificationChannel;
+  messageIdleNotifThresholdMs?: number;
   /** Expands output in the normal transcript; the detailed reader remains session-only. */
   verbose?: boolean;
   /** Controls whether Anthropic adaptive thinking summaries are streamed visibly. */
@@ -199,18 +222,40 @@ export interface UserConfig {
   editorMode?: EditorMode;
   language?: string;
   antigravityGoogleOneAi?: boolean;
+  /** Request-wide hosted search restrictions on the xAI route; absent is unrestricted. */
+  xaiSearch?: HostedSearchSettings;
+  /** Used only when native WebSearch is unavailable; absent means DuckDuckGo. */
+  webSearchFallbackProvider?: WebSearchFallbackSelection;
   imageGenProvider?: ImageGeneratorSelection;
   voiceProvider?: VoiceProviderSelection;
+  /** Device ids a spoken conversation opens; absent is the system default. */
+  voiceInputDevice?: string;
+  voiceOutputDevice?: string;
+  voiceDuplex?: DuplexMode;
+  voiceSpeed?: number;
+  /** The BCP-47 tag a call is spoken in; absent follows `language` when that is a tag. */
+  voiceLanguage?: string;
+  /** The voice style of the call's language; absent is the provider's own voice. */
+  voiceStyle?: string;
+  antigravityVoice?: string;
   imageParserProvider?: ProviderId;
   imageParserModel?: string;
+  /** Each job's ordered choices; a job listed here no longer reads the key that held it before. */
+  jobs?: JobLists;
   memoryRecall?: boolean;
   autoMemoryEnabled?: boolean;
+  /** Globs over absolute paths of user, project and local instruction files to leave unloaded. */
+  instructionFileExcludes?: string[];
   ultracodeEffort?: EffortLevel;
   effortLevel?: EffortLevel;
+  /** Starts every new session in ultracode; only set by hand. Turning it on in a session never writes it. */
   ultracode?: boolean;
+  /**
+   * Absent = off: gives the model PauseGoal and GetGoal in interactive sessions,
+   * so it can pause a goal only the user can unblock; only set by hand.
+   */
+  goalTools?: boolean;
   enableWorkflows?: boolean;
-  /** Absent = on: writing "ultracode" in a prompt opts that turn into orchestration. */
-  workflowKeywordTrigger?: boolean;
   workflowSizeGuideline?: WorkflowSizeClass;
   // Per-source workflow discovery gates. Absent = enabled: on-disk workflow
   // scripts from that scope are resolvable and runnable. Set false to drop a
@@ -273,17 +318,12 @@ export interface UserConfig {
   /** Session EnterWorktree base-ref policy (default fresh). */
   worktree?: WorktreeSettings;
   cleanupPeriodDays?: number;
-  orchestrationMode?: OrchestrationMode;
-  // Absent = enabled: tier dispatch reroutes around quota-blocked candidates.
-  // false: the agent step fails explicitly instead of rerouting.
-  quotaFallback?: boolean;
-  // Absent = enabled: a nested agent cannot launch above its own tier (its
-  // requests clamp to the caller's tier). false lifts the ceiling.
-  chainOfCommand?: boolean;
-  // Absent = disabled: an agent always inherits the session provider/model.
-  // true lets a spawn or a SendMessage resume pin another provider/model pair,
-  // each such route change gated by a user approval prompt.
-  multiModelFork?: boolean;
+  // Absent = off: delegated agents and workflow steps stay on the session's
+  // provider and may pick another of its models. true lets them pin any
+  // available provider + model pair.
+  multiProvider?: boolean;
+  /** Parsed strictly at the trusted route boundary; invalid choices never fall back. */
+  computerUse?: unknown;
   terminalProgressBarEnabled?: boolean;
 }
 
@@ -291,27 +331,22 @@ export function fastModeForProvider(cfg: UserConfig, provider: ProviderId): bool
   return cfg.fastModeByProvider?.[provider] ?? cfg.fastMode ?? false;
 }
 
-export function effectiveOrchestrationMode(
-  cfg: Pick<UserConfig, "orchestrationMode"> | undefined,
-): OrchestrationMode {
-  return normalizeOrchestrationMode(cfg?.orchestrationMode);
-}
-
 import {
+  canonicalProviderId,
+  canonicalProviderKeys,
   isImageGeneratorSelection,
-  isProviderId,
   isVoiceProviderSelection,
   PROVIDER_ID_VALUES,
 } from "@/kernel/std/types/provider-ids.ts";
 
 export const DEFAULT_CONFIG: UserConfig = {
   defaultProvider: "anthropic",
-  defaultModel: "claude-opus-5-5",
+  defaultModel: "claude-opus-5-6",
   defaultMode: "accept-edits",
-  antigravityGoogleOneAi: true,
+  // Google One AI credits are paid; requests may spend them only after the user opts in.
+  antigravityGoogleOneAi: false,
   outputStyle: "default",
   showThinkingSummaries: true,
-  orchestrationMode: DEFAULT_ORCHESTRATION_MODE,
 };
 
 export function configPath(): string {
@@ -335,20 +370,23 @@ export async function saveConfig(cfg: UserConfig): Promise<void> {
 }
 
 export async function updateConfig(mutator: (cfg: UserConfig) => void): Promise<UserConfig> {
+  return updateConfigSync(mutator);
+}
+
+export function updateConfigSync(mutator: (cfg: UserConfig) => void): UserConfig {
   const path = configPath();
   mkdirSync(dirname(path), { recursive: true });
   return withFileLockSync(path, () => {
-    const { config: cfg, corrupt } = readConfigUnlocked();
-    if (corrupt) {
+    const read = readConfigUnlocked();
+    if (read.corrupt) {
       throw new Error(
         `settings.json at ${path} is unreadable or corrupt. ` +
           `A backup has been saved. refusing to overwrite to avoid losing existing configuration. ` +
           `please repair or remove the file manually.`,
       );
     }
-    mutator(cfg);
-    writeConfigUnlocked(cfg);
-    return cfg;
+    writeChangeUnlocked(read, mutator);
+    return read.config;
   });
 }
 
@@ -357,27 +395,70 @@ export function claimInitialSetupHook(): boolean {
   mkdirSync(dirname(path), { recursive: true });
   return withFileLockSync(path, () => {
     const hadConfigFile = existsSync(path);
-    const { config: cfg, corrupt } = readConfigUnlocked();
-    if (corrupt || hadConfigFile || cfg.global?.setupHookFired === true) return false;
-    cfg.global = { ...cfg.global, setupHookFired: true };
-    writeConfigUnlocked(cfg);
+    const read = readConfigUnlocked();
+    if (read.corrupt || hadConfigFile || read.config.global?.setupHookFired === true) return false;
+    writeChangeUnlocked(read, (cfg) => {
+      cfg.global = { ...cfg.global, setupHookFired: true };
+    });
     return true;
   });
 }
 
-function readConfigUnlocked(): { config: UserConfig; corrupt: boolean } {
+interface ConfigRead {
+  config: UserConfig;
+  corrupt: boolean;
+  /** The settings exactly as the file holds them, before the loader normalizes them. */
+  file: Record<string, unknown>;
+}
+
+const REPLACED_USER_KEYS: Partial<Record<keyof UserConfig, readonly string[]>> = {
+  multiProvider: ["orchestrationMode", "multiModelFork"],
+  voiceSpeed: ["antigravityVoiceSpeed"],
+  voiceStyle: ["codexVoice"],
+};
+
+/** Writes back the file as it was read, with only the settings `mutator` changed replaced. */
+function writeChangeUnlocked(read: ConfigRead, mutator: (cfg: UserConfig) => void): void {
+  const loaded = serializedSettings(read.config);
+  mutator(read.config);
+  const changed = serializedSettings(read.config);
+  const next = { ...read.file };
+  for (const key of new Set([...Object.keys(loaded), ...Object.keys(changed)])) {
+    if (loaded[key] === changed[key]) continue;
+    const value = (read.config as unknown as Record<string, unknown>)[key];
+    if (value === undefined) delete next[key];
+    else next[key] = value;
+    for (const legacy of REPLACED_USER_KEYS[key as keyof UserConfig] ?? []) {
+      delete next[legacy];
+    }
+  }
+  writeConfigUnlocked(next);
+}
+
+function serializedSettings(cfg: UserConfig): Record<string, string | undefined> {
+  return Object.fromEntries(
+    Object.entries(cfg).map(([key, value]) => [
+      key,
+      value === undefined ? undefined : JSON.stringify(value),
+    ]),
+  );
+}
+
+function readConfigUnlocked(): ConfigRead {
   const path = configPath();
   if (!existsSync(path)) {
-    return { config: { ...DEFAULT_CONFIG }, corrupt: false };
+    return { config: { ...DEFAULT_CONFIG }, corrupt: false, file: {} };
   }
   try {
-    const raw = JSON.parse(readFileSync(path, "utf8")) as Partial<UserConfig> & {
-      fast_mode?: unknown;
-      statusLine?: unknown;
-      statusline?: unknown;
-      hooks?: unknown;
+    const file: unknown = JSON.parse(readFileSync(path, "utf8"));
+    if (file === null || typeof file !== "object" || Array.isArray(file)) {
+      throw new Error("expected a settings object");
+    }
+    return {
+      config: normalizeConfig(file as Parameters<typeof normalizeConfig>[0]),
+      corrupt: false,
+      file: { ...file },
     };
-    return { config: normalizeConfig(raw), corrupt: false };
   } catch (err) {
     const backup = `${path}.corrupt.${Date.now()}`;
     try {
@@ -389,7 +470,7 @@ function readConfigUnlocked(): { config: UserConfig; corrupt: boolean } {
         `write operations will be blocked until the file is repaired. ` +
         `(${err instanceof Error ? err.message : "parse error"})\n`,
     );
-    return { config: { ...DEFAULT_CONFIG }, corrupt: true };
+    return { config: { ...DEFAULT_CONFIG }, corrupt: true, file: {} };
   }
 }
 
@@ -414,9 +495,12 @@ export function normalizeConfig(
     imageGen?: unknown;
     imageGenProvider?: unknown;
     voiceProvider?: unknown;
+    webSearchFallbackProvider?: unknown;
     tierSelectorEnabled?: unknown;
     orchestratorMode?: unknown;
     orchestrationMode?: unknown;
+    antigravityVoiceSpeed?: unknown;
+    codexVoice?: unknown;
   },
 ): UserConfig {
   const cfg = {
@@ -430,11 +514,32 @@ export function normalizeConfig(
     imageGen?: unknown;
     imageGenProvider?: unknown;
     voiceProvider?: unknown;
+    webSearchFallbackProvider?: unknown;
     tierSelectorEnabled?: unknown;
     orchestratorMode?: unknown;
     orchestrationMode?: unknown;
+    antigravityVoiceSpeed?: unknown;
+    codexVoice?: unknown;
   };
-  cfg.orchestrationMode = normalizeOrchestrationMode(raw.orchestrationMode);
+  // A saved route on a provider this build does not offer cannot name a model.
+  const provider = canonicalProviderId(cfg.defaultProvider);
+  if (provider) cfg.defaultProvider = provider;
+  else {
+    cfg.defaultProvider = DEFAULT_CONFIG.defaultProvider;
+    cfg.defaultModel = DEFAULT_CONFIG.defaultModel;
+  }
+  const hooks = normalizeHooksConfig(raw.hooks);
+  if (hooks === undefined) delete cfg.hooks;
+  else cfg.hooks = hooks;
+  // Earlier builds stored a routing mode; only its "default" mode let agents pin
+  // any provider, so that one reads as on and every other mode as off.
+  const multiProvider =
+    typeof raw.multiProvider === "boolean"
+      ? raw.multiProvider
+      : raw.orchestrationMode === "default" || undefined;
+  if (multiProvider === undefined) delete cfg.multiProvider;
+  else cfg.multiProvider = multiProvider;
+  delete cfg.orchestrationMode;
   const workflowSize = normalizeWorkflowSizeClass(raw.workflowSizeGuideline);
   if (workflowSize === undefined) delete cfg.workflowSizeGuideline;
   else cfg.workflowSizeGuideline = workflowSize;
@@ -446,8 +551,18 @@ export function normalizeConfig(
   else cfg.enabledPlugins = enabledPlugins;
   if (typeof cfg.verbose !== "boolean") delete cfg.verbose;
   if (typeof cfg.showThinkingSummaries !== "boolean") delete cfg.showThinkingSummaries;
-  const imageGenProvider = cfg.imageGenProvider;
-  if (isImageGeneratorSelection(imageGenProvider)) {
+  for (const key of ["conversationFallbackProvider", "imageParserProvider"] as const) {
+    const selected = canonicalProviderId(cfg[key]);
+    if (selected) cfg[key] = selected;
+    else delete cfg[key];
+  }
+  if (cfg.fastModeByProvider) {
+    const modes = normalizeFastModeByProvider(cfg.fastModeByProvider);
+    if (modes) cfg.fastModeByProvider = modes;
+    else delete cfg.fastModeByProvider;
+  }
+  const imageGenProvider = normalizeImageGenerator(cfg.imageGenProvider);
+  if (imageGenProvider !== undefined) {
     cfg.imageGenProvider = imageGenProvider;
   } else if (cfg.imageGen === true) {
     cfg.imageGenProvider = "codex";
@@ -456,7 +571,26 @@ export function normalizeConfig(
   }
   delete cfg.imageGen;
   if (!isVoiceProviderSelection(cfg.voiceProvider)) delete cfg.voiceProvider;
+  const search = normalizeSearchFallback(cfg.webSearchFallbackProvider);
+  if (search !== undefined) cfg.webSearchFallbackProvider = search;
+  else delete cfg.webSearchFallbackProvider;
+  const voiceSpeed =
+    validPositiveNumber(raw.voiceSpeed) ?? validPositiveNumber(raw.antigravityVoiceSpeed);
+  if (voiceSpeed === undefined) delete cfg.voiceSpeed;
+  else cfg.voiceSpeed = voiceSpeed;
+  delete cfg.antigravityVoiceSpeed;
+  if (cfg.voiceStyle === undefined && typeof raw.codexVoice === "string" && raw.codexVoice) {
+    cfg.voiceStyle = raw.codexVoice;
+  }
+  delete cfg.codexVoice;
+  const jobs = normalizeJobLists(raw.jobs);
+  if (jobs === undefined) delete cfg.jobs;
+  else cfg.jobs = jobs;
   return cfg as UserConfig;
+}
+
+function validPositiveNumber(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : undefined;
 }
 
 // Absent/invalid stays undefined: an unset guideline renders the default
@@ -473,11 +607,21 @@ export function normalizeDefaultMode(value: unknown): PermissionMode | undefined
 }
 
 export function normalizeProviderId(value: unknown): ProviderId {
-  return isProviderId(value) ? value : DEFAULT_CONFIG.defaultProvider;
+  return canonicalProviderId(value) ?? DEFAULT_CONFIG.defaultProvider;
 }
 
 export function normalizeOptionalProviderId(value: unknown): ProviderId | undefined {
-  return isProviderId(value) ? value : undefined;
+  return canonicalProviderId(value);
+}
+
+export function normalizeImageGenerator(value: unknown) {
+  const provider = canonicalProviderId(value) ?? value;
+  return isImageGeneratorSelection(provider) ? provider : undefined;
+}
+
+export function normalizeSearchFallback(value: unknown) {
+  const provider = canonicalProviderId(value) ?? value;
+  return isWebSearchFallbackSelection(provider) ? provider : undefined;
 }
 
 export function normalizeFastModeByProvider(
@@ -485,18 +629,28 @@ export function normalizeFastModeByProvider(
 ): Partial<Record<ProviderId, boolean>> | undefined {
   if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
   const out: Partial<Record<ProviderId, boolean>> = {};
+  const modes = canonicalProviderKeys(value as Record<string, unknown>);
   for (const provider of PROVIDER_ID_VALUES) {
-    const enabled = (value as Record<string, unknown>)[provider];
+    const enabled = modes[provider];
     if (typeof enabled === "boolean") out[provider] = enabled;
   }
   return Object.keys(out).length > 0 ? out : undefined;
 }
 
-function writeConfigUnlocked(cfg: UserConfig): void {
+function writeConfigUnlocked(cfg: object): void {
   const path = configPath();
   mkdirSync(dirname(path), { recursive: true });
   markInternalWrite(path);
-  atomicWriteFileSync(path, `${JSON.stringify(cfg, null, 2)}\n`, 0o600);
+  atomicWriteFileSync(fileBehind(path), `${JSON.stringify(cfg, null, 2)}\n`, 0o600);
+}
+
+/** The file `path` names: a settings file kept as a link is written through it, so the link stays. */
+function fileBehind(path: string): string {
+  try {
+    return realpathSync(path);
+  } catch {
+    return path;
+  }
 }
 
 function statuslineTypeFrom(rawType: unknown): "command" | "native" | null {
@@ -553,7 +707,20 @@ export function normalizeHooksConfig(
   for (const [event, entries] of Object.entries(value)) {
     const normalizedEvent = normalizeHookEventKey(event);
     if (normalizedEvent === null || !Array.isArray(entries)) continue;
-    const normalized = entries.flatMap((entry): HookEntry[] => {
+    const flattened = entries.flatMap((entry): unknown[] => {
+      if (
+        typeof entry !== "object" ||
+        entry === null ||
+        !("hooks" in entry) ||
+        !Array.isArray(entry.hooks)
+      )
+        return [entry];
+      const matcher = "matcher" in entry ? entry.matcher : "*";
+      return entry.hooks.map((hook: unknown) =>
+        typeof hook === "object" && hook !== null ? { ...hook, matcher } : hook,
+      );
+    });
+    const normalized = flattened.flatMap((entry): HookEntry[] => {
       if (!entry || typeof entry !== "object" || Array.isArray(entry)) return [];
       const obj = entry as Record<string, unknown>;
       const matcher = typeof obj.matcher === "string" ? obj.matcher.trim() : "*";
@@ -618,7 +785,8 @@ export function normalizeHooksConfig(
       };
       return [base];
     });
-    if (normalized.length > 0) out[normalizedEvent] = normalized;
+    if (normalized.length > 0)
+      out[normalizedEvent] = [...(out[normalizedEvent] ?? []), ...normalized];
   }
   return Object.keys(out).length > 0 ? out : undefined;
 }

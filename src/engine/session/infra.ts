@@ -49,6 +49,27 @@ export function recordAppendedLine(
   index.fileSize += lineBytes;
 }
 
+/**
+ * Cuts the index back to `offset` before the bytes from there on are rewritten, so
+ * the caller can record the rewritten lines. Null (and no index) when the index no
+ * longer describes a file of `fileSize` bytes.
+ */
+export function offsetIndexCutAt(
+  path: string,
+  cut: { offset: number; fileSize: number },
+): SessionOffsetIndex | null {
+  const index = offsetIndexes.get(path);
+  if (!index || index.fileSize !== cut.fileSize) {
+    offsetIndexes.delete(path);
+    return null;
+  }
+  for (const [uuid, offset] of index.byUuid) {
+    if (offset >= cut.offset) index.byUuid.delete(uuid);
+  }
+  index.fileSize = cut.offset;
+  return index;
+}
+
 export async function anchorFromIndex(
   handle: FileHandle,
   lookup: { path: string; anchorUuid: string; fileSize: number },
@@ -82,6 +103,11 @@ export function enqueueWrite<T>(path: string, task: () => Promise<T>): Promise<T
     if (writeChains.get(path) === settled) writeChains.delete(path);
   });
   return run;
+}
+
+/** Waits for every write queued so far; a process that exits before them loses their lines. */
+export async function settleQueuedWrites(): Promise<void> {
+  await Promise.all(writeChains.values());
 }
 
 export function pendingWriteChainCount(): number {

@@ -1,11 +1,14 @@
+import { rebindSessionSignIns, releaseRemovedSignIns } from "@/engine/accounts/session-sign-in.ts";
 import { restoreSessionTasks } from "@/engine/background/cron/restore.ts";
-import { notifySubscribers as notifyTaskSubscribers } from "@/engine/background/tasks/index.ts";
+import { setTaskOutputSession } from "@/engine/background/tasks/output-files.ts";
 import {
-  getActiveSessionId,
-  setTaskOutputSession,
-} from "@/engine/background/tasks/output-files.ts";
+  type ContinuedSession,
+  continueImportedSession,
+  isImportedSession,
+} from "@/engine/import/continue.ts";
+import { stopBackgroundMcpCalls } from "@/engine/mcp/auto-background.ts";
 import type { Agent } from "@/engine/queue/index.ts";
-import { restoreGoalFromRecords } from "@/engine/queue/state.ts";
+import { resumeSessionGoal } from "@/engine/queue/runtime/goal-after-turn.ts";
 import { estimateHarnessTokens } from "@/engine/session/compact/harness-baseline.ts";
 import { setEstimatedUsage, setLastUsage } from "@/engine/session/compact/last-usage.ts";
 import {
@@ -13,6 +16,7 @@ import {
   type PreservedImageLedger,
 } from "@/engine/session/compact/preserved-image-ledger.ts";
 import { estimateConversationTokens } from "@/engine/session/compact/token-count.ts";
+import { restoreDiscoveredToolsFromRecords } from "@/engine/session/discovered-tools-restore.ts";
 import { cleanupSessionHeapState } from "@/engine/session/finalize.ts";
 import {
   latestContextUsageSnapshotFromSessionRecords,
@@ -25,22 +29,28 @@ import {
   sessionBrokerStateKey,
   type UsageRecord,
 } from "@/engine/session/index.ts";
+import { forgetLastClientMark } from "@/engine/session/last-client.ts";
+import { restoreSessionOpening } from "@/engine/session/opening/index.ts";
 import { restoreReadStateFromRecords } from "@/engine/session/read-state-restore.ts";
-import { isCompactionBoundary } from "@/engine/session/record/index.ts";
-import type {
-  InjectionQueuedRecord,
-  ToolOutputArchiveSessionRecord,
-} from "@/engine/session/record/schema.ts";
+import { isMessageRecord, lastCompactionBoundaryIndex } from "@/engine/session/record/index.ts";
+import type { ToolOutputArchiveSessionRecord } from "@/engine/session/record/schema.ts";
 import type { TranscriptEntry } from "@/engine/session/record/types.ts";
 import {
+  claimSession,
+  releaseSession,
+  type SessionRegistryEntry,
+  sessionHolderLabel,
+} from "@/engine/session/registry.ts";
+import { saveSessionSignIns } from "@/engine/session/released-sign-ins.ts";
+import {
   loadSystemInjectionsForSession,
-  type SystemInjectionEntry,
-  systemInjectionsAfterCompact,
+  pendingSystemInjections,
+  type SystemInjectionEvent,
 } from "@/engine/session/system-injection-store.ts";
 import { quoteTitleForResume } from "@/engine/session/title/resolve.ts";
 import { sessionRecordsToMessages } from "@/engine/session/transcript/to-messages.ts";
 import type { TokenTotals, UsageByProvider } from "@/engine/session/usage/provider.ts";
-import type { ContextUsageSnapshot } from "@/engine/session/usage/snapshot.ts";
+import { type ContextUsageSnapshot, mainContextSnapshot } from "@/engine/session/usage/snapshot.ts";
 import {
   mainTokenTotalsFromRecords,
   usageByProviderFromRecords,
@@ -53,8 +63,10 @@ import {
   stampedWorktreeStateFrom,
 } from "@/engine/session/worktree.ts";
 import { restoreToolOutputArchive } from "@/engine/tool-output-archive/index.ts";
+import { cleanupConversationShells } from "@/engine/tools/builtins/background.ts";
 import { sanitizeMessages } from "@/engine/translator/index.ts";
 import { fastModeForProvider, type UserConfig } from "@/kernel/config/config.ts";
+import { errorMessage } from "@/kernel/std/errno.ts";
 import { setActivePasteStore } from "@/kernel/std/paste/registry.ts";
 import { setTrackedCwd } from "@/kernel/std/state/cwd-state.ts";
 import type { PasteStore } from "@/kernel/std/types/paste.ts";
@@ -95,6 +107,9 @@ export interface ResumeSessionDeps {
 
 export type ResumeSessionFn = (id: string) => Promise<void>;
 
+const CONTINUED_COPY_NOTICE =
+  "Continuing an imported session in a copy; the import stays as it was. The first request carries no cached context, and reasoning from the import is shown, never sent.";
+
 export function createResumeSession(deps: ResumeSessionDeps): ResumeSessionFn {
   const {
     session,
@@ -117,7 +132,34 @@ export function createResumeSession(deps: ResumeSessionDeps): ResumeSessionFn {
     resetRenderSurface,
   } = deps;
 
-  return async function resumeSession(id: string): Promise<void> {
+  return async function resumeSession(requestedId: string): Promise<void> {
+    const continued = isImportedSession(requestedId)
+      ? await continueImportedSession(requestedId)
+      : null;
+    const id = continued?.sessionId ?? requestedId;
+    const previousSessionId = session.id;
+    if (id === previousSessionId) {
+      await switchSession(id, continued);
+      return;
+    }
+    const claim = claimSession({
+      sessionId: id,
+      cwd: process.cwd(),
+      client: "terminal",
+      clientName: null,
+    });
+    if (!claim.claimed) throw new SessionHeldError(id, claim.holder);
+    try {
+      await switchSession(id, continued);
+    } finally {
+      // The identity can already be live when a later metadata write fails.
+      const released = session.id === id ? previousSessionId : id;
+      forgetLastClientMark(released);
+      releaseSession(released);
+    }
+  };
+
+  async function switchSession(id: string, continued: ContinuedSession | null): Promise<void> {
     const {
       records,
       modelRecords,
@@ -144,7 +186,7 @@ export function createResumeSession(deps: ResumeSessionDeps): ResumeSessionFn {
     const entries = recordsToTranscript(tailRecords);
     // Restore the latest unmet durable goal marker before the resumed session
     // becomes visible so its stop gate and status badge are active immediately.
-    restoreGoalFromRecords(id, records);
+    resumeSessionGoal({ from: session.id, to: id, records });
     const restoredUsage = usageByProviderFromRecords([...records, ...usageRecords]);
     const restoredBrokerState = resolveSessionBrokerState(records, broker.read());
     const restoredContextUsage = latestContextUsageSnapshotFromSessionRecords(
@@ -156,7 +198,10 @@ export function createResumeSession(deps: ResumeSessionDeps): ResumeSessionFn {
       usageRecords,
     );
     // Shared messages derivation for context baseline + hydrate (single sanitize).
-    const resumedMessages = sanitizeMessages(sessionRecordsToMessages(modelRecords));
+    const resumedMessages = sanitizeMessages(sessionRecordsToMessages(modelRecords), {
+      preserveToolReferences: true,
+      preservePromptSubmitContext: true,
+    });
     applyResumedContextUsage({
       restoredContextUsage,
       target: restoredBrokerState,
@@ -169,10 +214,12 @@ export function createResumeSession(deps: ResumeSessionDeps): ResumeSessionFn {
       setMainLastContext,
     });
     const previousSessionId = session.id;
+    await cleanupConversationShells(previousSessionId);
+    stopBackgroundMcpCalls();
     cleanupSessionHeapState(session.id, session.storageCwd);
     runSessionFinalizers();
     detachSessionWorktreeHost(previousSessionId);
-    hydrateSessionFromRecords({
+    const releasedSignIns = hydrateSessionFromRecords({
       session,
       id,
       records,
@@ -185,6 +232,8 @@ export function createResumeSession(deps: ResumeSessionDeps): ResumeSessionFn {
       messages: resumedMessages,
       preservedImageLedger,
     });
+    agent.resetSessionScopedPermissions();
+    agent.rebindSessionIdentity();
     session.storageCwd = resumedCwd;
     session.worktree = null;
     session.cwd = resumedCwd;
@@ -197,10 +246,6 @@ export function createResumeSession(deps: ResumeSessionDeps): ResumeSessionFn {
     const worktreeRestore = await restoreSessionWorktreeOnResume(session, recordedWorktree);
     setTrackedCwd(session.cwd);
     setTaskOutputSession({ sessionId: id, cwd: session.cwd });
-    // The always-mounted task panel re-hydrates lazily on read; without a wake
-    // after the rebind it keeps rendering the previous session's list and the
-    // resumed session's persisted tasks never surface.
-    notifyTaskSubscribers();
     restoreBrokerStateOnResume({
       broker,
       target: restoredBrokerState,
@@ -210,25 +255,32 @@ export function createResumeSession(deps: ResumeSessionDeps): ResumeSessionFn {
     });
     seedResumedSessionTitle(sessionTitle, id, () => session.id === id);
     session.append("resume", { id, records: records.length });
-    agent.resetSessionScopedPermissions();
-    replayInjectionsFromRecords(session.records, agent, session.systemInjections);
+    replaySystemInjectionsFromRecords(session.records, agent, session.systemInjections);
     resetRenderSurface();
-    const resumeEntries =
-      worktreeRestore.warning !== undefined
-        ? [
-            ...entries,
-            {
-              id: nextTranscriptId("sys"),
-              kind: "system" as const,
-              text: worktreeRestore.warning,
-            },
-          ]
-        : entries;
+    const notices = [
+      ...(continued !== null ? [CONTINUED_COPY_NOTICE] : []),
+      ...(worktreeRestore.warning !== undefined ? [worktreeRestore.warning] : []),
+    ];
+    const resumeEntries = [
+      ...entries,
+      ...notices.map((text) => ({ id: nextTranscriptId("sys"), kind: "system" as const, text })),
+    ];
     setTranscript(resumeEntries);
     transcriptBatch.flushNow();
     setUsageByProvider(restoredUsage);
     setMainTokenTotals(mainTokenTotalsFromRecords([...records, ...usageRecords]));
-  };
+    if (!releasedSignIns) return;
+    try {
+      await saveSessionSignIns(session, broker);
+    } catch (cause) {
+      throw new Error(
+        `Session resumed, but its sign-ins could not be saved: ${errorMessage(cause)}`,
+        {
+          cause,
+        },
+      );
+    }
+  }
 }
 
 function applyResumedContextUsage(args: {
@@ -239,12 +291,7 @@ function applyResumedContextUsage(args: {
 }): void {
   const { restoredContextUsage, target, messagesBaseline, setMainLastContext } = args;
   if (restoredContextUsage) {
-    setMainLastContext({
-      inputTokens: restoredContextUsage.inputTokens,
-      outputTokens: restoredContextUsage.outputTokens,
-      cacheReadInputTokens: restoredContextUsage.cacheReadInputTokens,
-      cacheCreationInputTokens: restoredContextUsage.cacheCreationInputTokens,
-    });
+    setMainLastContext(mainContextSnapshot(restoredContextUsage, target));
     setLastUsage(restoredContextUsage);
     return;
   }
@@ -277,12 +324,16 @@ function restoreBrokerStateOnResume(args: {
       broker.dispatch({
         kind: "set_route",
         route: { provider: target.provider, model: target.model },
+        source: "resume",
+        requestedModel: target.model,
         fastMode: target.fastMode ?? fastModeForProvider(runtimeConfig, target.provider),
       });
     } else if (broker.read().model !== target.model) {
       broker.dispatch({
         kind: "set_route",
         route: { provider: target.provider, model: target.model },
+        source: "resume",
+        requestedModel: target.model,
         fastMode: target.fastMode ?? fastModeForProvider(runtimeConfig, target.provider),
       });
     }
@@ -322,6 +373,7 @@ function restoreBrokerStateOnResume(args: {
   }
 }
 
+/** Returns whether a removed sign-in needs to be recorded once the broker is restored. */
 export function hydrateSessionFromRecords(args: {
   session: Session;
   id: string;
@@ -329,14 +381,14 @@ export function hydrateSessionFromRecords(args: {
   modelRecords?: SessionRecord[];
   usageRecords: UsageRecord[];
   chainHead: string | null;
-  systemInjections?: SystemInjectionEntry[];
+  systemInjections?: SystemInjectionEvent[];
   pasteStoreRef: MutableRef<PasteStore>;
   createPasteStore: (sessionId: string) => PasteStore;
   /** Precomputed model messages; when omitted, derived from modelRecords once. */
   messages?: ReturnType<typeof sanitizeMessages>;
   /** Ledger from the load pass; when omitted, the records are hydrated here. */
   preservedImageLedger?: PreservedImageLedger | undefined;
-}): void {
+}): boolean {
   const {
     session,
     id,
@@ -350,7 +402,13 @@ export function hydrateSessionFromRecords(args: {
     messages,
     preservedImageLedger,
   } = args;
+  const previousId = session.id;
   session.id = id;
+  session.restoreSignIns(records.findLast((record) => record.type === "session_meta"));
+  rebindSessionSignIns(previousId, session);
+  const releasedSignIns = releaseRemovedSignIns(session);
+  session.historyOrigin = "cold_resume";
+  session.heldLines = null;
   session.preservedImageLedger =
     preservedImageLedger ?? hydratePreservedImages([records, modelRecords]);
   pasteStoreRef.current = createPasteStore(session.id);
@@ -362,9 +420,16 @@ export function hydrateSessionFromRecords(args: {
   session.usageRecords.splice(0, session.usageRecords.length, ...usageRecords);
   session.systemInjections.splice(0, session.systemInjections.length, ...systemInjections);
   session.hookEvents.splice(0, session.hookEvents.length);
-  const hydratedMessages = messages ?? sanitizeMessages(sessionRecordsToMessages(modelRecords));
+  const hydratedMessages =
+    messages ??
+    sanitizeMessages(sessionRecordsToMessages(modelRecords), {
+      preserveToolReferences: true,
+      preservePromptSubmitContext: true,
+    });
   session.messages.splice(0, session.messages.length, ...hydratedMessages);
+  restoreSessionOpening(session.id, records);
   restoreReadStateFromRecords(modelRecords);
+  restoreDiscoveredToolsFromRecords(modelRecords);
   restoreSessionTasks(modelRecords);
   const archiveRecords = records
     .filter(
@@ -377,128 +442,28 @@ export function hydrateSessionFromRecords(args: {
     }));
   session.toolOutputArchive = restoreToolOutputArchive(session.messages, archiveRecords);
   session.pendingMeta = null;
-}
-
-function lastCompactionBoundaryIndex(records: readonly SessionRecord[]): number {
-  for (let i = records.length - 1; i >= 0; i -= 1) {
-    const rec = records[i];
-    if (rec?.type === "compaction_mark" && isCompactionBoundary(rec)) return i;
-  }
-  return -1;
+  return releasedSignIns;
 }
 
 /**
- * The user input queued since the last compaction that no later record delivered or
- * withdrew, oldest first.
- *
- * A queued user input that reached the model was persisted as a later user_message
- * (the queue drain records each delivered entry; the post-turn promotion delivers
- * every drained entry as ONE user_message joined by "\n\n" in queue order). Each
- * delivery consumes the in-order pending entries that reconstruct its text exactly —
- * one entry for a per-entry delivery or dequeue marker, several for a combined
- * promotion. A partial reconstruction consumes nothing (never guess), and queued
- * slash commands never reach the model as message text (the queue drain keeps them
- * out of the drained batch), so they are never pending.
+ * Rebuilds the system injections a resumed or rewound conversation still owes the
+ * model, from its records and its side-store log. Input the user queued is never put
+ * back: a session that closed with input still queued leaves that input unsent.
  */
-export function pendingQueuedInput(records: readonly SessionRecord[]): InjectionQueuedRecord[] {
-  const queued: InjectionQueuedRecord[] = [];
-  const pending = new Set<InjectionQueuedRecord>();
-  const consumeDelivery = (delivered: string): void => {
-    // Whole-text match first: a per-entry delivery consumes its own entry even
-    // when that entry contains "\n\n" (which the greedy split below could
-    // otherwise mis-decompose against other pendings).
-    for (const entry of queued) {
-      if (pending.has(entry) && entry.text === delivered) {
-        pending.delete(entry);
-        return;
-      }
-    }
-    const matched: InjectionQueuedRecord[] = [];
-    let pos = 0;
-    for (const entry of queued) {
-      if (!pending.has(entry)) continue;
-      if (pos >= delivered.length) break;
-      if (!delivered.startsWith(entry.text, pos)) continue;
-      const end = pos + entry.text.length;
-      if (end === delivered.length) {
-        matched.push(entry);
-        pos = end;
-        break;
-      }
-      if (delivered.slice(end, end + 2) !== "\n\n") continue;
-      matched.push(entry);
-      pos = end + 2;
-    }
-    if (pos !== delivered.length) return;
-    for (const entry of matched) pending.delete(entry);
-  };
+export function replaySystemInjectionsFromRecords(
+  records: readonly SessionRecord[],
+  agent: Agent,
+  systemInjections: readonly SystemInjectionEvent[],
+): void {
+  agent.discardInjections();
   for (let i = lastCompactionBoundaryIndex(records) + 1; i < records.length; i += 1) {
     const rec = records[i];
-    if (rec?.type === "injection_queued") {
-      if (rec.source === "user" && !rec.text.trim().startsWith("/")) {
-        queued.push(rec);
-        pending.add(rec);
-      }
-      continue;
-    }
-    const delivered =
-      rec?.type === "user_message"
-        ? rec.content
-        : rec?.type === "injection_dequeued"
-          ? rec.text
-          : null;
-    if (delivered !== null) consumeDelivery(delivered);
-  }
-  return queued.filter((entry) => pending.has(entry));
-}
-
-/** Rebuilds the pending injections a resumed session still owes the model. */
-export function replayInjectionsFromRecords(
-  records: SessionRecord[],
-  agent: Agent,
-  systemInjections?: readonly SystemInjectionEntry[],
-): void {
-  replayInjections(records, agent, {
-    queuedInput: new Set(pendingQueuedInput(records)),
-    systemInjections,
-  });
-}
-
-/** Rebuilds only the system's pending injections, for records whose queued input was withdrawn. */
-export function replaySystemInjectionsFromRecords(
-  records: SessionRecord[],
-  agent: Agent,
-  systemInjections?: readonly SystemInjectionEntry[],
-): void {
-  replayInjections(records, agent, { queuedInput: new Set(), systemInjections });
-}
-
-function replayInjections(
-  records: SessionRecord[],
-  agent: Agent,
-  replay: {
-    queuedInput: ReadonlySet<InjectionQueuedRecord>;
-    systemInjections: readonly SystemInjectionEntry[] | undefined;
-  },
-): void {
-  agent.injections.drain();
-  const lastCompactIdx = lastCompactionBoundaryIndex(records);
-  for (let i = lastCompactIdx + 1; i < records.length; i += 1) {
-    const rec = records[i];
     if (rec?.type !== "injection_queued") continue;
-    if (rec.source === "user" && !replay.queuedInput.has(rec)) continue;
+    if (rec.source === "user") continue;
     agent.pushInjectionInMemoryOnly(rec.text);
   }
-  const activeSessionId = getActiveSessionId();
-  const storedSystemInjections =
-    replay.systemInjections ??
-    (activeSessionId ? loadSystemInjectionsForSession(activeSessionId, process.cwd()) : []);
-  for (const entry of systemInjectionsAfterCompact(
-    storedSystemInjections,
-    lastCompactIdx,
-    records.length,
-  )) {
-    agent.pushInjectionInMemoryOnly(entry.text);
+  for (const text of pendingSystemInjections(systemInjections, records)) {
+    agent.restorePersistedInjection(text);
   }
 }
 
@@ -506,8 +471,19 @@ export function hasMessageRecords(session: Session): boolean {
   return session.records.some(isMessageRecord);
 }
 
-export function isMessageRecord(record: SessionRecord): boolean {
-  return record.type === "user_message" || record.type === "assistant_message";
+/** A resume refused because another running process holds the session. */
+export class SessionHeldError extends Error {
+  constructor(
+    readonly sessionId: string,
+    readonly holder: SessionRegistryEntry,
+  ) {
+    super(`Session ${sessionId} is open in ${sessionHolderLabel(holder)}.`);
+  }
+}
+
+/** Why a resume stopped: another running process holds the session, and how to go on anyway. */
+export function heldSessionText(sessionId: string, holder: SessionRegistryEntry): string {
+  return `Session ${sessionId} is open in ${sessionHolderLabel(holder)}.\nTo continue it in a copy: otherside --resume ${sessionId} --fork-session`;
 }
 
 /**

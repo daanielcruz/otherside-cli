@@ -141,7 +141,7 @@ describe("codex wire-request-golden", () => {
   it("main", () => {
     const ctx: RequestContext = {
       provider: "codex",
-      model: "gpt-5.6-terra",
+      model: "gpt-6.1-terra",
       effort: "high",
       permissionMode: "default",
       sessionId: "session-fixture",
@@ -202,7 +202,7 @@ describe("codex wire-request-golden", () => {
       installation_id: "installation-fixture",
       session_id: "session-fixture",
       thread_id: "thread-fixture",
-      thread_source: "user",
+      analytics_enabled: false,
       turn_id: "turn-fixture",
       window_id: "thread-fixture:0",
       request_kind: "turn",
@@ -233,7 +233,7 @@ describe("codex wire-request-golden", () => {
   it("fork", () => {
     const ctx: RequestContext = {
       provider: "codex",
-      model: "gpt-5.6-terra",
+      model: "gpt-6.1-terra",
       effort: "high",
       permissionMode: "default",
       sessionId: "session-fixture",
@@ -339,7 +339,7 @@ describe("codex wire-request-golden", () => {
   it("keeps prewarm in the current window without a turn identity", () => {
     const ctx: RequestContext = {
       provider: "codex",
-      model: "gpt-5.6-terra",
+      model: "gpt-6.1-terra",
       effort: "medium",
       permissionMode: "default",
       sessionId: "prewarm-session-fixture",
@@ -364,7 +364,7 @@ describe("codex wire-request-golden", () => {
       window_number: 2,
       context_window_id: requestMetadata.turnMetadata.context_window_id,
       request_kind: "prewarm",
-      thread_source: "user",
+      analytics_enabled: false,
       sandbox:
         process.platform === "darwin"
           ? "seatbelt"
@@ -375,7 +375,8 @@ describe("codex wire-request-golden", () => {
       auto_review_enabled: false,
       node_repl_auto_review_required: true,
       node_repl_disabled: false,
-      workspaces: {},
+      model: ctx.model,
+      reasoning_effort: "medium",
     });
     expect(requestMetadata.turnMetadata.context_window_id).toMatch(
       /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/,
@@ -416,7 +417,7 @@ describe("codex wire-request-golden", () => {
     const sessionId = `window-fixture-${crypto.randomUUID()}`;
     const ctx: RequestContext = {
       provider: "codex",
-      model: "gpt-5.6-terra",
+      model: "gpt-6.1-terra",
       effort: "medium",
       permissionMode: "default",
       sessionId,

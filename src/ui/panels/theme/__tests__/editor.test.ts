@@ -1,7 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { removeScratch } from "@/kernel/std/testing/remove-scratch.ts";
 import { readStoredThemeBySlug, type StoredTheme } from "@/kernel/theme/store.ts";
 import { ThemeEditor } from "@/ui/panels/theme/editor.ts";
 
@@ -17,7 +18,7 @@ beforeEach(() => {
 afterEach(() => {
   if (previous === undefined) delete process.env.OTHERSIDE_CONFIG_DIR;
   else process.env.OTHERSIDE_CONFIG_DIR = previous;
-  rmSync(root, { recursive: true, force: true });
+  removeScratch(root);
 });
 
 function stored(overrides: Record<string, string>): StoredTheme {

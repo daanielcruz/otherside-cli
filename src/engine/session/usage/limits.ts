@@ -1,3 +1,9 @@
+import {
+  type QuotaSubject,
+  sessionQuotaAccount,
+  subjectQuotaAccount,
+} from "@/engine/accounts/quota-account.ts";
+import type { SessionSignInRef } from "@/engine/accounts/session-sign-in.ts";
 import { formatQuotaWarningMessage } from "@/engine/session/usage/format.ts";
 import {
   isRoutingUsageExpired,
@@ -7,8 +13,15 @@ import {
   type RoutingUsageInput,
   routingUsageFromUsageLimits,
 } from "@/engine/session/usage/routing-usage-normalize.ts";
-import { scopeWarnsForAllocations } from "@/engine/session/usage/scope-applicability.ts";
-import { QUOTA_BLOCK_RATIO, QUOTA_WARN_RATIO } from "@/engine/session/usage/thresholds.ts";
+import {
+  modelScopeApplicability,
+  scopeWarnsForAllocations,
+} from "@/engine/session/usage/scope-applicability.ts";
+import {
+  QUOTA_BLOCK_PCT,
+  QUOTA_BLOCK_RATIO,
+  QUOTA_WARN_RATIO,
+} from "@/engine/session/usage/thresholds.ts";
 import {
   type ProviderAllocation,
   QUOTA_STATUSES,
@@ -29,7 +42,8 @@ import {
   type UsageWarning,
   type WindowUtilizationReading,
 } from "@/kernel/channels/usage-limits.ts";
-import type { ProviderId } from "@/kernel/std/types/provider-ids.ts";
+import type { ProviderId, ProviderModelRoute } from "@/kernel/std/types/provider-ids.ts";
+import type { QuotaAccount } from "@/kernel/std/types/quota-account.ts";
 
 export type {
   ProviderAllocation,
@@ -56,20 +70,78 @@ const SWEEP_INTERVAL_MS = 30_000;
 /** Scope key used by every provider-only compatibility API (setRoutingUsage, setExtraUsageWarning, ...). */
 const GLOBAL_SCOPE_KEY = "global";
 
-let raw: RawUtilization = {};
-let limits: UsageLimitState = defaultLimits();
-let observed = false;
-
 type ScopeMap = Record<string, ScopedQuotaEntry>;
+
 /**
- * Provider -> scope key -> scoped entry. This is the single SoT for both
- * quota warnings and routing eligibility: every provider-only API below
+ * Everything observed for one account. `scopes` is the single SoT for both
+ * quota warnings and routing eligibility: every single-scope API below
  * (setExtraUsageWarning, setRoutingUsage, setProviderQuotaObservation) is a
- * compatibility shim that reads/writes the "global" scope of this map, while
- * the plural quota-warning API (applyScopedQuotaWarnings) replaces a
- * provider's whole scope map atomically.
+ * compatibility shim that reads/writes its "global" scope, while the plural
+ * quota-warning API (applyScopedQuotaWarnings) replaces the whole scope map
+ * atomically.
  */
-const scopesByProvider: Partial<Record<ProviderId, ScopeMap>> = {};
+interface AccountQuota {
+  readonly provider: ProviderId;
+  scopes: ScopeMap;
+  /** Anthropic's own window readings and limit state, as its headers and usage read report them. */
+  raw: RawUtilization;
+  limits: UsageLimitState;
+  limitsObserved: boolean;
+  /** When the snapshot being applied was read; set only while it is applied. */
+  snapshotReadAtEpochMs?: number | undefined;
+}
+
+const quotaByAccount = new Map<string, AccountQuota>();
+
+function unobservedQuota(provider: ProviderId): AccountQuota {
+  return { provider, scopes: {}, raw: {}, limits: defaultLimits(), limitsObserved: false };
+}
+
+/** What is known of an account, for a reader: an unobserved account is not stored by asking. */
+function quotaOf(account: QuotaAccount): AccountQuota {
+  return quotaByAccount.get(account.id) ?? unobservedQuota(account.provider);
+}
+
+function sessionQuota(
+  provider: ProviderId,
+  session: SessionSignInRef | null | undefined,
+): AccountQuota {
+  return quotaOf(sessionQuotaAccount(session, provider));
+}
+
+/** The record a writer changes. */
+function quotaFor(subject: QuotaSubject): AccountQuota {
+  const account = subjectQuotaAccount(subject);
+  const existing = quotaByAccount.get(account.id);
+  if (existing) return existing;
+  const created = unobservedQuota(account.provider);
+  quotaByAccount.set(account.id, created);
+  return created;
+}
+
+function observedProviders(): ProviderId[] {
+  return [...new Set([...quotaByAccount.values()].map(({ provider }) => provider))];
+}
+
+export function applyProviderQuotaSnapshot(
+  subject: QuotaSubject,
+  observedAtEpochMs: number,
+  apply: () => void,
+): boolean {
+  const quota = quotaFor(subject);
+  const latest = Math.max(
+    ...Object.values(quota.scopes).map((entry) => entry.routing?.observedAtEpochMs ?? -Infinity),
+  );
+  if (latest > observedAtEpochMs) return false;
+  const previous = quota.snapshotReadAtEpochMs;
+  quota.snapshotReadAtEpochMs = observedAtEpochMs;
+  try {
+    apply();
+  } finally {
+    quota.snapshotReadAtEpochMs = previous;
+  }
+  return true;
+}
 
 const listeners = new Set<() => void>();
 let sweepTimer: ReturnType<typeof setInterval> | undefined;
@@ -119,9 +191,7 @@ function isScopeLive(entry: ScopedQuotaEntry, atEpochMs = Date.now()): boolean {
  */
 export function sweepExpiredRoutingUsage(atEpochMs = Date.now()): boolean {
   let removed = false;
-  for (const provider of Object.keys(scopesByProvider) as ProviderId[]) {
-    const scopes = scopesByProvider[provider];
-    if (!scopes) continue;
+  for (const { scopes } of quotaByAccount.values()) {
     for (const key of Object.keys(scopes)) {
       const entry = scopes[key];
       if (entry === undefined || entry.routing === null) continue;
@@ -129,7 +199,6 @@ export function sweepExpiredRoutingUsage(atEpochMs = Date.now()): boolean {
       delete scopes[key];
       removed = true;
     }
-    if (Object.keys(scopes).length === 0) delete scopesByProvider[provider];
   }
   if (removed) emit();
   return removed;
@@ -151,8 +220,8 @@ export function stopUsageSweepTimerForTests(): void {
   sweepTimer = undefined;
 }
 
-export function getRawUtilization(): RawUtilization {
-  return raw;
+export function getRawUtilization(session?: SessionSignInRef | null): RawUtilization {
+  return sessionQuota("anthropic", session).raw;
 }
 
 const RAW_WINDOW_BLOCK_RATIO = QUOTA_BLOCK_RATIO;
@@ -162,30 +231,29 @@ const RAW_WINDOW_BLOCK_RATIO = QUOTA_BLOCK_RATIO;
 // account-wide limit. Retained for compatibility; providerRouteability now
 // derives the same gate generically from the provider+scope SoT.
 export function isRawWindowExhausted(window: RateLimitWindow, atEpochMs = Date.now()): boolean {
-  const entry = raw[window];
+  const entry = getRawUtilization()[window];
   if (!entry) return false;
   if (entry.resetsAt * 1000 <= atEpochMs) return false;
   return entry.utilization >= RAW_WINDOW_BLOCK_RATIO;
 }
 
-export function getCurrentLimits(): UsageLimitState {
-  return limits;
+export function getCurrentLimits(session?: SessionSignInRef | null): UsageLimitState {
+  return sessionQuota("anthropic", session).limits;
 }
 
-export function getUsageLimitSnapshot(): UsageLimitSnapshot {
+export function getUsageLimitSnapshot(session?: SessionSignInRef | null): UsageLimitSnapshot {
+  const { raw, limits } = sessionQuota("anthropic", session);
   return {
     raw: { ...raw },
     limits: { ...limits },
-    warning: getCurrentWarning(),
-    routing: getRoutingUsageSnapshot(),
+    warning: getCurrentWarning(session),
+    routing: getRoutingUsageSnapshot(session),
   };
 }
 
 /**
- * Header/legacy Anthropic usage write: preserves raw/limits (used by
- * getRawUtilization/getCurrentLimits and the /usage panel) and atomically
- * writes an Anthropic "global" compatibility scope so response-header-only
- * callers (ingestAnthropicHeaders) keep working without a full fetch. When
+ * A complete Anthropic usage write replaces the raw readings and scopes.
+ * It writes an Anthropic "global" compatibility scope. When
  * `raw.seven_day_fable` is present it also (re)writes the Fable family scope
  * generically, so a raw-only caller still gates just the Fable model. A
  * fetched Anthropic usage observation (applyAnthropicUsageLimits) replaces
@@ -194,60 +262,130 @@ export function getUsageLimitSnapshot(): UsageLimitSnapshot {
 export function setUsageLimits(
   nextRaw: RawUtilization,
   nextLimits: UsageLimitState,
-  options: { emit?: boolean } = {},
+  options: { emit?: boolean; account?: QuotaAccount } = {},
 ): void {
   ensureUsageSweepTimer();
-  const observedAtEpochMs = Date.now();
-  raw = nextRaw;
-  limits = nextLimits;
-  observed = true;
-  delete scopesByProvider.anthropic;
-
-  putScope("anthropic", {
-    scopeKey: GLOBAL_SCOPE_KEY,
-    displayLabel: "Anthropic usage limit",
-    applicability: { type: "global" },
-    warning: getCurrentWarning(),
-    routing: routingUsageFromUsageLimits(nextLimits, observedAtEpochMs),
-  });
+  const quota = quotaFor(options.account ?? "anthropic");
+  const observedAtEpochMs = quota.snapshotReadAtEpochMs ?? Date.now();
+  quota.limitsObserved = true;
+  quota.raw = nextRaw;
+  quota.scopes = {};
+  writeAnthropicStatus(
+    quota,
+    nextLimits,
+    routingUsageFromUsageLimits(nextLimits, observedAtEpochMs),
+  );
 
   const fableWindow = nextRaw.seven_day_fable;
   if (fableWindow) {
-    putScope("anthropic", {
+    putScope(quota, {
       scopeKey: "seven_day_fable",
       displayLabel: "Anthropic Fable limit",
       applicability: { type: "family", id: "fable" },
       warning: null,
       routing: routingFromRawWindow(fableWindow, observedAtEpochMs),
     });
-  } else {
-    removeScope("anthropic", "seven_day_fable");
   }
 
   if (options.emit !== false) emit();
 }
 
-export function clearUsageLimits(): void {
-  raw = {};
-  limits = defaultLimits();
-  observed = false;
-  delete scopesByProvider.anthropic;
-  emit();
+function writeAnthropicStatus(
+  quota: AccountQuota,
+  state: UsageLimitState,
+  routing: RoutingUsageState | null,
+): void {
+  quota.limits = state;
+  putScope(quota, {
+    scopeKey: GLOBAL_SCOPE_KEY,
+    displayLabel: "Anthropic usage limit",
+    applicability: { type: "global" },
+    warning: limitWarning(quota),
+    routing,
+  });
 }
 
-/** Clear one provider's complete quota observation after its credential identity changes. */
-export function clearProviderQuotaObservations(provider: ProviderId): void {
-  if (provider === "anthropic") {
-    clearUsageLimits();
-    return;
+/** Response headers describe individual windows, not a full account snapshot. */
+export function mergeAnthropicUsageHeaders(
+  readings: RawUtilization,
+  status: UsageLimitState,
+  subject: QuotaSubject = "anthropic",
+): void {
+  ensureUsageSweepTimer();
+  const now = Date.now();
+  const quota = quotaFor(subject);
+  const { scopes } = quota;
+  quota.limitsObserved = true;
+  const raw: RawUtilization = Object.fromEntries(
+    Object.entries(quota.raw).filter(([, entry]) => entry.resetsAt * 1000 > now),
+  );
+  quota.raw = raw;
+  if (readings.overage) raw.overage = readings.overage;
+  for (const window of ["five_hour", "seven_day"] as const) {
+    const reading = readings[window];
+    if (!reading) continue;
+    const previous = scopes[window];
+    if (previous?.routing && isScopeLive(previous, now) && isRoutingStateBlocking(previous.routing))
+      continue;
+    raw[window] = reading;
+    putScope(quota, {
+      scopeKey: window,
+      displayLabel: previous?.displayLabel ?? "Anthropic usage limit",
+      applicability: { type: "global" },
+      warning: null,
+      routing: routingFromRawWindow(reading, now),
+    });
   }
-  if (scopesByProvider[provider] === undefined) return;
-  delete scopesByProvider[provider];
+
+  // Only complete window readings can establish tracking, not a warning threshold.
+  const routing = routingUsageFromUsageLimits({ ...status, utilization: undefined }, now);
+  if (canReplaceHeaderStatus(quota, routing, now)) {
+    writeAnthropicStatus(quota, status, routing);
+  }
   emit();
 }
 
-export function hasObservedUsageLimits(): boolean {
-  return observed;
+/** A partial response cannot shorten a refusal or clear active extra usage. */
+function canReplaceHeaderStatus(
+  { scopes, limits }: AccountQuota,
+  next: RoutingUsageState | null,
+  now: number,
+): boolean {
+  const prior = scopes[GLOBAL_SCOPE_KEY];
+  if (!prior?.routing || !isScopeLive(prior, now)) return true;
+  if (next && isRoutingUsageExpired(next, now)) return false;
+  const rejection = next?.balanceStatus === "exhausted";
+  if (!isRoutingStateBlocking(prior.routing)) return !limits.isOverageActive || rejection;
+  if (!rejection) return false;
+  return (next.resetsAtEpochMs ?? Infinity) >= (prior.routing.resetsAtEpochMs ?? 0);
+}
+
+export function clearUsageLimits(): void {
+  quotaByAccount.delete(subjectQuotaAccount("anthropic").id);
+  emit();
+}
+
+/** Clear one account's complete quota observation; every other account keeps its own. */
+export function clearProviderQuotaObservations(subject: QuotaSubject): void {
+  if (quotaByAccount.delete(subjectQuotaAccount(subject).id)) emit();
+}
+
+/** Forget the accounts of `provider` that no stored sign-in names any more. */
+export function retainQuotaObservations(
+  provider: ProviderId,
+  storedAccountIds: ReadonlySet<string>,
+): void {
+  let dropped = false;
+  for (const [id, quota] of quotaByAccount) {
+    if (quota.provider !== provider || storedAccountIds.has(id)) continue;
+    quotaByAccount.delete(id);
+    dropped = true;
+  }
+  if (dropped) emit();
+}
+
+export function hasObservedUsageLimits(session?: SessionSignInRef | null): boolean {
+  return sessionQuota("anthropic", session).limitsObserved;
 }
 
 /**
@@ -260,27 +398,16 @@ export function hasObservedUsageLimits(): boolean {
  * common `setExtraUsageWarning(provider, null)` test/afterEach idiom a full
  * "this provider has nothing to report" reset regardless of scope count.
  */
-export function setExtraUsageWarning(provider: ProviderId, next: UsageWarning | null): void {
+export function setExtraUsageWarning(subject: QuotaSubject, next: UsageWarning | null): void {
+  const quota = quotaFor(subject);
   if (next === null) {
-    if (clearProviderWarningScopes(provider)) emit();
+    if (clearWarningScopes(quota)) emit();
     return;
   }
-  if (
-    writeScopeWarning(
-      provider,
-      GLOBAL_SCOPE_KEY,
-      next,
-      () => ({ type: "global" }),
-      () => defaultGlobalDisplayLabel(provider),
-    )
-  ) {
-    emit();
-  }
+  if (writeScopeWarning(quota, GLOBAL_SCOPE_KEY, next)) emit();
 }
 
-function clearProviderWarningScopes(provider: ProviderId): boolean {
-  const scopes = scopesByProvider[provider];
-  if (!scopes) return false;
+function clearWarningScopes({ scopes }: AccountQuota): boolean {
   let changed = false;
   for (const key of Object.keys(scopes)) {
     const entry = scopes[key];
@@ -289,62 +416,56 @@ function clearProviderWarningScopes(provider: ProviderId): boolean {
     if (entry.routing === null) delete scopes[key];
     else scopes[key] = { ...entry, warning: null };
   }
-  if (Object.keys(scopes).length === 0) delete scopesByProvider[provider];
   return changed;
 }
 
 export interface ProviderQuotaObservation {
   warning: UsageWarning | null;
-  /** Routing-state target; defaults to the warning's provider. */
-  routingProvider?: ProviderId | undefined;
+  /** Routing-state target; defaults to the warning's account. */
+  routingSubject?: QuotaSubject | undefined;
   /** Null clears the routing entry (nothing observed for this refresh). */
   routing: RoutingUsageInput | RoutingUsageState | null;
 }
 
 /**
- * Atomic per-provider quota observation: one fetch writes the warning and the
+ * Atomic per-account quota observation: one fetch writes the warning and the
  * routing (eligibility) state together and emits at most once, so the /usage
  * bars, the statusline warning, and routing eligibility can never observe half
  * of a refresh. Legacy single-scope compatibility API: targets each side's
  * "global" scope.
  */
 export function setProviderQuotaObservation(
-  provider: ProviderId,
+  subject: QuotaSubject,
   observation: ProviderQuotaObservation,
 ): void {
   ensureUsageSweepTimer();
   const warningChanged = writeScopeWarning(
-    provider,
+    quotaFor(subject),
     GLOBAL_SCOPE_KEY,
     observation.warning,
-    () => ({ type: "global" }),
-    () => defaultGlobalDisplayLabel(provider),
   );
-  const routingProvider = observation.routingProvider ?? provider;
   const routingChanged = writeScopeRouting(
-    routingProvider,
+    quotaFor(observation.routingSubject ?? subject),
     GLOBAL_SCOPE_KEY,
     observation.routing,
-    () => ({ type: "global" }),
-    () => defaultGlobalDisplayLabel(routingProvider),
   );
   if (warningChanged || routingChanged) emit();
 }
 
 /**
- * Atomically replace a provider's COMPLETE scope map (every scope not
+ * Atomically replace an account's COMPLETE scope map (every scope not
  * present in `observations` is dropped) and emit at most once. This is the
  * write path for the plural quota-warning API (applyScopedQuotaWarnings) and
  * for providers whose fetched usage carries several concurrently-live
  * windows/families (Anthropic, Codex, Antigravity).
  */
 export function replaceProviderQuotaObservations(
-  provider: ProviderId,
+  subject: QuotaSubject,
   observations: readonly ProviderScopeObservation[],
 ): void {
   ensureUsageSweepTimer();
-  const previous = scopesByProvider[provider];
-  const hadPrevious = previous !== undefined && Object.keys(previous).length > 0;
+  const quota = quotaFor(subject);
+  const hadPrevious = Object.keys(quota.scopes).length > 0;
   const nextMap: ScopeMap = {};
   for (const obs of observations) {
     nextMap[obs.scopeKey] = {
@@ -354,13 +475,11 @@ export function replaceProviderQuotaObservations(
       warning: obs.warning,
       // A full replacement is a complete current observation. Never inherit a
       // prior reset/utilization into a newly reported scope with missing data.
-      routing: normalizeRoutingUsageInput(obs.routing, null),
+      routing: normalizeAccountRoutingUsage(quota, obs.routing, null),
     };
   }
-  const hasNext = Object.keys(nextMap).length > 0;
-  if (hasNext) scopesByProvider[provider] = nextMap;
-  else delete scopesByProvider[provider];
-  if (hadPrevious || hasNext) emit();
+  quota.scopes = nextMap;
+  if (hadPrevious || observations.length > 0) emit();
 }
 
 export interface ProviderScopeObservation {
@@ -378,17 +497,20 @@ export interface ProviderScopeObservation {
  * warning is computed once at write time (setUsageLimits / the fetched
  * replacement) and stored like any other provider's scope.
  */
-export function warningForProvider(provider: ProviderId): UsageWarning | null {
-  return worstLiveWarningEntryForProvider(provider)?.warning ?? null;
+export function warningForProvider(
+  provider: ProviderId,
+  session?: SessionSignInRef | null,
+): UsageWarning | null {
+  return worstLiveWarningEntryForProvider(provider, null, Date.now(), session)?.warning ?? null;
 }
 
 function worstLiveWarningEntryForProvider(
   provider: ProviderId,
   allocations: readonly ProviderAllocation[] | null = null,
   atEpochMs = Date.now(),
+  session?: SessionSignInRef | null,
 ): ScopedQuotaEntry | null {
-  const scopes = scopesByProvider[provider];
-  if (!scopes) return null;
+  const { scopes } = sessionQuota(provider, session);
   let worst: ScopedQuotaEntry | null = null;
   for (const entry of Object.values(scopes)) {
     if (entry === undefined || entry.warning === null) continue;
@@ -423,18 +545,23 @@ function worseWarningEntry(left: ScopedQuotaEntry, right: ScopedQuotaEntry): Sco
  * scopes reach every allocated model of that provider). Without a source
  * (headless, tests), every observed provider and scope is considered.
  */
-export function worstProviderWarning(): UsageWarning | null {
+export function worstProviderWarning(session?: SessionSignInRef | null): UsageWarning | null {
   const allocations = currentAllocations();
+  const atEpochMs = Date.now();
   let worst: ScopedQuotaEntry | null = null;
-  for (const provider of Object.keys(scopesByProvider) as ProviderId[]) {
+  for (const provider of observedProviders()) {
     if (allocations !== null && !allocations.some((route) => route.provider === provider)) continue;
-    const entry = worstLiveWarningEntryForProvider(provider, allocations);
+    const entry = worstLiveWarningEntryForProvider(provider, allocations, atEpochMs, session);
     if (entry !== null) worst = worst === null ? entry : worseWarningEntry(worst, entry);
   }
   return worst?.warning ?? null;
 }
 
-export function getCurrentWarning(): UsageWarning | null {
+export function getCurrentWarning(session?: SessionSignInRef | null): UsageWarning | null {
+  return limitWarning(sessionQuota("anthropic", session));
+}
+
+function limitWarning({ raw, limits }: AccountQuota): UsageWarning | null {
   // limits reset fields are unix seconds. Suppress stale header observations
   // until a fresh response rewrites the compatibility scope.
   const usingOverage = limits.isOverageActive;
@@ -468,16 +595,19 @@ export function getCurrentWarning(): UsageWarning | null {
 }
 
 /** Legacy provider-wide getter: derives the worst live scoped routing state (blocking/exhausted first, then highest utilization). */
-export function getRoutingUsage(provider: ProviderId): RoutingUsageState | null {
-  return worstLiveRoutingForProvider(provider);
+export function getRoutingUsage(
+  provider: ProviderId,
+  session?: SessionSignInRef | null,
+): RoutingUsageState | null {
+  return worstLiveRoutingForProvider(provider, Date.now(), session);
 }
 
 function worstLiveRoutingForProvider(
   provider: ProviderId,
   atEpochMs = Date.now(),
+  session?: SessionSignInRef | null,
 ): RoutingUsageState | null {
-  const scopes = scopesByProvider[provider];
-  if (!scopes) return null;
+  const { scopes } = sessionQuota(provider, session);
   let best: RoutingUsageState | null = null;
   for (const entry of Object.values(scopes)) {
     if (entry === undefined || entry.routing === null) continue;
@@ -488,15 +618,15 @@ function worstLiveRoutingForProvider(
 }
 
 /** True when a routing state is at/over the block gate: exhausted balance, or a tracked/partial window >= 100% raw. */
-function isRoutingStateBlocking(state: RoutingUsageState): boolean {
+export function isRoutingStateBlocking(state: RoutingUsageState): boolean {
   if (state.balanceStatus === "exhausted") return true;
   if (state.balanceStatus === "available") return false;
   if (state.utilizationPct === undefined) return false;
   if (state.trackingStatus !== "tracked" && state.trackingStatus !== "partial") return false;
-  return state.utilizationPct >= RAW_WINDOW_BLOCK_RATIO * 100;
+  return state.utilizationPct >= QUOTA_BLOCK_PCT;
 }
 
-function worseRoutingState(a: RoutingUsageState, b: RoutingUsageState): RoutingUsageState {
+export function worseRoutingState(a: RoutingUsageState, b: RoutingUsageState): RoutingUsageState {
   const aBlocking = isRoutingStateBlocking(a);
   const bBlocking = isRoutingStateBlocking(b);
   if (aBlocking !== bBlocking) return aBlocking ? a : b;
@@ -505,15 +635,14 @@ function worseRoutingState(a: RoutingUsageState, b: RoutingUsageState): RoutingU
   return aUtil >= bUtil ? a : b;
 }
 
-export function getRoutingUsageSnapshot(): RoutingUsageSnapshot {
+export function getRoutingUsageSnapshot(session?: SessionSignInRef | null): RoutingUsageSnapshot {
   const byProvider: Partial<Record<ProviderId, RoutingUsageState>> = {};
   const byProviderScope: Partial<Record<ProviderId, Record<string, ScopedQuotaEntry>>> = {};
   const atEpochMs = Date.now();
-  for (const provider of Object.keys(scopesByProvider) as ProviderId[]) {
-    const worst = worstLiveRoutingForProvider(provider, atEpochMs);
+  for (const provider of observedProviders()) {
+    const { scopes } = sessionQuota(provider, session);
+    const worst = worstLiveRoutingForProvider(provider, atEpochMs, session);
     if (worst !== null) byProvider[provider] = worst;
-    const scopes = scopesByProvider[provider];
-    if (!scopes) continue;
     const liveScopes: Record<string, ScopedQuotaEntry> = {};
     let any = false;
     for (const [key, entry] of Object.entries(scopes)) {
@@ -532,9 +661,11 @@ export function getRoutingUsageSnapshot(): RoutingUsageSnapshot {
  * Callers (providerRouteability) filter this down to the scopes applicable to
  * a given model themselves.
  */
-export function getProviderScopeEntries(provider: ProviderId): ScopedQuotaEntry[] {
-  const scopes = scopesByProvider[provider];
-  if (!scopes) return [];
+export function getProviderScopeEntries(
+  provider: ProviderId,
+  session?: SessionSignInRef | null,
+): ScopedQuotaEntry[] {
+  const { scopes } = sessionQuota(provider, session);
   const atEpochMs = Date.now();
   const out: ScopedQuotaEntry[] = [];
   for (const entry of Object.values(scopes)) {
@@ -554,42 +685,52 @@ function deepCopyScopeEntry(entry: ScopedQuotaEntry): ScopedQuotaEntry {
   };
 }
 
+const SERVER_REFUSAL_SCOPE_PREFIX = "server-refusal:";
+
+/** Whether a scope holds a quota refusal a model request received from the server. */
+export function isServerRefusalScope(scopeKey: string): boolean {
+  return scopeKey.startsWith(SERVER_REFUSAL_SCOPE_PREFIX);
+}
+
+/**
+ * Keeps the quota refusal a model request received: the refused model routes as
+ * exhausted until the reset the server named. A later usage read replaces it like
+ * any older observation.
+ */
+export function recordServerQuotaRefusal(
+  route: ProviderModelRoute,
+  resetsAtEpochMs: number,
+  observedAtEpochMs = Date.now(),
+  subject: QuotaSubject = route.provider,
+): void {
+  ensureUsageSweepTimer();
+  const written = writeScopeRouting(
+    quotaFor(subject),
+    `${SERVER_REFUSAL_SCOPE_PREFIX}${route.model}`,
+    { trackingStatus: "tracked", balanceStatus: "exhausted", resetsAtEpochMs, observedAtEpochMs },
+    { applicability: modelScopeApplicability(route), displayLabel: `${route.model} quota` },
+  );
+  if (written) emit();
+}
+
 export function setRoutingUsage(
-  provider: ProviderId,
+  subject: QuotaSubject,
   next: RoutingUsageInput | RoutingUsageState | null,
 ): RoutingUsageState | null {
   ensureUsageSweepTimer();
-  if (
-    writeScopeRouting(
-      provider,
-      GLOBAL_SCOPE_KEY,
-      next,
-      () => ({ type: "global" }),
-      () => defaultGlobalDisplayLabel(provider),
-    )
-  ) {
-    emit();
-  }
-  const stored = scopesByProvider[provider]?.[GLOBAL_SCOPE_KEY]?.routing ?? null;
+  const quota = quotaFor(subject);
+  if (writeScopeRouting(quota, GLOBAL_SCOPE_KEY, next)) emit();
+  const stored = quota.scopes[GLOBAL_SCOPE_KEY]?.routing ?? null;
   return stored === null ? null : { ...stored };
 }
 
-/** Clears routing state only (both the legacy global scope and every scope's routing half), preserving any warning half where practical. */
-export function clearRoutingUsage(provider?: ProviderId): void {
-  if (provider === undefined) {
-    let changed = false;
-    for (const p of Object.keys(scopesByProvider) as ProviderId[]) {
-      if (clearProviderRoutingScopes(p)) changed = true;
-    }
-    if (changed) emit();
-    return;
-  }
-  if (clearProviderRoutingScopes(provider)) emit();
+/** Clears routing state only (both the legacy global scope and every scope's routing half), preserving any warning half where practical; every account's when none is named. */
+export function clearRoutingUsage(subject?: QuotaSubject): void {
+  const cleared = subject === undefined ? [...quotaByAccount.values()] : [quotaFor(subject)];
+  if (cleared.map(clearRoutingScopes).includes(true)) emit();
 }
 
-function clearProviderRoutingScopes(provider: ProviderId): boolean {
-  const scopes = scopesByProvider[provider];
-  if (!scopes) return false;
+function clearRoutingScopes({ scopes }: AccountQuota): boolean {
   let changed = false;
   for (const key of Object.keys(scopes)) {
     const entry = scopes[key];
@@ -598,7 +739,6 @@ function clearProviderRoutingScopes(provider: ProviderId): boolean {
     if (entry.warning === null) delete scopes[key];
     else scopes[key] = { ...entry, routing: null };
   }
-  if (Object.keys(scopes).length === 0) delete scopesByProvider[provider];
   return changed;
 }
 
@@ -626,27 +766,18 @@ export function defaultLimits(): UsageLimitState {
   };
 }
 
-function defaultGlobalDisplayLabel(provider: ProviderId): string {
-  return `${provider} usage limit`;
+interface ScopeDescription {
+  applicability: ScopeApplicability;
+  displayLabel: string;
 }
 
-function ensureProviderScopes(provider: ProviderId): ScopeMap {
-  const existing = scopesByProvider[provider];
-  if (existing) return existing;
-  const created: ScopeMap = {};
-  scopesByProvider[provider] = created;
-  return created;
+/** What a scope written for the first time is, unless its writer says otherwise: the whole account. */
+function accountWideScope({ provider }: AccountQuota): ScopeDescription {
+  return { applicability: { type: "global" }, displayLabel: `${provider} usage limit` };
 }
 
-function putScope(provider: ProviderId, entry: ScopedQuotaEntry): void {
-  ensureProviderScopes(provider)[entry.scopeKey] = entry;
-}
-
-function removeScope(provider: ProviderId, scopeKey: string): void {
-  const scopes = scopesByProvider[provider];
-  if (!scopes || !(scopeKey in scopes)) return;
-  delete scopes[scopeKey];
-  if (Object.keys(scopes).length === 0) delete scopesByProvider[provider];
+function putScope(quota: AccountQuota, entry: ScopedQuotaEntry): void {
+  quota.scopes[entry.scopeKey] = entry;
 }
 
 function warningEqual(a: UsageWarning | null, b: UsageWarning | null): boolean {
@@ -656,56 +787,61 @@ function warningEqual(a: UsageWarning | null, b: UsageWarning | null): boolean {
 
 /** Warning-only compatibility write: preserves the scope's routing half where practical. */
 function writeScopeWarning(
-  provider: ProviderId,
+  quota: AccountQuota,
   scopeKey: string,
   next: UsageWarning | null,
-  applicabilityFactory: () => ScopeApplicability,
-  displayLabelFactory: () => string,
 ): boolean {
-  const scopes = scopesByProvider[provider];
-  const previous = scopes?.[scopeKey];
-  const prevWarning = previous?.warning ?? null;
-  if (warningEqual(prevWarning, next)) return false;
+  const previous = quota.scopes[scopeKey];
+  if (warningEqual(previous?.warning ?? null, next)) return false;
   if (next === null && (previous === undefined || previous.routing === null)) {
-    if (previous !== undefined) removeScope(provider, scopeKey);
+    delete quota.scopes[scopeKey];
     return true;
   }
-  const entry: ScopedQuotaEntry = {
+  const { applicability, displayLabel } = previous ?? accountWideScope(quota);
+  putScope(quota, {
     scopeKey,
-    displayLabel: previous?.displayLabel ?? displayLabelFactory(),
-    applicability: previous?.applicability ?? applicabilityFactory(),
+    displayLabel,
+    applicability,
     warning: next,
     routing: previous?.routing ?? null,
-  };
-  putScope(provider, entry);
+  });
   return true;
+}
+
+function normalizeAccountRoutingUsage(
+  { snapshotReadAtEpochMs }: AccountQuota,
+  input: RoutingUsageInput | RoutingUsageState | null | undefined,
+  previous: RoutingUsageState | null,
+): RoutingUsageState | null {
+  const normalized = normalizeRoutingUsageInput(input, previous);
+  return normalized === null || snapshotReadAtEpochMs === undefined
+    ? normalized
+    : { ...normalized, observedAtEpochMs: snapshotReadAtEpochMs };
 }
 
 /** Routing-only compatibility write: preserves the scope's warning half where practical. Always "changes" on a non-null write (matches legacy setRoutingUsage semantics). */
 function writeScopeRouting(
-  provider: ProviderId,
+  quota: AccountQuota,
   scopeKey: string,
   next: RoutingUsageInput | RoutingUsageState | null,
-  applicabilityFactory: () => ScopeApplicability,
-  displayLabelFactory: () => string,
+  description: ScopeDescription = accountWideScope(quota),
 ): boolean {
-  const scopes = scopesByProvider[provider];
-  const previous = scopes?.[scopeKey];
-  const normalized = normalizeRoutingUsageInput(next, previous?.routing ?? null);
+  const previous = quota.scopes[scopeKey];
+  const normalized = normalizeAccountRoutingUsage(quota, next, previous?.routing ?? null);
   if (normalized === null) {
     if (previous === undefined || previous.routing === null) return false;
-    if (previous.warning === null) removeScope(provider, scopeKey);
-    else putScope(provider, { ...previous, routing: null });
+    if (previous.warning === null) delete quota.scopes[scopeKey];
+    else putScope(quota, { ...previous, routing: null });
     return true;
   }
-  const entry: ScopedQuotaEntry = {
+  const { applicability, displayLabel } = previous ?? description;
+  putScope(quota, {
     scopeKey,
-    displayLabel: previous?.displayLabel ?? displayLabelFactory(),
-    applicability: previous?.applicability ?? applicabilityFactory(),
+    displayLabel,
+    applicability,
     warning: previous?.warning ?? null,
     routing: normalized,
-  };
-  putScope(provider, entry);
+  });
   return true;
 }
 

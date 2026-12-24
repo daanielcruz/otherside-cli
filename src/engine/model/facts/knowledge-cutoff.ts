@@ -5,15 +5,19 @@
 
 // Prefix match, first hit wins: a point release is listed before its family.
 const KNOWLEDGE_CUTOFFS: readonly (readonly [prefix: string, cutoff: string])[] = [
-  ["claude-fable-5-1", "June 2026"],
+  ["claude-fable-5-2", "June 2026"],
   ["claude-fable-5", "January 2026"],
+  ["claude-mythos-5-2", "June 2026"],
+  ["claude-opus-5-6", "October 2026"],
   ["claude-opus-5-5", "June 2026"],
   ["claude-opus-5", "May 2026"],
   ["claude-opus-4-8", "January 2026"],
+  ["claude-opus-4-7", "January 2026"],
   ["claude-opus-4-6", "May 2025"],
   ["claude-opus-4-5", "May 2025"],
   ["claude-opus-4-1", "January 2025"],
   ["claude-opus-4-0", "January 2025"],
+  ["claude-sonnet-5-6", "October 2026"],
   ["claude-sonnet-5-5", "June 2026"],
   ["claude-sonnet-5", "January 2026"],
   ["claude-sonnet-4-6", "August 2025"],

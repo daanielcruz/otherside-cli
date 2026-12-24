@@ -1,11 +1,12 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { appendRecord } from "@/engine/session/append.ts";
 import { sessionPathForCwd } from "@/engine/session/paths.ts";
 import { Session } from "@/engine/session/record/state.ts";
 import { truncateRewoundTail } from "@/engine/session/rewind.ts";
+import { removeScratch } from "@/kernel/std/testing/remove-scratch.ts";
 
 let base: string;
 let savedConfigDir: string | undefined;
@@ -19,7 +20,7 @@ beforeEach(() => {
 afterEach(() => {
   if (savedConfigDir === undefined) delete process.env.OTHERSIDE_CONFIG_DIR;
   else process.env.OTHERSIDE_CONFIG_DIR = savedConfigDir;
-  rmSync(base, { recursive: true, force: true });
+  removeScratch(base);
 });
 
 function linesOf(session: Session): { uuid?: string; parentUuid?: string | null }[] {

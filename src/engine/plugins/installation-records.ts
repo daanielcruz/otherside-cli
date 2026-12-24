@@ -20,6 +20,7 @@ export interface PluginInstallation {
   cachePath: string;
   installedAt: string;
   lastUpdated: string;
+  autoInstalled?: boolean;
 }
 
 export interface InstalledPluginsFile {
@@ -39,6 +40,7 @@ export interface PluginInstallationInput {
   cachePath?: string;
   installedAt?: string;
   lastUpdated?: string;
+  autoInstalled?: boolean;
 }
 
 export interface RawInstalledPluginsFile {
@@ -59,6 +61,7 @@ export interface RawPluginInstallation {
   cachePath?: unknown;
   installedAt?: unknown;
   lastUpdated?: unknown;
+  autoInstalled?: unknown;
 }
 
 export interface PayloadRelocation {

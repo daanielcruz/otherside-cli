@@ -1,3 +1,9 @@
+import {
+  resolveSessionSignIn,
+  type SessionSignIn,
+  type SessionSignInRef,
+  sessionSignInStop,
+} from "@/engine/accounts/session-sign-in.ts";
 import { listProviderConfigs } from "@/engine/contract/registry.ts";
 import type { AnthropicUsage } from "@/engine/providers/anthropic/usage.ts";
 import type { AntigravityUsage } from "@/engine/providers/antigravity/usage.ts";
@@ -17,8 +23,14 @@ import {
   allTimeUsageByProviderAsync,
   usageByProviderFromRecords,
 } from "@/engine/session/usage/store.ts";
+import { hasQuotaWindowReset } from "@/engine/session/usage/window-reset.ts";
 import { type ProviderId, providerDisplayName } from "@/kernel/std/types/provider-ids.ts";
-import { hasCredential, loadAll, type ProviderSlug } from "@/kernel/storage/credentials.ts";
+import {
+  type CredentialsBundle,
+  hasCredential,
+  loadAll,
+  type ProviderSlug,
+} from "@/kernel/storage/credentials.ts";
 import {
   type ProviderQuota,
   type QuotaBar,
@@ -47,8 +59,8 @@ function barFrom(label: string, limit: RateLimit, subtext: string | null = null)
 // companion's poll can never hit a provider's usage API more often than the
 // refresh cooldown allows.
 
-async function anthropicBars(): Promise<QuotaBar[]> {
-  const data = await providerUsagePayload<AnthropicUsage>("anthropic");
+async function anthropicBars(signIn: SessionSignIn): Promise<QuotaBar[]> {
+  const data = await providerUsagePayload<AnthropicUsage>("anthropic", { signIn });
   if (!data) return [];
   return [
     barFrom("Current session", data.fiveHour),
@@ -57,8 +69,8 @@ async function anthropicBars(): Promise<QuotaBar[]> {
   ].filter((bar): bar is QuotaBar => bar !== null);
 }
 
-async function codexBars(): Promise<QuotaBar[]> {
-  const data = await providerUsagePayload<CodexUsage>("codex");
+async function codexBars(signIn: SessionSignIn): Promise<QuotaBar[]> {
+  const data = await providerUsagePayload<CodexUsage>("codex", { signIn });
   if (!data) return [];
   const spark = data.additional?.find((limit) =>
     `${limit.id ?? ""} ${limit.label}`.toLowerCase().includes("spark"),
@@ -70,8 +82,8 @@ async function codexBars(): Promise<QuotaBar[]> {
   ].filter((bar): bar is QuotaBar => bar !== null);
 }
 
-async function antigravityBars(): Promise<QuotaBar[]> {
-  const data = await providerUsagePayload<AntigravityUsage>("antigravity");
+async function antigravityBars(signIn: SessionSignIn): Promise<QuotaBar[]> {
+  const data = await providerUsagePayload<AntigravityUsage>("antigravity", { signIn });
   if (!data) return [];
   const bars: QuotaBar[] = [];
   for (const group of data.groups) {
@@ -99,8 +111,8 @@ function kimiBar(row: KimiUsageRow): QuotaBar {
   return { label: row.label, utilization, resetsAt, subtext: null };
 }
 
-async function kimiBars(): Promise<QuotaBar[]> {
-  const data = await providerUsagePayload<KimiUsage>("kimi");
+async function kimiBars(signIn: SessionSignIn): Promise<QuotaBar[]> {
+  const data = await providerUsagePayload<KimiUsage>("kimi", { signIn });
   if (!data) return [];
   return [data.summary, ...data.limits]
     .filter((row): row is KimiUsageRow => row !== undefined)
@@ -117,14 +129,21 @@ function planQuotaBars(data: PlanQuotaData | null): QuotaBar[] {
   return bars;
 }
 
-const QUOTA_COLLECTORS: Partial<Record<ProviderId, () => Promise<QuotaBar[]>>> = {
+const QUOTA_COLLECTORS: Partial<
+  Record<ProviderId, (signIn: SessionSignIn) => Promise<QuotaBar[]>>
+> = {
   anthropic: anthropicBars,
   codex: codexBars,
   antigravity: antigravityBars,
   kimi: kimiBars,
-  glm: async () => planQuotaBars(await providerUsagePayload<PlanQuotaData>("glm")),
-  minimax: async () => planQuotaBars(await providerUsagePayload<PlanQuotaData>("minimax")),
-  xai: async () => planQuotaBars(await providerUsagePayload<PlanQuotaData>("xai")),
+  zai: async (signIn) =>
+    planQuotaBars(await providerUsagePayload<PlanQuotaData>("zai", { signIn })),
+  minimax: async (signIn) =>
+    planQuotaBars(await providerUsagePayload<PlanQuotaData>("minimax", { signIn })),
+  "opencode-go": async (signIn) =>
+    planQuotaBars(await providerUsagePayload<PlanQuotaData>("opencode-go", { signIn })),
+  xai: async (signIn) =>
+    planQuotaBars(await providerUsagePayload<PlanQuotaData>("xai", { signIn })),
 };
 
 function usageProviderIds(): ProviderId[] {
@@ -161,14 +180,28 @@ function usageTotals(usage: ProviderUsageTotals): UsageTotals {
   };
 }
 
-async function barsFor(id: ProviderId, eligible: boolean): Promise<QuotaBar[]> {
+async function barsFor(id: ProviderId, signIn: SessionSignIn | null): Promise<QuotaBar[]> {
   const collect = QUOTA_COLLECTORS[id];
-  if (!eligible || !collect) return [];
+  if (signIn === null || !collect) return [];
   try {
-    return await collect();
+    const bars = await collect(signIn);
+    // A cached payload can outlive a window's reset; the app has no "unknown"
+    // bar, so the window is left out rather than shown at its old percentage.
+    return bars.filter((bar) => !hasQuotaWindowReset(bar.resetsAt));
   } catch {
     return [];
   }
+}
+
+/** The sign-in that answers for the session on a provider, or null when it has none it can use. */
+function quotaSignIn(
+  id: ProviderId,
+  credentials: CredentialsBundle,
+  session: SessionSignInRef | null | undefined,
+): SessionSignIn | null {
+  if (sessionSignInStop(session, id) !== null) return null;
+  const signIn = resolveSessionSignIn(session, id);
+  return signIn.kind === "extra" || hasCredential(credentials, id as ProviderSlug) ? signIn : null;
 }
 
 // Builds the full usage snapshot mirroring the /usage panel: the General-tab
@@ -176,23 +209,26 @@ async function barsFor(id: ProviderId, eligible: boolean): Promise<QuotaBar[]> {
 // token totals and live quota bars. Live quota is fetched only for credentialed
 // providers; a per-provider fetch failure yields empty bars (and the warning
 // falls back to the SoT's last-known-good state), never sinks the snapshot.
-export async function fetchUsageSnapshot(currentUsage: UsageByProvider): Promise<UsageSnapshot> {
+export async function fetchUsageSnapshot(
+  currentUsage: UsageByProvider,
+  session?: SessionSignInRef | null,
+): Promise<UsageSnapshot> {
   const credentials = await loadAll();
   const allTime = await allTimeUsageByProviderAsync();
   const providers = await Promise.all(
     usageProviderIds().map(async (id): Promise<ProviderQuota> => {
-      const eligible = hasCredential(credentials, id as ProviderSlug);
+      const signIn = quotaSignIn(id, credentials, session);
       // barsFor applies the fetched payload into the usage SoT before the
       // warning is read below, so bars and warning reflect the same observation.
-      const bars = await barsFor(id, eligible);
+      const bars = await barsFor(id, signIn);
       return {
         id,
         name: providerDisplayName(id),
-        eligible,
+        eligible: signIn !== null,
         currentTokens: totalProviderTokens(currentUsage[id] ?? emptyProviderUsage()),
         allTimeTokens: totalProviderTokens(allTime[id] ?? emptyProviderUsage()),
         bars,
-        warning: warningForProvider(id)?.message ?? null,
+        warning: warningForProvider(id, session)?.message ?? null,
       };
     }),
   );
@@ -211,5 +247,6 @@ registerProviderUsageProvider({
       usageRecords as never,
     ),
   usageByProviderFromRecords: (records) => usageByProviderFromRecords(records),
-  fetchUsageSnapshot: (currentUsage) => fetchUsageSnapshot(currentUsage as UsageByProvider),
+  fetchUsageSnapshot: (currentUsage, session) =>
+    fetchUsageSnapshot(currentUsage as UsageByProvider, session),
 });

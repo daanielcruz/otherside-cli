@@ -10,6 +10,7 @@ import {
 import { scheduleRetentionCleanup } from "@/engine/session/retention.ts";
 import type { UserConfig } from "@/kernel/config/config.ts";
 import { resolveConfig } from "@/kernel/config/resolver.ts";
+import { rememberSessionOverride } from "@/kernel/config/session-override.ts";
 import {
   loadAll as loadAllCredentials,
   loadFor as loadCredentialsFor,
@@ -22,6 +23,7 @@ export async function loadStartupConfig(
   cwd: string,
   sessionOverride?: Partial<Pick<UserConfig, "showThinkingSummaries">>,
 ) {
+  rememberSessionOverride(sessionOverride);
   const cfg = resolveConfig(cwd, sessionOverride);
   applyThemeSetting(cfg.theme ?? "auto");
   setSyntaxHighlightingEnabled(cfg.syntaxHighlightingDisabled !== true);

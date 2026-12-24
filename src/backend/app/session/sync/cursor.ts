@@ -34,27 +34,52 @@ export function anchorUuid(record: SessionRecord | undefined): string | null {
   return typeof record?.uuid === "string" ? record.uuid : null;
 }
 
+function hasCompactionSummaryRef(ref: unknown): boolean {
+  if (typeof ref === "string") return ref.trim().length > 0;
+  return (
+    typeof ref === "object" &&
+    ref !== null &&
+    "filepath" in ref &&
+    typeof (ref as { filepath?: unknown }).filepath === "string" &&
+    (ref as { filepath: string }).filepath.length > 0
+  );
+}
+
+/**
+ * Index in `records` where the active context begins: directly after the latest
+ * successful main-chain compaction boundary, or 0 when no compaction has occurred.
+ */
+export function activeContextStartIndex(records: readonly SessionRecord[]): number {
+  for (let i = records.length - 1; i >= 0; i--) {
+    const rec = records[i];
+    if (!rec || rec.isSidechain === true) continue;
+    if (rec.type === "compaction_mark" && hasCompactionSummaryRef(rec.summary_ref)) {
+      return i + 1;
+    }
+  }
+  return 0;
+}
+
 /**
  * Where the outgoing rail resumes for a cursor.
  *
- * A cursor whose anchor is no longer in the array resumes from the start of
- * what is loaded — not from the start of the conversation, since the array
- * holds the window this session read. The broker keys duplicates on the event
- * counter and a resend mints fresh counters, so those records reach the
- * companion a second time; that is the deliberate cost of never dropping
- * records silently. `skip` applies only when the anchor is found, so a stale
- * count can repeat a record but never step over one.
+ * Sync never walks behind the latest compaction boundary: only the active
+ * context visible in the CLI is emitted. When the anchor is missing or predates
+ * the latest compaction, sync resumes from that boundary. `skip` applies only
+ * when the anchor is found within the active window, so a stale count can
+ * repeat a record but never step over one.
  */
 export function resumeIndexFor(session: Session, cursor: SyncCursor): number {
-  if (cursor.anchor === null) return 0;
+  const floor = activeContextStartIndex(session.records);
+  if (cursor.anchor === null) return floor;
   // The anchor is the most recently delivered record, so it sits near the end
   // on every call that is not a cold resume.
-  for (let i = session.records.length - 1; i >= 0; i--) {
+  for (let i = session.records.length - 1; i >= floor; i--) {
     if (session.records[i]?.uuid === cursor.anchor) {
       return Math.min(i + 1 + cursor.skip, session.records.length);
     }
   }
-  return 0;
+  return floor;
 }
 
 /**
@@ -83,14 +108,14 @@ export function cursorThrough(session: Session, index: number, current: SyncCurs
  * the shape those positions were written against — see `migrateSyncCursor`,
  * whose precondition this call is what satisfies.
  */
-export function adoptSyncCursor(session: Session): SyncCursor {
+export function adoptSyncCursor(session: Session, sessionId = session.id): SyncCursor {
   // A reduced record set stands for history rather than reproducing it, so a
   // stored position names nothing in it. The conversion is refused there and the
   // legacy field is dropped instead.
-  migrateSyncCursor(session.id, (index) => anchorUuid(session.records[index]), {
+  migrateSyncCursor(sessionId, (index) => anchorUuid(session.records[index]), {
     positionsResolve: session.recordsArePartial !== true,
   });
-  return { anchor: loadSyncedAnchor(session.id), skip: 0 };
+  return { anchor: loadSyncedAnchor(sessionId), skip: 0 };
 }
 
 /** Advance the cursor to cover every record before `index`, persisting its anchor. */
@@ -98,8 +123,9 @@ export function commitSyncedThrough(
   session: Session,
   index: number,
   current: SyncCursor,
+  sessionId = session.id,
 ): SyncCursor {
   const next = cursorThrough(session, index, current);
-  if (next.anchor !== current.anchor) persistSyncedAnchor(session.id, next.anchor);
+  if (next.anchor !== current.anchor) persistSyncedAnchor(sessionId, next.anchor);
   return next;
 }

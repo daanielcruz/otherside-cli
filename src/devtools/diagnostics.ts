@@ -11,7 +11,10 @@ export type DiagnosticStream =
   | "stream-close"
   | "wire"
   | "shell"
-  | "stall-watchdog";
+  | "process-groups"
+  | "stall-watchdog"
+  | "voice-playback"
+  | "goal-check";
 
 const BOOLEAN_SETTINGS: Record<Exclude<DiagnosticStream, "commit-log">, DevtoolSettingName> = {
   repaints: "repaintDiagnostics",
@@ -20,7 +23,10 @@ const BOOLEAN_SETTINGS: Record<Exclude<DiagnosticStream, "commit-log">, DevtoolS
   "stream-close": "streamCloseDiagnostics",
   wire: "wireDiagnostics",
   shell: "shellDiagnostics",
+  "process-groups": "processGroupDiagnostics",
   "stall-watchdog": "stallDiagnostics",
+  "voice-playback": "voicePlaybackDiagnostics",
+  "goal-check": "goalCheckDiagnostics",
 };
 
 export function isStreamEnabled(stream: DiagnosticStream): boolean {

@@ -1,9 +1,12 @@
+import { userCanBackground } from "@/engine/background/tasks/background-controllers.ts";
 import { getWorkflowTaskByParentToolCallId } from "@/engine/background/workflows/runtime/store/store.ts";
 import { isInterruptionMessage } from "@/engine/queue/runtime/interruption-text.ts";
 import type { TranscriptEntry } from "@/engine/session/record/types.ts";
 import { get as getToolHandler } from "@/engine/tools/registry.ts";
 import { isAwaitingDecision } from "@/kernel/channels/awaiting-decision.ts";
-import { isProviderId } from "@/kernel/std/types/provider-ids.ts";
+import { isMcpToolName } from "@/kernel/mcp/protocol/wire-name.ts";
+import type { ToolResultMeta } from "@/kernel/std/types/message.ts";
+import { isProviderId, type ProviderModelRoute } from "@/kernel/std/types/provider-ids.ts";
 import { agentChipFromEvent } from "@/ui/transcript/agent-chip-data.ts";
 import type { ToolEntryData } from "@/ui/transcript/string-view-tool.ts";
 import { resolveToolLabel } from "@/ui/transcript/tool-render/label.ts";
@@ -62,7 +65,8 @@ export interface CompleteToolPayloadInput {
 
 export function completeToolPayload(input: CompleteToolPayloadInput): ToolPayload | null {
   const { meta, entry, toolText, metaPayload } = input;
-  if (isInterruptionMessage(toolText)) return { kind: "interrupt" as const };
+  // Only a failed result can be a stop: a call that completed reads as what it returned.
+  if (entry.isError && isInterruptionMessage(toolText)) return { kind: "interrupt" as const };
   const rejected = rejectedToolPayload(meta.name, meta.input, toolText);
   if (rejected) return rejected;
   if (metaPayload) return metaPayload;
@@ -88,7 +92,13 @@ export function resolveToolPayload(input: ResolveToolPayloadInput): ToolPayload 
   const { meta, entry, workflowPayload } = input;
   if (workflowPayload) return workflowPayload;
   if (meta.phase === "complete") return completeToolPayload(input);
-  if (entry.liveOutput) return { kind: "progress" as const, text: entry.liveOutput };
+  if (entry.liveOutput) {
+    return {
+      kind: "progress" as const,
+      text: entry.liveOutput,
+      ...(entry.liveMeter ? { meter: entry.liveMeter } : {}),
+    };
+  }
   return null;
 }
 
@@ -139,6 +149,8 @@ export function buildToolEntryData(entry: TranscriptEntry): ToolEntryData | null
     status === "running" && entry.startedAt !== undefined
       ? Math.max(0, Date.now() - entry.startedAt)
       : undefined;
+  const backgroundable =
+    status === "running" && isMcpToolName(meta.name) && userCanBackground(meta.callId);
   const completion =
     meta.phase === "complete" && entry.isBackgrounded !== true
       ? agentChipFromEvent({
@@ -174,6 +186,7 @@ export function buildToolEntryData(entry: TranscriptEntry): ToolEntryData | null
             : {}),
       }
     : null;
+  const imageRoute = generatedImageRoute(entry.resultMeta);
   return {
     name: meta.name,
     args: meta.input,
@@ -181,8 +194,18 @@ export function buildToolEntryData(entry: TranscriptEntry): ToolEntryData | null
     status,
     payload,
     ...(elapsedMs !== undefined ? { elapsedMs } : {}),
+    ...(backgroundable ? { backgroundable } : {}),
     completionChip,
+    ...(agentRoute ? { agentRoute, agentSignInId: entry.agentSignInId } : {}),
     nested: entry.nested ?? [],
     isBackgrounded: entry.isBackgrounded === true,
+    ...(imageRoute ? { producerRoute: imageRoute } : {}),
   };
+}
+
+/** The image model that drew a generated image, named in place of the model that asked. */
+function generatedImageRoute(meta: ToolResultMeta | undefined): ProviderModelRoute | undefined {
+  return meta?.kind === "generated_image"
+    ? { provider: meta.generator, model: meta.model }
+    : undefined;
 }

@@ -1,0 +1,26 @@
+{
+  "name": "ListAgents",
+  "description": "Lists agents you can SendMessage to — in-process subagents and forks spawned in this session, each row labeled by kind. IDs are the address: send with `SendMessage({to: \"<id>\", message: \"...\"})`, copying the id exactly as a row prints it.",
+  "inputSchema": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "type": "object",
+    "properties": {
+      "channel": {
+        "description": "Not available in this build; leave unset.",
+        "type": "string",
+        "maxLength": 256
+      },
+      "q": {
+        "description": "Not available in this build; leave unset.",
+        "type": "string",
+        "maxLength": 256
+      },
+      "cursor": {
+        "description": "The cursor the last line of a long listing gave, for its next page. Omit to list from the start.",
+        "type": "string",
+        "maxLength": 256
+      }
+    },
+    "additionalProperties": false
+  }
+}

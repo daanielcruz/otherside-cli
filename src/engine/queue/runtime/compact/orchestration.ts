@@ -7,7 +7,8 @@ export {
 } from "./manual.ts";
 export { maybeMicroCompact } from "./micro.ts";
 export { type ContextOverflow, checkContextOverflow } from "./overflow.ts";
-export type {
-  CompactOrchestrationDeps,
-  CompactState,
+export {
+  automaticCompactionAllowed,
+  type CompactOrchestrationDeps,
+  type CompactState,
 } from "./support.ts";

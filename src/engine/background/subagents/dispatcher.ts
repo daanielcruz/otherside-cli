@@ -1,3 +1,4 @@
+export { hasConversationTurn } from "./fork/builder.ts";
 export {
   announcedMcpDeclarations,
   mcpDeclarationsForDef,
@@ -14,11 +15,7 @@ export {
   resolveWorkflowAgentProfile,
 } from "./fork/profile.ts";
 export { reportPathFromBody, withGuaranteedReport } from "./fork/report.ts";
-export {
-  resolveToolModelOverride,
-  resolveToolTierOverride,
-  resolveToolTierQuotaReroute,
-} from "./fork/routing.ts";
+export { resolveToolModelOverride } from "./fork/routing.ts";
 export { skillMessagesForDef } from "./fork/skill-messages.ts";
 export {
   dispatchFork,
@@ -29,7 +26,6 @@ export {
 export {
   FORK_GLYPH,
   formatForkSuccessFeedback,
-  hasConversationTurn,
   launchForkFromDirective,
 } from "./fork/spawn-from-directive.ts";
 export type {

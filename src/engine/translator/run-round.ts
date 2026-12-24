@@ -1,8 +1,11 @@
-import type { Provider } from "@/engine/contract/types.ts";
+import type { Provider, RequestBuildOptions } from "@/engine/contract/types.ts";
 import { assembleProviderTurn } from "@/engine/translator/assemble.ts";
 import { setAssembledTurn } from "@/engine/translator/assembled.ts";
 import type { AssembleArgs } from "@/engine/translator/types.ts";
-import { streamWithRetry } from "@/engine/transport/_infra/classify/retry.ts";
+import {
+  type StreamRetryOptions,
+  streamWithRetry,
+} from "@/engine/transport/_infra/classify/retry.ts";
 import type { ProviderEvent } from "@/kernel/std/types/events.ts";
 import type { RequestContext } from "@/kernel/std/types/request.ts";
 
@@ -11,7 +14,8 @@ export interface RunRoundParams {
   provider: Provider;
   assemble: Omit<AssembleArgs, "ctx" | "provider">;
   persistAssembledTurn?: boolean;
-  retryOpts?: { maxAttempts?: number; baseDelayMs?: number };
+  onRequestBuilt?: (body: unknown) => void;
+  retryOpts?: StreamRetryOptions;
 }
 
 export function runRound(params: RunRoundParams): AsyncIterable<ProviderEvent> {
@@ -19,12 +23,18 @@ export function runRound(params: RunRoundParams): AsyncIterable<ProviderEvent> {
   return streamWithRetry(
     ctx,
     provider,
-    () => {
-      const turn = assembleProviderTurn({ ...assemble, ctx, provider });
+    (options?: RequestBuildOptions) => {
+      const turn = assembleProviderTurn({ ...assemble, ...options, ctx, provider });
       if (persistAssembledTurn) {
-        setAssembledTurn(ctx.sessionId, { harness: turn.harness, tools: turn.tools });
+        setAssembledTurn(ctx.sessionId, {
+          harness: turn.harness,
+          tools: turn.tools,
+          route: { provider: ctx.provider, model: ctx.model },
+        });
       }
-      return provider.translateRequest(ctx, turn.messages, turn.tools);
+      const body = provider.translateRequest(ctx, turn.messages, turn.tools);
+      params.onRequestBuilt?.(body);
+      return body;
     },
     retryOpts,
   );

@@ -1,8 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import * as cron from "@/engine/background/cron/index.ts";
+import { removeScratch } from "@/kernel/std/testing/remove-scratch.ts";
 
 let project: string;
 
@@ -22,7 +23,7 @@ beforeEach(() => {
 
 afterEach(() => {
   cron.useProjectRootForTests(null);
-  rmSync(project, { recursive: true, force: true });
+  removeScratch(project);
 });
 
 describe("the durable schedule", () => {

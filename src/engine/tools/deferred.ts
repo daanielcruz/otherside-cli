@@ -1,13 +1,21 @@
 import type { ToolSchema } from "@/engine/tools/contract.ts";
 import type { DeferredOverrides } from "@/engine/tools/deferred-overrides.ts";
-import { baseSchemas, deferredSchemas, schemaFor } from "@/engine/tools/index.ts";
+import {
+  baseSchemas,
+  deferredSchemas,
+  isBundledDeferredToolName,
+  schemaFor,
+  skillToolSchemas,
+  toolAvailableForRoute,
+} from "@/engine/tools/index.ts";
 import { isMcpToolName } from "@/kernel/mcp/index.ts";
+import type { ProviderModelRoute } from "@/kernel/std/types/provider-ids.ts";
 import * as registry from "./registry.ts";
 
 const TOOL_SEARCH_TOOL_NAME = "ToolSearch";
 
 export function isDeferredToolName(name: string): boolean {
-  return deferredSchemas().some((schema) => schema.name === name);
+  return isBundledDeferredToolName(name);
 }
 
 // Announcements are keyed by the announcing agent (main session = the
@@ -41,6 +49,16 @@ export function clearDeferredAnnouncements(): void {
   announcedDeferredToolsByScope.clear();
 }
 
+export function clearMainDiscoveredTools(): void {
+  announcedDeferredToolsByScope.delete(MAIN_ANNOUNCE_SCOPE);
+}
+
+export function forgetMainDiscoveredTools(names: Iterable<string>): void {
+  const announced = announcedDeferredToolsByScope.get(MAIN_ANNOUNCE_SCOPE);
+  if (!announced) return;
+  for (const name of names) announced.delete(name);
+}
+
 /** Drop MCP tools that disappeared from the active runtime after a refresh. */
 export function pruneAnnouncedMcpTools(activeNames: ReadonlySet<string>): void {
   for (const announced of announcedDeferredToolsByScope.values()) {
@@ -71,19 +89,12 @@ export function schemaNotSentHint(name: string, scope?: AnnounceScope): string |
   );
 }
 
-export function deferredCatalogFor(overrides: DeferredOverrides): string[] {
-  return catalogSchemasForOverrides(overrides).map((schema) => schema.name);
-}
-
-export function shouldEmitReminder(overrides: DeferredOverrides): boolean {
-  return overrides.emitDeferredReminder;
-}
-
 export function catalogSchemasForOverrides(
   overrides: DeferredOverrides,
   implementedNames?: ReadonlySet<string>,
+  route?: ProviderModelRoute,
 ): ToolSchema[] {
-  return deferredSchemas().filter(
+  return deferredSchemas(route).filter(
     (schema) =>
       overridesAllowTool(overrides, schema.name) && isImplemented(schema, implementedNames),
   );
@@ -93,6 +104,7 @@ export function declaredSchemasForOverrides(
   overrides: DeferredOverrides,
   implementedNames: ReadonlySet<string>,
   scope?: AnnounceScope,
+  route?: ProviderModelRoute,
 ): ToolSchema[] {
   const out: ToolSchema[] = baseSchemas.filter(
     (schema) =>
@@ -104,11 +116,24 @@ export function declaredSchemasForOverrides(
   if (process.env.CLAUDE_CODE_SESSION_KIND === "bg") extraNames.add("EnterWorktree");
   for (const name of extraNames) {
     const schema = schemaFor(name);
-    if (!schema || !isDeferredToolName(name)) continue;
+    if (!schema || !isDeferredToolName(name) || !toolAvailableForRoute(name, route)) continue;
     if (!overridesAllowTool(overrides, name) || !isImplemented(schema, implementedNames)) continue;
     if (!out.some((existing) => existing.name === name)) out.push(schema);
   }
   return out;
+}
+
+/** The skill tools among `toolNames` this provider declares and this process implements. */
+export function skillSchemasForOverrides(
+  overrides: DeferredOverrides,
+  implementedNames: ReadonlySet<string>,
+  toolNames: ReadonlySet<string>,
+  route?: ProviderModelRoute,
+): ToolSchema[] {
+  return skillToolSchemas(toolNames, route).filter(
+    (schema) =>
+      overridesAllowTool(overrides, schema.name) && isImplemented(schema, implementedNames),
+  );
 }
 
 function overridesAllowTool(overrides: DeferredOverrides, name: string): boolean {

@@ -21,7 +21,7 @@ const OPENAI_QUOTA_BODY =
   '{"error":{"type":"insufficient_quota","message":"You exceeded your current quota"}}';
 
 describe("detectQuotaExhaustion — cross-provider", () => {
-  it("Z.AI/GLM soft concurrent 429 is not plan exhaustion", () => {
+  it("Z.AI soft concurrent 429 is not plan exhaustion", () => {
     const result = detectQuotaExhaustion({
       status: 429,
       headers: {
@@ -152,7 +152,7 @@ describe("detectQuotaExhaustion — cross-provider", () => {
     });
     const decision = classifyProviderError(
       new ProviderHttpError({
-        provider: "glm /anthropic/v1/messages",
+        provider: "zai /anthropic/v1/messages",
         status: 429,
         body: ZAI_SOFT_RATE_LIMIT_BODY,
         retryAfterHeader: "38",
@@ -199,7 +199,7 @@ describe("detectQuotaExhaustion — cross-provider", () => {
   });
 
   it.each([
-    ["glm", 429, '{"error":{"code":"1308","message":"Request rejected"}}'],
+    ["zai", 429, '{"error":{"code":"1308","message":"Request rejected"}}'],
     ["minimax", 429, '{"base_resp":{"status_code":1008,"status_msg":"insufficient balance"}}'],
     [
       "kimi",

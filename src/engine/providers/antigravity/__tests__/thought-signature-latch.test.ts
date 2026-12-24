@@ -1,9 +1,10 @@
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { config } from "@/engine/providers/antigravity/config.ts";
 import { translateRequestAntigravity } from "@/engine/providers/antigravity/translate.ts";
+import { removeScratch } from "@/kernel/std/testing/remove-scratch.ts";
 import { ProviderHttpError } from "@/kernel/std/types/error-meta.ts";
 import type { Message } from "@/kernel/std/types/message.ts";
 import type { RequestContext } from "@/kernel/std/types/request.ts";
@@ -22,10 +23,10 @@ beforeAll(() => {
 afterAll(() => {
   if (priorConfigDir === undefined) delete process.env.OTHERSIDE_CONFIG_DIR;
   else process.env.OTHERSIDE_CONFIG_DIR = priorConfigDir;
-  rmSync(scratchDir, { recursive: true, force: true });
+  removeScratch(scratchDir);
 });
 
-const MODEL = "gemini-3.8-flash";
+const MODEL = "gemini-4-hydrogen";
 const SIGNATURE = `CAIS${"B".repeat(400)}`;
 const PLACEHOLDER = "skip_thought_signature_validator";
 

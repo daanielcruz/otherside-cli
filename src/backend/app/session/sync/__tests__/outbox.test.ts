@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Device } from "@/backend/shared/device.ts";
@@ -12,29 +12,27 @@ import {
   persistRemoteDeletionMarker,
   type RatchetCacheEntry,
 } from "@/backend/shared/session-crypto.ts";
+import { type IsolatedTestEnv, isolateTestEnv } from "@/kernel/std/testing/isolate-env.ts";
+import { removeScratch } from "@/kernel/std/testing/remove-scratch.ts";
 import type { Session } from "@/kernel/std/types/session.ts";
 import { anchorUuid, EMPTY_SYNC_CURSOR, resumeIndexFor } from "../cursor.ts";
 import { syncOutgoingEvents } from "../rails/durable.ts";
 
 let base: string;
-let savedRemoteHome: string | undefined;
+let isolatedEnv: IsolatedTestEnv | undefined;
 let fetchSpy: ReturnType<typeof spyOn<typeof globalThis, "fetch">>;
 
 beforeEach(() => {
   base = mkdtempSync(join(tmpdir(), "otherside-remote-outbox-test-"));
-  savedRemoteHome = process.env.OTHERSIDE_REMOTE_HOME;
-  process.env.OTHERSIDE_REMOTE_HOME = base;
+  isolatedEnv = isolateTestEnv({ root: base, configDir: base, remoteHomeDir: base });
   fetchSpy = spyOn(globalThis, "fetch");
 });
 
 afterEach(() => {
   fetchSpy.mockRestore();
-  if (savedRemoteHome === undefined) {
-    delete process.env.OTHERSIDE_REMOTE_HOME;
-  } else {
-    process.env.OTHERSIDE_REMOTE_HOME = savedRemoteHome;
-  }
-  rmSync(base, { recursive: true, force: true });
+  isolatedEnv?.restore();
+  isolatedEnv = undefined;
+  removeScratch(base);
 });
 
 // Event AD encodes the session id as a 16-byte UUID, and crypto.ts memoizes
@@ -196,6 +194,20 @@ describe("syncOutgoingEvents delivery semantics", () => {
     expect(sent.counters.length).toBe(2);
   });
 
+  it("keeps a message only the model reads off the companion stream", async () => {
+    const session = makeSession(2);
+    session.records.splice(1, 0, {
+      type: "user_message",
+      uuid: `meta-${crypto.randomUUID()}`,
+      content: "a directive for the model",
+      modelOnly: true,
+    });
+    const sent = stubFetch([200]);
+    const result = await syncOutgoingEvents(syncDeps(session));
+    expect(result.idx).toBe(session.records.length);
+    expect(sent.counters.length).toBe(2);
+  });
+
   it("does not advance past an event on retryable server errors", async () => {
     const session = makeSession(3);
     stubFetch([500]);
@@ -268,6 +280,15 @@ describe("syncOutgoingEvents delivery semantics", () => {
     const result = await syncOutgoingEvents(syncDeps(session));
     expect(result.idx).toBe(0);
     expect(result.rejected).toBe("session_deleted");
+    expect(syncedCount(session)).toBe(0);
+  });
+
+  it("classifies a revoked device apart from a deleted session", async () => {
+    const session = makeSession(2);
+    stubFetchRejected("device_revoked", 410);
+    const result = await syncOutgoingEvents(syncDeps(session));
+    expect(result.idx).toBe(0);
+    expect(result.rejected).toBe("device_revoked");
     expect(syncedCount(session)).toBe(0);
   });
 

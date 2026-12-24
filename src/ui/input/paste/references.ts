@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import stripAnsi from "strip-ansi";
 import {
   formatImageRef,
@@ -100,30 +101,108 @@ export interface ExpandResult {
   text: string;
 }
 
-export function expandToContentBlocks(text: string, store: Pick<PasteStore, "get">): ExpandResult {
+/**
+ * The typed line with every pasted text in place of its placeholder. Image
+ * placeholders stay: an image becomes a content block, never inline text.
+ */
+export function expandPastedText(text: string, store: Pick<PasteStore, "get">): string {
+  const matches = [...textRefMatches(text), ...truncatedRefMatches(text)].sort(
+    (a, b) => b.start - a.start,
+  );
+  let expanded = text;
+  for (const match of matches) {
+    const stored = store.get(match.id);
+    if (stored?.type !== "text") continue;
+    expanded = expanded.slice(0, match.start) + stored.content + expanded.slice(match.end);
+  }
+  return expanded;
+}
+
+const PASTED_CONTENT_FENCE_ID_LENGTH = 4;
+
+// A `<` that starts something reading as a pasted-content tag — opening or
+// closing, any letter case, any connector between the two words — unless it is
+// already escaped. Matching it in pasted or typed text keeps that text from
+// opening or closing a fence of its own.
+const PASTED_CONTENT_TAG_START =
+  /<(?!\\)(?=[^A-Za-z0-9_\-<>]*pasted[\p{Pc}\p{Pd}]content(?:[^A-Za-z0-9_-]|$))/giu;
+
+/** One id per session; both tags of every fenced paste carry it. */
+export function pastedContentFenceId(sessionId: string): string {
+  return createHash("sha256")
+    .update(sessionId)
+    .digest("hex")
+    .slice(0, PASTED_CONTENT_FENCE_ID_LENGTH);
+}
+
+export function escapePastedContentTags(text: string): string {
+  return text.replace(PASTED_CONTENT_TAG_START, "<\\");
+}
+
+function fencePastedText(content: string, fenceId: string): string {
+  const escaped = escapePastedContentTags(content);
+  const body = escaped.endsWith("\n") ? escaped : `${escaped}\n`;
+  return `\n\n<pasted_content id="${fenceId}">\n${body}</pasted_content id="${fenceId}">\n`;
+}
+
+/**
+ * The model's view of the typed line: text runs become text blocks and images
+ * become image blocks. On a prompt (not a typed slash command) every collapsed
+ * paste travels fenced in `<pasted_content>` tags, and tag look-alikes in the
+ * rest of the text are escaped. `text` is the same line as the user wrote it,
+ * pastes in place and unfenced.
+ */
+export function expandToContentBlocks(
+  text: string,
+  store: Pick<PasteStore, "get">,
+  sessionId: string,
+): ExpandResult {
+  const fenceId = text.trimStart().startsWith("/") ? null : pastedContentFenceId(sessionId);
   const blocks: ContentBlock[] = [];
   let plainText = "";
-  type Match = { kind: "image" | "text"; id: number; start: number; end: number };
+  let typed = "";
+  let run = "";
+  let runEndsInFence = false;
+  const appendToRun = (piece: string, fenced: boolean): void => {
+    if (piece.length === 0) return;
+    const separator = runEndsInFence && !piece.startsWith("\n") ? "\n" : "";
+    run += separator + piece;
+    runEndsInFence = fenced;
+  };
+  // Typed stretches are escaped whole, so a look-alike split across a
+  // placeholder boundary is still caught.
+  const appendTyped = (piece: string): void => {
+    typed += piece;
+    plainText += piece;
+  };
+  const flushTyped = (): void => {
+    appendToRun(fenceId === null ? typed : escapePastedContentTags(typed), false);
+    typed = "";
+  };
+  const flushRun = (): void => {
+    flushTyped();
+    if (run.length > 0) blocks.push({ type: "text", text: run });
+    run = "";
+    runEndsInFence = false;
+  };
+
+  type Match = { kind: "image" | "pasted" | "truncated"; id: number; start: number; end: number };
   const matches: Match[] = [
     ...imageRefMatches(text).map((m) => ({ kind: "image" as const, ...m })),
-    ...textRefMatches(text).map((m) => ({ kind: "text" as const, ...m })),
-    ...truncatedRefMatches(text).map((m) => ({ kind: "text" as const, ...m })),
+    ...textRefMatches(text).map((m) => ({ kind: "pasted" as const, ...m })),
+    ...truncatedRefMatches(text).map((m) => ({ kind: "truncated" as const, ...m })),
   ];
   matches.sort((a, b) => a.start - b.start);
 
   let cursor = 0;
   for (const match of matches) {
-    const head = text.slice(cursor, match.start);
-    if (head.length > 0) {
-      blocks.push({ type: "text", text: head });
-      plainText += head;
-    }
+    appendTyped(text.slice(cursor, match.start));
+    cursor = match.end;
     const stored = store.get(match.id);
     if (!stored) {
-      const literal = text.slice(match.start, match.end);
-      blocks.push({ type: "text", text: literal });
-      plainText += literal;
+      appendTyped(text.slice(match.start, match.end));
     } else if (match.kind === "image" && stored.type === "image" && stored.mediaType) {
+      flushRun();
       blocks.push({
         type: "image",
         source: {
@@ -134,17 +213,16 @@ export function expandToContentBlocks(text: string, store: Pick<PasteStore, "get
         ...(stored.dimensions ? { dimensions: stored.dimensions as ImageDimensions } : {}),
       });
       plainText += formatImageRef(match.id);
-    } else if (match.kind === "text" && stored.type === "text") {
-      blocks.push({ type: "text", text: stored.content });
+    } else if (match.kind === "pasted" && stored.type === "text" && fenceId !== null) {
+      flushTyped();
+      appendToRun(fencePastedText(stored.content, fenceId), true);
       plainText += stored.content;
+    } else if (match.kind !== "image" && stored.type === "text") {
+      appendTyped(stored.content);
     }
-    cursor = match.end;
   }
-  const tail = text.slice(cursor);
-  if (tail.length > 0) {
-    blocks.push({ type: "text", text: tail });
-    plainText += tail;
-  }
+  appendTyped(text.slice(cursor));
+  flushRun();
   if (blocks.length === 0 && text.length > 0) {
     blocks.push({ type: "text", text });
     plainText = text;

@@ -1,5 +1,6 @@
 import { loadConfigSync, updateConfig } from "@/kernel/config/config.ts";
 import { setMcpServerUseListener } from "@/kernel/mcp/client/use-listener.ts";
+import { pluginIdForPartName, pluginIdForServerName } from "./part-names.ts";
 
 const DAY_MS = 86_400_000;
 
@@ -15,6 +16,12 @@ export function recordPluginUse(pluginId: string): void {
     };
     cfg.pluginUsageStats = stats;
   });
+}
+
+/** Counts a use of a plugin's skill or command toward its plugin; any other name is ignored. */
+export function recordPluginPartUse(partName: string): void {
+  const pluginId = pluginIdForPartName(partName);
+  if (pluginId) recordPluginUse(pluginId);
 }
 
 // "Not used recently" qualification: both the day span and the session span
@@ -59,12 +66,10 @@ export function pluginDaysSinceUse(pluginId: string, now: number = Date.now()): 
   return Math.max(0, Math.floor((now - stat.lastUsedAt) / DAY_MS));
 }
 
-// Wires plugin MCP servers (named `plugin:{pluginId}:{server}`) into the use
-// counter; registered once at corpus load.
+// Wires plugin MCP servers into the use counter; registered once at corpus load.
 export function registerPluginUseListener(): void {
   setMcpServerUseListener((serverName) => {
-    if (!serverName.startsWith("plugin:")) return;
-    const pluginId = serverName.split(":")[1];
+    const pluginId = pluginIdForServerName(serverName);
     if (pluginId) recordPluginUse(pluginId);
   });
 }

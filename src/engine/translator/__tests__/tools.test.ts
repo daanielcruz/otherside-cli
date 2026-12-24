@@ -1,5 +1,5 @@
-import { afterEach, beforeAll, describe, expect, it } from "bun:test";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { beforeAll, describe, expect, it } from "bun:test";
+import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { resolveImageGeneratorProvider } from "@/engine/providers/image-generation.ts";
@@ -11,13 +11,13 @@ import {
   forceAnnounceDeferredTool,
   pruneAnnouncedMcpTools,
 } from "@/engine/tools/deferred.ts";
-import { forgetDedicatedToolSteer } from "@/engine/tools/dynamic/Bash.ts";
 import { registerAllBuiltins } from "@/engine/tools/register-builtins.ts";
 import * as toolRegistry from "@/engine/tools/registry.ts";
 import { assembleProviderTurn } from "@/engine/translator/assemble.ts";
-import { providerToolDeclarations } from "@/engine/translator/tools.ts";
+import { providerToolDeclarations, providerToolDescription } from "@/engine/translator/tools.ts";
 import { makeQueue } from "@/harness/composer/queue.ts";
 import { DEFAULT_CONFIG, type UserConfig } from "@/kernel/config/config.ts";
+import { removeScratch } from "@/kernel/std/testing/remove-scratch.ts";
 import type { RequestContext } from "@/kernel/std/types/request.ts";
 import { hasCredentialSync } from "@/kernel/storage/credentials.ts";
 
@@ -35,7 +35,7 @@ function withFakeCredentials<T>(credentials: Record<string, unknown>, fn: () => 
   } finally {
     if (previousConfigDir === undefined) delete process.env.OTHERSIDE_CONFIG_DIR;
     else process.env.OTHERSIDE_CONFIG_DIR = previousConfigDir;
-    rmSync(configDir, { recursive: true, force: true });
+    removeScratch(configDir);
   }
 }
 
@@ -75,7 +75,100 @@ function assembledToolDescription(
   return tool!.description;
 }
 
+describe("harness channel wording in tool descriptions", () => {
+  const described = (name: string, providerId: "anthropic" | "codex", model: string) => {
+    const schema = toolRegistry.list().find((handler) => handler.schema.name === name)?.schema;
+    expect(schema).toBeDefined();
+    return providerToolDescription(schema!, { providerId, model });
+  };
+
+  it("names messages from the system to a model that receives system turns", () => {
+    expect(described("Skill", "anthropic", "claude-sonnet-5-5")).toContain(
+      "Available skills appear in a listing from the system with one-line descriptions.",
+    );
+    expect(described("Agent", "anthropic", "claude-sonnet-5-5")).toContain(
+      "Available agent types are listed in messages from the system in the conversation.",
+    );
+    expect(described("ToolSearch", "anthropic", "claude-sonnet-5-5")).toContain(
+      "Deferred tools appear by name in a message from the system.",
+    );
+    for (const name of ["Skill", "Agent", "ToolSearch"]) {
+      expect(described(name, "anthropic", "claude-sonnet-5-5")).not.toContain("system-reminder");
+    }
+  });
+
+  it("keeps the reminder-tag wording for Opus 4.8 and for routes without system turns", () => {
+    expect(described("Skill", "anthropic", "claude-opus-4-8")).toContain(
+      "Available skills appear in a system-reminder listing",
+    );
+    expect(described("ToolSearch", "codex", "gpt-5.5")).toContain(
+      "Deferred tools appear by name in <system-reminder> messages.",
+    );
+  });
+});
+
 describe("provider tool declarations", () => {
+  it("declares ToolSearch with only the query required, its result count defaulting to 5", () => {
+    withFakeCredentials({}, () => {
+      const toolSearch = providerToolDeclarations(providers.get("anthropic"), DEFAULT_CONFIG).find(
+        (tool) => tool.name === "ToolSearch",
+      );
+      const schema = toolSearch?.input_schema as {
+        required?: string[];
+        properties?: { max_results?: { default?: number } };
+      };
+      expect(schema.required).toEqual(["query"]);
+      expect(schema.properties?.max_results?.default).toBe(5);
+    });
+  });
+
+  it("eagerly declares available deferred schemas for one request without changing discovery state", () => {
+    withFakeCredentials({}, () => {
+      const provider = providers.get("anthropic");
+      const before = activeDeferredToolNames();
+      const eager = providerToolDeclarations(provider, DEFAULT_CONFIG, {
+        eagerTools: true,
+        model: "claude-opus-5-5",
+      });
+      expect(eager.some((tool) => tool.name === "NotebookEdit")).toBe(true);
+      expect(
+        eager.some((tool) => tool.name === "ToolSearch" || tool.name === "DeferredToolPlaceholder"),
+      ).toBe(false);
+      expect(eager.some((tool) => tool.defer_loading)).toBe(false);
+      expect(eager.some((tool) => tool.name === "GenerateImage")).toBe(false);
+      expect(activeDeferredToolNames()).toEqual(before);
+      expect(
+        providerToolDeclarations(provider, DEFAULT_CONFIG).some(
+          (tool) => tool.name === "ToolSearch",
+        ),
+      ).toBe(true);
+    });
+  });
+
+  it("passes request-local eager declarations through turn assembly", () => {
+    withFakeCredentials({}, () => {
+      const turn = assembleProviderTurn({
+        ctx: {
+          provider: "anthropic",
+          model: "claude-opus-5-5",
+          effort: null,
+          permissionMode: "default",
+          sessionId: "eager-tools-fixture",
+          cwd: process.cwd(),
+        },
+        provider: providers.get("anthropic"),
+        messages: [],
+        injections: makeQueue(),
+        config: DEFAULT_CONFIG,
+        eagerTools: true,
+      });
+      expect(turn.tools.some((tool) => tool.name === "NotebookEdit")).toBe(true);
+      expect(turn.tools.some((tool) => tool.name === "ToolSearch" || tool.defer_loading)).toBe(
+        false,
+      );
+    });
+  });
+
   it("declares GenerateImage for authenticated selected generators", () => {
     const config = { ...DEFAULT_CONFIG, imageGenProvider: "codex" as const };
 
@@ -102,7 +195,7 @@ describe("provider tool declarations", () => {
         for (const providerId of ["xai", "codex", "antigravity"] as const) {
           const tools = providerToolDeclarations(providers.get(providerId), config);
           expect(tools.map((tool) => tool.name)).toContain("GenerateImage");
-          expect(resolveImageGeneratorProvider(config.imageGenProvider, providerId)).toBe("codex");
+          expect(resolveImageGeneratorProvider(config, providerId)).toBe(providerId);
         }
         expect(
           providerToolDeclarations(providers.get("anthropic"), config).map((tool) => tool.name),
@@ -117,9 +210,39 @@ describe("provider tool declarations", () => {
     });
   });
 
-  it("routes an explicit generator across native turns", () => {
-    expect(resolveImageGeneratorProvider("xai", "codex")).toBe("xai");
-    expect(resolveImageGeneratorProvider("codex", "antigravity")).toBe("codex");
+  it("declares MiniMax and Z.AI image generation only when chosen and logged in", () => {
+    const credentials = { minimax: { apiKey: "fake-minimax-key" }, zai: { apiKey: "fake-zai" } };
+    const names = (providerId: "minimax" | "zai" | "anthropic", config: UserConfig) =>
+      providerToolDeclarations(providers.get(providerId), config).map((tool) => tool.name);
+
+    withFakeCredentials(credentials, () => {
+      expect(names("minimax", DEFAULT_CONFIG)).not.toContain("GenerateImage");
+      expect(names("zai", DEFAULT_CONFIG)).not.toContain("GenerateImage");
+      expect(names("anthropic", { ...DEFAULT_CONFIG, imageGenProvider: "minimax" })).toContain(
+        "GenerateImage",
+      );
+      expect(names("minimax", { ...DEFAULT_CONFIG, imageGenProvider: "zai" })).toContain(
+        "GenerateImage",
+      );
+    });
+
+    withFakeCredentials({}, () => {
+      expect(names("anthropic", { ...DEFAULT_CONFIG, imageGenProvider: "minimax" })).not.toContain(
+        "GenerateImage",
+      );
+    });
+  });
+
+  it("exposes the native generator even if the saved fallback is signed out", () => {
+    withFakeCredentials(
+      { codex: { accessToken: "fixture", refreshToken: "fixture", expiresAt: 4e12 } },
+      () => {
+        const config = { ...DEFAULT_CONFIG, jobs: { imageGeneration: ["xai"] } };
+        const tools = providerToolDeclarations(providers.get("codex"), config);
+        expect(tools.map((tool) => tool.name)).toContain("GenerateImage");
+        expect(resolveImageGeneratorProvider(config, "codex")).toBe("codex");
+      },
+    );
   });
 
   it("adds the Anthropic deferred-tool placeholder in reference order", () => {
@@ -130,12 +253,12 @@ describe("provider tool declarations", () => {
       "AskUserQuestion",
       "Bash",
       "Edit",
+      "ListAgents",
       "Read",
       "ReportFindings",
       "ScheduleWakeup",
       "Skill",
       "ToolSearch",
-      "Workflow",
       "DeferredToolPlaceholder",
       "Write",
     ]);
@@ -160,7 +283,7 @@ describe("provider tool declarations", () => {
 
     const defaultTools = providerToolDeclarations(providers.get("anthropic"), {
       ...DEFAULT_CONFIG,
-      orchestrationMode: "default",
+      multiProvider: true,
     });
     const defaultProperties = defaultTools.find((tool) => tool.name === "Agent")?.input_schema
       .properties as Record<string, unknown> | undefined;
@@ -168,13 +291,29 @@ describe("provider tool declarations", () => {
     expect(defaultModel?.description).toContain("ANOTHER provider");
   });
 
+  it("does not infer Workflow access from history or eager tool loading", () => {
+    const provider = providers.get("anthropic");
+    const config = { ...DEFAULT_CONFIG, enableWorkflows: false };
+    const names = (workflowRequested: boolean) =>
+      providerToolDeclarations(provider, config, {
+        workflowRequested,
+        eagerTools: true,
+        messages: [{ role: "user", content: [{ type: "text", text: "ultra" }] }],
+      }).map((tool) => tool.name);
+    expect(names(true)).toContain("Workflow");
+    expect(names(false)).not.toContain("Workflow");
+    expect(config.enableWorkflows).toBe(false);
+  });
+
   it("adds workflow-size guidance only to Workflow declarations", () => {
     const unrestricted = providerToolDeclarations(providers.get("anthropic"), {
       ...DEFAULT_CONFIG,
+      enableWorkflows: true,
       workflowSizeGuideline: "unrestricted",
     });
     const small = providerToolDeclarations(providers.get("anthropic"), {
       ...DEFAULT_CONFIG,
+      enableWorkflows: true,
       workflowSizeGuideline: "small",
     });
     const description = (tools: typeof small, name: string) =>
@@ -228,12 +367,12 @@ describe("provider tool declarations", () => {
       "AskUserQuestion",
       "Bash",
       "Edit",
+      "ListAgents",
       "Read",
       "ReportFindings",
       "ScheduleWakeup",
       "Skill",
       "ToolSearch",
-      "Workflow",
       "Write",
     ]);
   });
@@ -329,29 +468,6 @@ describe("provider tool declarations", () => {
     }
   });
 
-  it("applies the same main-vs-subagent behavior to tier-aware descriptions", () => {
-    const config = {
-      ...DEFAULT_CONFIG,
-      orchestrationMode: "feudalism" as const,
-    };
-    const mainDescription = assembledAgentDescription({}, config);
-    const subagentDescription = assembledAgentDescription(
-      { agentOwnerId: "named-subagent" },
-      config,
-    );
-
-    expect(mainDescription).toContain("Multi-provider orchestration");
-    expect(mainDescription).toContain("## When to fork");
-    expect(mainDescription).toContain("Don't peek");
-    expect(subagentDescription).toContain("Multi-provider orchestration");
-    expect(subagentDescription).not.toContain("## When to fork");
-    expect(subagentDescription).not.toContain("Don't peek");
-    expect(subagentDescription).not.toContain("Writing a fork prompt");
-    expect(subagentDescription).toContain("**Don't race**");
-    expect(subagentDescription).toContain("## Background execution");
-    expect(subagentDescription).toContain("## Writing the prompt");
-  });
-
   it("opens When to use with what an agent costs for Sonnet 5.5 and Haiku 5.5 only", () => {
     const costFirst = "A fresh agent costs more than it looks.";
     const standard = "Reach for this when the task matches an available agent type";
@@ -360,7 +476,7 @@ describe("provider tool declarations", () => {
       expect(description).toContain(costFirst);
       expect(description).toContain("When in doubt, don't spawn.");
       expect(description).toContain(
-        "you do not understand the task well enough to hand it off.\n\n- The agent's final message",
+        "you do not understand the task well enough to hand it off.\n\n- The agent's final report isn't shown to the user — relay what matters.",
       );
       expect(description).not.toContain(standard);
     }
@@ -448,31 +564,13 @@ describe("provider tool declarations", () => {
   });
 });
 
-describe("lean Bash description per session", () => {
-  const STEER = "IMPORTANT: Avoid using this tool to run";
-
-  afterEach(() => {
-    for (const id of ["lean-bash-yolo", "lean-bash-prompted"]) forgetDedicatedToolSteer(id);
-  });
-
-  it("drops the dedicated-tool steer for a session that opened in yolo", () => {
-    const bash = (permissionMode: RequestContext["permissionMode"]): string =>
-      assembledToolDescription("Bash", {
-        model: "claude-opus-5-5",
-        sessionId: "lean-bash-yolo",
-        permissionMode,
-      });
-    expect(bash("yolo")).not.toContain(STEER);
-    expect(bash("accept-edits")).not.toContain(STEER);
-  });
-
-  it("keeps the steer for a session that opened with permission prompts", () => {
+describe("Bash description in yolo", () => {
+  it("keeps steering Opus 5.5 toward the dedicated file tools", () => {
     const bash = assembledToolDescription("Bash", {
       model: "claude-opus-5-5",
-      sessionId: "lean-bash-prompted",
-      permissionMode: "accept-edits",
+      sessionId: "bash-yolo-opus",
+      permissionMode: "yolo",
     });
-    expect(bash).toContain(STEER);
-    expect(bash).toContain("- Command output is displayed to you, not reliably to the user.");
+    expect(bash).toContain("IMPORTANT: Avoid using this tool to run");
   });
 });

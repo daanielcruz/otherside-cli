@@ -1,5 +1,5 @@
 // The aux one-shot paths (title, memory-selection, compaction summary, stop-hook
-// classifier) post-process the wire body with the internal glm/anthropic-wire
+// classifier) post-process the wire body with the internal zai/anthropic-wire
 // vocabulary — `max_tokens`, `thinking:{type:"disabled"}`, `output_config`. The
 // xAI chat proxy validates strictly and 400s those, so translate them to the
 // Responses dialect (or drop them) as the final step before the request goes out.

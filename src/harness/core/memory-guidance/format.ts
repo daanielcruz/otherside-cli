@@ -6,7 +6,7 @@ export const MEMORY_FRONTMATTER_TEMPLATE = [
   "```markdown",
   "---",
   "name: <short-kebab-case-slug — never carries a date>",
-  "description: <one-line summary — used to decide relevance during recall>",
+  "description: <one-line summary, used to decide relevance during recall>",
   "metadata:",
   "  type: user | feedback | project | reference",
   "  created: <YYYY-MM-DD>",

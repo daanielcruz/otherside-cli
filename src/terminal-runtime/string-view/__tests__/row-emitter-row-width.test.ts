@@ -32,6 +32,118 @@ class LiveSurface {
   }
 }
 
+describe("a pane narrower than its reported width", () => {
+  const geometry = { width: 132, height: 45, caret: { row: 1, column: 7 } };
+  const history = Array.from({ length: 45 }, (_, row) => `settled ${row}`);
+  const footer = ["─".repeat(132), "status".padEnd(132, ".")];
+  const frame = ["", "> draft", ...footer];
+
+  for (const route of ["chunked", "synchronous", "first"]) {
+    test(`${route} paint keeps the next edit on the prompt when two footer rows overflow`, () => {
+      const painter = new InlineRowPainter();
+      const terminal = new ModelTerminal(32, 0, [], 111);
+      if (route === "chunked") {
+        terminal.feed(painter.beginSurface(history, geometry.width, geometry.height, 1).bytes);
+        terminal.feed(painter.finishSurface(frame, geometry, ["settled late"]));
+      } else {
+        if (route === "synchronous") painter.invalidateTerminalMemory();
+        terminal.feed(painter.paintScrollback([...history, "settled late"], frame, geometry).bytes);
+      }
+      expect(terminal.visible()[terminal.cursorRow()]).toBe("> draft");
+      expect(terminal.visible().slice(-5, -3)).toEqual(["settled late", ""]);
+      terminal.feed(
+        painter.emitFrame(["", "> draftxyz", ...footer], {
+          ...geometry,
+          caret: { row: 1, column: 10 },
+        }).bytes,
+      );
+      expect(terminal.visible().filter((row) => row.includes("draft"))).toEqual(["> draftxyz"]);
+      expect(terminal.cursorColumn()).toBe(10);
+      terminal.feed(`\r${"x".repeat(111)}y`);
+      expect(terminal.visible()[terminal.cursorRow()]).toStartWith("y");
+    });
+  }
+
+  test("a live diff above the caret leaves no wrapped copy after a small height cut", () => {
+    const terminal = new ModelTerminal(9, 0, [], 12);
+    const painter = new InlineRowPainter();
+    const reported = { width: 16, height: 10, caret: { row: 1, column: 3 } };
+    const settled = ["1", "2", "3", "4", "5", "6"];
+    const rows = ["running", "> a", "rule", "mode"];
+    const initial = painter.paintScrollback(settled, rows, reported);
+    expect(initial.bytes).toStartWith(settled.join("\r\n") + "\r\n\x1b[?7lrunning");
+    terminal.feed(initial.bytes);
+    terminal.feed(painter.emitFrame(rows.with(0, "running 12345678"), reported).bytes);
+    const next = rows.with(0, "done");
+    const resized = painter.resizeFrame(next, { ...reported, height: 9 });
+    expect(resized).toBeDefined();
+    terminal.feed(resized!.bytes);
+    expect(terminal.visible()).toEqual([...settled.slice(1), ...next]);
+    expect(terminal.cursorRow()).toBe(6);
+  });
+
+  test("a footer-only diff returns to the unchanged caret without wrapping", () => {
+    const painter = new InlineRowPainter();
+    const terminal = new ModelTerminal(32, 0, [], 111);
+    terminal.feed(painter.emitFrame(["", "> draft", "rule", "status"], geometry).bytes);
+    const update = painter.emitFrame(frame, geometry).bytes;
+    expect(update).not.toContain("draft");
+    terminal.feed(update);
+    expect(terminal.visible()[terminal.cursorRow()]).toBe("> draft");
+  });
+
+  test("a native-prefix resize also protects the caret on a narrower pane", () => {
+    const painter = new InlineRowPainter();
+    const terminal = new ModelTerminal(32, 0, [], 111);
+    terminal.feed(painter.paintScrollback(history, frame, geometry).bytes);
+    const resized = painter.resizeFrame(frame, { ...geometry, height: 32 });
+    expect(resized).toBeDefined();
+    terminal.feed(resized!.bytes);
+    expect(terminal.visible()[terminal.cursorRow()]).toBe("> draft");
+    expect(terminal.cursorRow() + 1).toBe(painter.parkedScreenRow() ?? -1);
+  });
+});
+
+describe("small height cuts above a stable footer", () => {
+  const geometry = { width: WIDTH, height: 10, caret: { row: 1, column: 7 } };
+  const history = Array.from({ length: 10 }, (_, row) => `settled ${row}`);
+  const frame = ["rule", "> draft", "status", "mode", "hint"];
+
+  for (const shift of [0, 2]) {
+    test(`restores the bottom frame after the terminal scrolls ${shift} rows`, () => {
+      const painter = new InlineRowPainter();
+      painter.paintScrollback(history, frame, geometry);
+      const height = 8;
+      const previous = [...history, ...frame].slice(-geometry.height);
+      const terminal = new ModelTerminal(height, 6 - shift, previous.slice(shift), WIDTH);
+      const cut = { ...geometry, height };
+      const resized = painter.resizeFrame(frame, cut);
+      expect(resized).toBeDefined();
+      expect(resized!.bytes).not.toContain("\x1b[3J");
+      expect(resized!.bytes).not.toContain("settled");
+      terminal.feed(resized!.bytes);
+      expect(terminal.visible()).toEqual([...history, ...frame].slice(-height));
+      expect(terminal.cursorRow()).toBe(4);
+      expect(painter.parkedScreenRow()).toBe(5);
+      terminal.feed(painter.emitFrame(frame.with(1, "> other"), cut).bytes);
+      expect(terminal.visible()[4]).toBe("> other");
+    });
+  }
+
+  test("requires a bottom anchor, a height cut, stable width and stable caret row", () => {
+    const painter = new InlineRowPainter();
+    const cut = { ...geometry, height: 9 };
+    painter.paintScrollback([], frame, geometry);
+    expect(painter.resizeFrame(frame, cut)).toBeUndefined();
+    painter.paintScrollback(history, frame, geometry, true);
+    expect(painter.resizeFrame(frame, { ...geometry, height: 11 })).toBeUndefined();
+    expect(painter.resizeFrame(frame, { ...geometry, width: 39 })).toBeUndefined();
+    expect(painter.resizeFrame(frame, { ...cut, width: 39 })).toBeUndefined();
+    expect(painter.resizeFrame(frame.slice(1), cut)).toBeUndefined();
+    expect(painter.resizeFrame(frame, { ...cut, caret: { row: 2, column: 0 } })).toBeUndefined();
+  });
+});
+
 describe("rows wider than the terminal", () => {
   test("an over-wide spinner row is repainted in place instead of stacking over the panel", () => {
     const surface = new LiveSurface();

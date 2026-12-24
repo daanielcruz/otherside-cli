@@ -1,57 +1,69 @@
-import { getProviderConfig, listProviderConfigs } from "@/engine/contract/registry.ts";
+import { extraSignInSupport } from "@/engine/accounts/login.ts";
+import { openSessionSignInId } from "@/engine/accounts/session-sign-in.ts";
+import { getActiveSessionId } from "@/engine/background/tasks/output-files.ts";
+import { listProviderConfigs } from "@/engine/contract/registry.ts";
 import { effortLevelsForModel, modelDisplayWithContext } from "@/engine/model/catalog.ts";
+import type { OutputStyleOption } from "@/engine/output-styles/loader.ts";
+import { bedrockSignInSummary } from "@/engine/providers/anthropic/bedrock/sign-in.ts";
 import {
-  autoRoutesNonVision,
-  canSendNatively,
-  resolveParserModel,
-} from "@/engine/model/facts/capabilities-runtime.ts";
-import { imageGeneratorLabel } from "@/engine/providers/image-generation.ts";
-import { voiceProviderLabel } from "@/engine/voice/index.ts";
+  type LineupSetting,
+  SETTING_GROUP_PAGES,
+  type Setting,
+  type SettingGroup,
+  type SettingPage,
+  type SettingsContext,
+  settingsFor,
+} from "@/engine/settings/index.ts";
+import { type UserConfig } from "@/kernel/config/config.ts";
 import {
-  normalizeWorkflowSizeClass,
-  type UserConfig,
-  WORKFLOW_SIZE_CLASSES,
-  type WorkflowSizeClass,
-} from "@/kernel/config/config.ts";
-import { DEFAULT_EDITOR_MODE, type EditorMode } from "@/kernel/config/editor-mode.ts";
+  DEFAULT_EDITOR_MODE,
+  EDITOR_MODE_VALUES,
+  type EditorMode,
+} from "@/kernel/config/editor-mode.ts";
+import {
+  NOTIFICATION_CHANNELS,
+  type NotificationChannel,
+} from "@/kernel/config/notification-channels.ts";
 import { wrapIndex } from "@/kernel/std/math.ts";
-import {
-  ORCHESTRATION_MODE_VALUES,
-  type OrchestrationMode,
-  orchestrationModeLabel,
-} from "@/kernel/std/types/orchestration-mode.ts";
-import {
-  isImageGeneratorProviderId,
-  isVoiceProviderId,
-  type ProviderId,
-  providerDisplayName,
-} from "@/kernel/std/types/provider-ids.ts";
-import type { PermissionMode } from "@/kernel/std/types/request.ts";
+import { maskEmail, maskSecret } from "@/kernel/std/text/mask.ts";
+import type { AudioDeviceList } from "@/kernel/std/types/audio-device.ts";
+import { PERMISSION_MODES, permissionModeName } from "@/kernel/std/types/permission-mode.ts";
+import { type ProviderId, providerDisplayName } from "@/kernel/std/types/provider-ids.ts";
 import {
   type CodexTokens,
   type CredentialsBundle,
-  hasCredential,
+  hasConfiguredProviderCredential,
+  isCodexApiKeyCredential,
+  isGoogleCloudApiKeyCredential,
+  isOpenCodeGoApiKeyCredential,
+  isOpenCodeGoOAuthCredential,
+  isUsableGoogleCloudCredential,
   type OpenAiCustomCreds,
+  resolveAnthropicSignIn,
 } from "@/kernel/storage/credentials.ts";
 import type { BrokerState } from "@/store/app-store/broker.ts";
-
+import { stringWidth } from "@/terminal-runtime/text/cell-width.js";
+import { renderTextWithStyles } from "@/terminal-runtime/text/color-codes.js";
+import { providerSignInName } from "@/ui/chrome/sign-in-name.ts";
 import { Color, type ColorValue } from "@/ui/theme/theme.ts";
 
-export type TabId = "details" | "config";
+import { windowRows } from "./window-roles.ts";
+
+export type TabId = "details" | "models" | "behaviour" | "voice" | "terminal";
 
 export type RowKind =
-  | "provider"
-  | "model"
-  | "modelPanel"
   | "permission"
   | "bool"
   | "language"
   | "imageGeneratorProvider"
+  | "webSearchFallbackProvider"
   | "voiceProvider"
   | "imageParserProvider"
   | "imageParserModel"
+  | "windowRole"
   | "workflowSizeGuideline"
   | "outputStyle"
+  | "job"
   | "readonly";
 
 export interface SettingsRow {
@@ -62,9 +74,20 @@ export interface SettingsRow {
   description?: string | undefined;
   kind: RowKind;
   id?: string | undefined;
+  /** The agent setting the row changes, when it is one. */
+  settingId?: string | undefined;
   active?: boolean | undefined;
   muted?: boolean | undefined;
   valueColor?: ColorValue | undefined;
+  /** Every value the row steps through, as drawn; present on a row whose value is one of a fixed set. */
+  choices?: readonly string[] | undefined;
+}
+
+/** Rows that open a view of their own instead of stepping a value in place. */
+const PANEL_OPENING_KINDS: ReadonlySet<RowKind> = new Set(["outputStyle", "language"]);
+
+export function rowOpensPanel(row: SettingsRow): boolean {
+  return PANEL_OPENING_KINDS.has(row.kind);
 }
 
 export interface ProviderCredentialDisplay {
@@ -86,24 +109,36 @@ export function configPatch(previous: UserConfig, next: UserConfig): Partial<Use
   return patch;
 }
 
-export function applyConfigPatch(current: UserConfig, patch: Partial<UserConfig>): void {
-  for (const key of Object.keys(patch) as (keyof UserConfig)[]) {
-    const value = patch[key];
-    if (value === undefined) delete current[key];
-    else current[key] = value as never;
-  }
-}
+/**
+ * The devices a conversation can open as the panel holds them: `listing` until
+ * the listing it started returns, then what it found (null without the audio component).
+ */
+export type PanelDevices = AudioDeviceList | null | "listing";
 
-export function rowsFor(args: {
-  tab: TabId;
+/** What the settings pages are built from; a row build never lists the devices itself. */
+export interface PageSources {
   state: Readonly<BrokerState>;
   cfg: UserConfig;
-  version: string;
   credentials: CredentialsBundle | null;
-}): SettingsRow[] {
+  audioDevices?: PanelDevices;
+}
+
+/** The settings page each tab shows; the details and terminal tabs are the panel's own. */
+const TAB_PAGES: Partial<Record<TabId, SettingPage>> = {
+  models: "routing",
+  behaviour: "agent",
+  voice: "voice",
+};
+
+export function settingsPageOf(tab: TabId): SettingPage | null {
+  return TAB_PAGES[tab] ?? null;
+}
+
+export function rowsFor(args: PageSources & { tab: TabId; version: string }): SettingsRow[] {
   const { tab, state, cfg, version, credentials } = args;
-  if (tab === "details") return detailsRows(state, version, credentials);
-  return configRows(state, cfg, credentials);
+  const page = settingsPageOf(tab);
+  if (page !== null) return pageRows(page, args);
+  return tab === "details" ? detailsRows(state, version, credentials) : terminalRows(cfg);
 }
 
 export function detailsRows(
@@ -129,185 +164,274 @@ export function detailsRows(
   rows.push(
     blank(),
     row("Providers", undefined, "readonly", { muted: true }),
-    ...sortProvidersByAuthKind(listProviderConfigs().map((c) => c.provider.id)).map((provider) => {
-      const display = providerCredentialDisplay(provider, credentials);
-      const active = provider === state.provider;
-      const value = provider === state.provider ? `active · ${display.value}` : display.value;
-      return row(providerDisplayName(provider), value, "readonly", {
-        muted: display.muted,
-        valueColor: active ? Color.success : undefined,
-      });
-    }),
+    ...providerAccountRows(state, credentials),
   );
   return rows;
 }
 
-function imageGeneratorDisplay(
-  cfg: UserConfig,
-  turnProvider: ProviderId,
-  credentials: CredentialsBundle | null,
-): string {
-  const selection = cfg.imageGenProvider;
-  if (!selection || selection === "off") {
-    if (!selection && isImageGeneratorProviderId(turnProvider)) {
-      const suffix = hasCredential(credentials, turnProvider) ? "" : " · not configured";
-      return `${imageGeneratorLabel(turnProvider)} · native default${suffix}`;
-    }
-    return "Off";
-  }
-  const suffix = hasCredential(credentials, selection) ? "" : " · not configured";
-  return `${imageGeneratorLabel(selection)}${suffix}`;
-}
-
-function voiceProviderDisplay(
-  cfg: UserConfig,
-  turnProvider: ProviderId,
-  credentials: CredentialsBundle | null,
-): string {
-  const selection = cfg.voiceProvider;
-  if (!selection || selection === "off") {
-    if (!selection && isVoiceProviderId(turnProvider)) {
-      const suffix = hasCredential(credentials, turnProvider) ? "" : " · not configured";
-      return `${voiceProviderLabel(turnProvider)} · native default${suffix}`;
-    }
-    return "Off";
-  }
-  const suffix = hasCredential(credentials, selection) ? "" : " · not configured";
-  return `${voiceProviderLabel(selection)}${suffix}`;
-}
-
-export function configRows(
+function providerAccountRows(
   state: Readonly<BrokerState>,
-  cfg: UserConfig,
   credentials: CredentialsBundle | null,
 ): SettingsRow[] {
-  const orchestrationMode = state.orchestrationMode;
-  const rows: SettingsRow[] = [
-    row("Provider", providerDisplayName(state.provider), "provider"),
-    row(
-      "Model",
-      modelDisplayWithContext({ provider: state.provider, model: state.model }),
-      "model",
-    ),
-    row("Orchestration", orchestrationModeLabel(orchestrationMode), "bool", {
-      id: "multiprovider",
-      description: orchestrationDescription(orchestrationMode),
-    }),
-  ];
-  if (orchestrationMode === "feudalism") {
-    rows.push(
-      row("Quota fallback", (cfg.quotaFallback ?? true) ? "enabled" : "disabled", "bool", {
-        id: "quotaFallback",
-        description:
-          (cfg.quotaFallback ?? true)
-            ? "Uses another provider when the preferred provider hits its quota."
-            : "Stops when the preferred provider hits its quota.",
-      }),
-      row("Chain of command", (cfg.chainOfCommand ?? true) ? "enabled" : "disabled", "bool", {
-        id: "chainOfCommand",
-        description:
-          (cfg.chainOfCommand ?? true)
-            ? "Nested agents cannot launch above their own tier."
-            : "Nested agents may request any tier.",
-      }),
-    );
+  if (credentials === null) {
+    return [row("Accounts", "checking", "readonly", { muted: true })];
   }
-  rows.push(
-    row("Multi-model fork", (cfg.multiModelFork ?? false) ? "enabled" : "disabled", "bool", {
-      id: "multiModelFork",
-      description:
-        (cfg.multiModelFork ?? false)
-          ? "Agents may run on another provider/model after you approve the extra cost."
-          : "Agents always inherit this session's provider and model.",
-    }),
-  );
-  rows.push(row("Default permission mode", permissionLabel(state), "permission"));
-  if (!canSendNatively(state.provider, state.model) && !autoRoutesNonVision(state.provider)) {
-    const parser = cfg.imageParserProvider;
-    const parserLabel = parser ? providerDisplayName(parser) : "off";
-    rows.push(row("Image parser provider", parserLabel, "imageParserProvider"));
-    if (parser) {
-      const modelId = cfg.imageParserModel ?? resolveParserModel(parser);
-      rows.push(
-        row(
-          "Image parser model",
-          modelDisplayWithContext({ provider: parser, model: modelId }),
-          "imageParserModel",
-        ),
+  const sessionId = getActiveSessionId();
+  const accountRows: SettingsRow[] = [];
+  for (const provider of sortProvidersByAuthKind(
+    listProviderConfigs().map((config) => config.provider.id),
+  )) {
+    const activeSignIn =
+      provider === state.provider
+        ? sessionId === null
+          ? null
+          : openSessionSignInId(sessionId, provider)
+        : undefined;
+    if (hasConfiguredProviderCredential(credentials, provider)) {
+      const display = providerCredentialDisplay(provider, credentials);
+      const active = provider === state.provider && activeSignIn === null;
+      const value = active ? `active · ${display.value}` : display.value;
+      accountRows.push(
+        row(providerSignInName(provider, null), value, "readonly", {
+          muted: display.muted,
+          valueColor: active ? Color.success : undefined,
+        }),
+      );
+    }
+    for (const entry of extraSignInSupport(provider)?.list() ?? []) {
+      const active = provider === state.provider && activeSignIn === entry.id;
+      const suffix = entry.ownLabel ? ` ${entry.label}` : undefined;
+      const labelExtra =
+        suffix !== undefined
+          ? {
+              labelSuffix: renderTextWithStyles(suffix, { color: Color.muted }),
+              labelSuffixWidth: stringWidth(suffix),
+            }
+          : {};
+      if (entry.unusable) {
+        const value = active ? `active · ${entry.unusable.reason}` : entry.unusable.reason;
+        accountRows.push(
+          row(providerSignInName(provider, entry.number), value, "readonly", {
+            ...labelExtra,
+            muted: true,
+            valueColor: active ? Color.success : undefined,
+          }),
+        );
+        continue;
+      }
+      const baseValue = entry.identity ?? entry.kindLabel;
+      const value = active ? `active · ${baseValue}` : baseValue;
+      accountRows.push(
+        row(providerSignInName(provider, entry.number), value, "readonly", {
+          ...labelExtra,
+          valueColor: active ? Color.success : undefined,
+        }),
       );
     }
   }
-  rows.push(
-    row(
-      "Image generator",
-      imageGeneratorDisplay(cfg, state.provider, credentials),
-      "imageGeneratorProvider",
-      {
-        id: "imageGenProvider",
-      },
-    ),
+  if (accountRows.length === 0) {
+    return [row("Accounts", "none configured", "readonly", { muted: true })];
+  }
+  return accountRows;
+}
+
+/** How an agent setting sits in this panel: its row kind, and the id the panel searches by. */
+const SETTING_ROWS: Record<string, { kind: RowKind; id?: string }> = {
+  workflowSizeGuideline: { kind: "workflowSizeGuideline" },
+  outputStyle: { kind: "outputStyle" },
+  language: { kind: "language" },
+};
+
+/** Settings whose choices are the devices listed, shown as listing until the list arrives. */
+const DEVICE_SETTINGS = new Set(["voiceInputDevice", "voiceOutputDevice"]);
+
+function listingRow(setting: Setting): SettingsRow {
+  return row(setting.label, "Listing devices…", "readonly", { muted: true });
+}
+
+/** Toggles this panel names enabled/disabled; the rest read true/false. */
+const ENABLED_TOGGLES = new Set(["multiProvider", "parallelTasks", "enableWorkflows"]);
+
+function settingValueText(setting: Setting): string {
+  switch (setting.kind) {
+    case "toggle":
+      if (ENABLED_TOGGLES.has(setting.id)) return setting.value ? "enabled" : "disabled";
+      return boolText(setting.value);
+    case "text":
+      return setting.value || setting.placeholder;
+    case "choice":
+      return (
+        setting.options.find((option) => option.value === setting.value)?.label ??
+        setting.current?.label ??
+        setting.value
+      );
+    case "lineup":
+      if (followsSessionUnchanged(setting)) return DEFAULT_CHOICE;
+      return setting.uses.target?.label ?? (setting.unit === "model" ? "None" : "Off");
+  }
+}
+
+const DEFAULT_CHOICE = "Default";
+
+/** A job left on the session's own provider or model, and served by it, shows as the default. */
+function followsSessionUnchanged(setting: LineupSetting): boolean {
+  return (
+    setting.native !== "active" &&
+    setting.value[0]?.entry === "session" &&
+    setting.uses.index === 0 &&
+    setting.uses.target !== undefined
   );
-  rows.push(
-    row("Voice provider", voiceProviderDisplay(cfg, state.provider, credentials), "voiceProvider", {
-      id: "voiceProvider",
+}
+
+/** The lists a job row steps through: each first choice it can take, else off where the job can be. */
+export function jobPresets(setting: LineupSetting): { entries: string[]; label: string }[] {
+  const presets = [...setting.follow, ...setting.fixed].map((choice) => ({
+    entries: [choice.entry],
+    label: choice.label,
+  }));
+  return setting.unit === "provider" && setting.min === 0 && setting.id !== "job.webSearch"
+    ? [...presets, { entries: [], label: "Off" }]
+    : presets;
+}
+
+function settingDescription(setting: Setting): string | undefined {
+  if (setting.kind === "lineup") {
+    if (setting.native === "off") return "Enable the native generator";
+    const first = setting.value[0];
+    if (setting.group === "Overrides" && first && !first.follows && setting.uses.index === 0) {
+      return first.status === "ready" ? "fallback" : first.detail;
+    }
+    const chosen = first
+      ? first.follows
+        ? first.label.toLowerCase()
+        : first.label
+      : "nothing chosen";
+    return setting.uses.index === 0 ? chosen : `${chosen}; ${setting.uses.reason}`;
+  }
+  return setting.help;
+}
+
+/** What a choice row can show: each offer, and a saved value that is no longer offered. */
+function choiceLabels(setting: Setting): string[] | undefined {
+  if (setting.kind === "lineup") return jobPresets(setting).map((preset) => preset.label);
+  if (setting.kind !== "choice" || setting.id === "outputStyle") return undefined;
+  const labels = setting.options.map((option) => option.label);
+  return setting.current ? [...labels, setting.current.label] : labels;
+}
+
+export function settingRow(setting: Setting): SettingsRow {
+  const placement = SETTING_ROWS[setting.id];
+  const id = placement?.id ?? setting.id;
+  if (
+    (setting.kind === "lineup" && setting.native === "active") ||
+    (setting.kind === "choice" &&
+      setting.options.length === 0 &&
+      setting.current &&
+      // Its options are read when its own view opens, so none here does not mean none to pick.
+      !(placement !== undefined && PANEL_OPENING_KINDS.has(placement.kind)))
+  ) {
+    return row(setting.label, settingValueText(setting), "readonly", {
+      id,
+      settingId: setting.id,
+      muted: true,
+      description: setting.kind === "lineup" ? "native" : setting.help,
+    });
+  }
+  const kind = setting.kind === "lineup" ? "job" : (placement?.kind ?? "bool");
+  return row(setting.label, settingValueText(setting), kind, {
+    id,
+    settingId: setting.id,
+    description: settingDescription(setting),
+    choices: choiceLabels(setting),
+  });
+}
+
+/** Rows only the terminal has that belong to an agent page, placed after the setting they follow. */
+function terminalRowsAfter(settingId: string, state: Readonly<BrokerState>): SettingsRow[] {
+  if (settingId !== "defaultMode") return [];
+  return [
+    row("Default permission mode", permissionLabel(state), "permission", {
+      choices: PERMISSION_MODES.map(permissionModeName),
     }),
-  );
-  rows.push(row("More...", undefined, "modelPanel", { id: "modelPanel" }));
-  rows.push(
-    blank(),
-    row("Auto-compact", boolText(cfg.autoCompact ?? true), "bool", {
-      id: "autoCompact",
-    }),
-    row("Show tips", boolText(cfg.showTips ?? true), "bool", {
-      id: "showTips",
-    }),
-    row("Thinking summaries", boolText(cfg.showThinkingSummaries ?? true), "bool", {
-      id: "showThinkingSummaries",
-    }),
-    row("Verbose output", boolText(cfg.verbose ?? false), "bool", { id: "verbose" }),
-  );
-  rows.push(
-    row("Encourage parallel tasks", (cfg.parallelTasks ?? false) ? "enabled" : "disabled", "bool", {
-      id: "parallelTasks",
-    }),
-    row("Workflows", (cfg.enableWorkflows ?? true) ? "enabled" : "disabled", "bool", {
-      id: "enableWorkflows",
-    }),
-    row(
-      "Ultracode keyword trigger",
-      (cfg.workflowKeywordTrigger ?? true) ? "enabled" : "disabled",
-      "bool",
-      {
-        id: "workflowKeywordTrigger",
-        description: "writing the keyword in a prompt opts that turn into orchestration",
-      },
-    ),
-    row(
-      "Dynamic workflow size",
-      normalizeWorkflowSizeClass(cfg.workflowSizeGuideline) ?? "default (medium)",
-      "workflowSizeGuideline",
-      {
-        id: "workflowSizeGuideline",
-        description: workflowSizeGuidelineDescription(cfg.workflowSizeGuideline),
-      },
-    ),
-  );
+  ];
+}
+
+/** Rows that change only this terminal. */
+export function terminalRows(cfg: UserConfig): SettingsRow[] {
   const editorMode = cfg.editorMode ?? DEFAULT_EDITOR_MODE;
-  rows.push(
+  const channel = cfg.preferredNotifChannel ?? "auto";
+  return [
+    row("Show tips", boolText(cfg.showTips ?? true), "bool", { id: "showTips" }),
+    row("Verbose output", boolText(cfg.verbose ?? false), "bool", { id: "verbose" }),
     row("Editor mode", editorMode, "bool", {
       id: "editorMode",
       description: editorModeDescription(editorMode),
+      choices: EDITOR_MODE_VALUES,
     }),
-    row("Output style", cfg.outputStyle ?? "default", "outputStyle", { id: "outputStyle" }),
-    row("Language", cfg.language?.trim() || "Default (English)", "language"),
-  );
-  if (getProviderConfig(state.provider)?.featureFlags?.fastMode) {
-    rows.push(
-      row("Fast mode", boolText(state.fastMode), "bool", {
-        id: "fastMode",
-      }),
-    );
+    row("Local notifications", NOTIFICATION_CHANNEL_LABEL[channel], "bool", {
+      id: "notificationChannel",
+      choices: NOTIFICATION_CHANNELS.map((option) => NOTIFICATION_CHANNEL_LABEL[option]),
+    }),
+  ];
+}
+
+/** Each group as its heading reads. */
+const GROUP_HEADING: Partial<Record<SettingGroup, string>> = {
+  Agents: "Subagents",
+};
+
+function heading(group: SettingGroup): SettingsRow {
+  return row(GROUP_HEADING[group] ?? group, undefined, "readonly", { muted: true });
+}
+
+export function configSettingsContext(
+  { state, cfg, credentials, audioDevices = null }: PageSources,
+  outputStyles: readonly OutputStyleOption[] = [],
+): SettingsContext {
+  return {
+    config: cfg,
+    credentials,
+    sessionId: getActiveSessionId() ?? undefined,
+    directory: process.cwd(),
+    outputStyles,
+    audioDevices: audioDevices === "listing" ? null : audioDevices,
+    route: {
+      provider: state.provider,
+      model: state.model,
+      fastMode: state.fastMode,
+      multiProvider: state.multiProvider,
+    },
+  };
+}
+
+/** Agent settings this panel leaves to its own rows. */
+const OWN_ROW_SETTINGS = new Set(["defaultMode"]);
+
+function listedHere(setting: Setting): boolean {
+  return !OWN_ROW_SETTINGS.has(setting.id);
+}
+
+/** One page's rows in group order, each group under a heading; the terminal's own rows sit beside theirs. */
+export function pageRows(page: SettingPage, sources: PageSources): SettingsRow[] {
+  const { state } = sources;
+  const settings = settingsFor(configSettingsContext(sources));
+  const rows: SettingsRow[] = [];
+  for (const [group, groupPage] of Object.entries(SETTING_GROUP_PAGES) as [
+    SettingGroup,
+    SettingPage,
+  ][]) {
+    if (groupPage !== page) continue;
+    const inGroup = settings.filter((setting) => setting.group === group);
+    const own: SettingsRow[] = [];
+    for (const setting of inGroup) {
+      if (sources.audioDevices === "listing" && DEVICE_SETTINGS.has(setting.id))
+        own.push(listingRow(setting));
+      else if (listedHere(setting)) own.push(settingRow(setting));
+      own.push(...terminalRowsAfter(setting.id, state));
+    }
+    if (own.length > 0) rows.push(heading(group), ...own);
   }
+  if (page === "routing" && process.platform === "darwin") rows.push(...windowRows(sources.cfg));
   return rows;
 }
 
@@ -353,23 +477,6 @@ export function cycle<T extends string>(items: readonly T[], current: T, directi
   return items[wrapIndex(idx + direction, items.length)] ?? current;
 }
 
-export const WORKFLOW_SIZE_CLASS_OPTIONS: readonly WorkflowSizeClass[] = WORKFLOW_SIZE_CLASSES;
-
-export function workflowSizeGuidelineDescription(value: unknown): string {
-  switch (normalizeWorkflowSizeClass(value)) {
-    case "small":
-      return "Advisory target: keep workflows under 5 agents.";
-    case "medium":
-      return "Advisory target: keep workflows under 15 agents.";
-    case "large":
-      return "Advisory target: keep workflows under 50 agents.";
-    case "unrestricted":
-      return "No advisory workflow-size target.";
-    default:
-      return "Default advisory target: keep workflows under 15 agents.";
-  }
-}
-
 export function boolText(value: boolean): string {
   return value ? "true" : "false";
 }
@@ -387,32 +494,19 @@ export function editorModeDescription(mode: EditorMode): string {
   return `${editing} Takes effect from the next session.`;
 }
 
-export function orchestrationDescription(mode: OrchestrationMode): string {
-  switch (mode) {
-    case "disabled":
-      return "Agents use models from the current provider only. Full setup in /orchestration.";
-    case "default":
-      return "Agents can select any available provider and model. Full setup in /orchestration.";
-    case "feudalism":
-      return "Routes each delegated task through the emperor, shogun, daimyo, or samurai tier roster. Full setup in /orchestration.";
-  }
-}
-
-export function cycleOrchestrationMode(
-  current: OrchestrationMode,
-  direction: number,
-): OrchestrationMode {
-  return cycle(ORCHESTRATION_MODE_VALUES, current, direction || 1);
-}
-
-export const PERMISSION_MODE_SHORT_TITLE: Record<PermissionMode, string> = {
-  default: "Default",
-  "accept-edits": "Accept",
-  yolo: "Bypass",
+/** How the terminal raises an alert when a turn needs the reader, as the row names it. */
+export const NOTIFICATION_CHANNEL_LABEL: Record<NotificationChannel, string> = {
+  auto: "Auto",
+  iterm2: "iTerm2 (OSC 9)",
+  terminal_bell: "Terminal Bell (\\a)",
+  iterm2_with_bell: "iTerm2 w/ Bell",
+  kitty: "Kitty (OSC 99)",
+  ghostty: "Ghostty (OSC 777)",
+  notifications_disabled: "Disabled",
 };
 
 export function permissionLabel(state: Readonly<BrokerState>): string {
-  return PERMISSION_MODE_SHORT_TITLE[state.permissionMode];
+  return permissionModeName(state.permissionMode);
 }
 
 export function effortColor(value: string): ColorValue {
@@ -426,15 +520,17 @@ export function effortColor(value: string): ColorValue {
 
 export const PROVIDER_AUTH_RANK: Record<ProviderId, number> = {
   anthropic: 0,
-  "anthropic-cloud": 0,
   antigravity: 0,
   codex: 0,
   xai: 0,
   deepseek: 1,
   kimi: 1,
   minimax: 1,
-  glm: 1,
+  zai: 1,
+  "opencode-go": 1,
   openai: 2,
+  "google-cloud": 2,
+  "aws-bedrock": 2,
 };
 
 export function sortProvidersByAuthKind(ids: readonly ProviderId[]): ProviderId[] {
@@ -454,7 +550,12 @@ export function providerCredentialDisplay(
 ): ProviderCredentialDisplay {
   if (credentials === null) return { value: "checking", muted: true };
   if (provider === "anthropic") {
-    const email = credentials.anthropic?.accountEmail;
+    const signIn = resolveAnthropicSignIn(credentials);
+    if (signIn?.lane === "bedrock")
+      return { value: bedrockSignInSummary(signIn.credential), valueColor: Color.success };
+    if (signIn?.lane === "api_key")
+      return { value: "API key configured", valueColor: Color.success };
+    const email = signIn?.lane === "oauth" ? signIn.credential.accountEmail : undefined;
     return email
       ? { value: maskEmail(email), valueColor: Color.success }
       : { value: "not logged in", muted: true };
@@ -462,6 +563,8 @@ export function providerCredentialDisplay(
   if (provider === "codex") {
     const tokens = credentials.codex;
     if (!tokens) return { value: "not logged in", muted: true };
+    if (isCodexApiKeyCredential(tokens))
+      return { value: `API key ${maskSecret(tokens.apiKey)}`, valueColor: Color.success };
     const email = codexEmail(tokens);
     if (email) return { value: maskEmail(email), valueColor: Color.success };
     if (tokens.accountId) {
@@ -490,6 +593,14 @@ export function providerCredentialDisplay(
       ? { value: maskEmail(email), valueColor: Color.success }
       : { value: "not logged in", muted: true };
   }
+  if (provider === "google-cloud") {
+    const stored = credentials["google-cloud"];
+    if (!isUsableGoogleCloudCredential(stored)) return { value: "not configured", muted: true };
+    const value = isGoogleCloudApiKeyCredential(stored)
+      ? `Gemini API key ${maskSecret(stored.apiKey)}`
+      : `project ${stored.project}`;
+    return { value, valueColor: Color.success };
+  }
   if (provider === "kimi") {
     const apiKey = credentials.kimi?.apiKey;
     return apiKey
@@ -508,11 +619,24 @@ export function providerCredentialDisplay(
       ? { value: `API key ${maskSecret(apiKey)}`, valueColor: Color.success }
       : { value: "not configured", muted: true };
   }
-  if (provider === "glm") {
-    const apiKey = credentials.glm?.apiKey;
+  if (provider === "zai") {
+    const apiKey = credentials.zai?.apiKey;
     return apiKey
       ? { value: `API key ${maskSecret(apiKey)}`, valueColor: Color.success }
       : { value: "not configured", muted: true };
+  }
+  if (provider === "opencode-go") {
+    const stored = credentials["opencode-go"];
+    if (isOpenCodeGoApiKeyCredential(stored)) {
+      return { value: `API key ${maskSecret(stored.apiKey)}`, valueColor: Color.success };
+    }
+    if (isOpenCodeGoOAuthCredential(stored)) {
+      const email = stored.accountEmail ? maskEmail(stored.accountEmail) : undefined;
+      const org = stored.orgName?.trim() || undefined;
+      const value = email && org ? `${email} · ${org}` : (email ?? org ?? "signed in");
+      return { value, valueColor: Color.success };
+    }
+    return { value: "not configured", muted: true };
   }
   if (provider === "openai") {
     const custom = credentials.openai as (OpenAiCustomCreds & { model?: string }) | undefined;
@@ -564,20 +688,4 @@ export function decodeJwtPayload(jwt: string): Record<string, unknown> | null {
   } catch {
     return null;
   }
-}
-
-export function maskEmail(email: string): string {
-  const at = email.indexOf("@");
-  if (at <= 0) return maskSecret(email);
-  const local = email.slice(0, at);
-  const domain = email.slice(at + 1);
-  const head = local.slice(0, Math.min(2, local.length));
-  const stars = "*".repeat(Math.max(1, Math.min(4, local.length - head.length)));
-  return `${head}${stars}@${domain}`;
-}
-
-export function maskSecret(value: string): string {
-  if (value.length === 0) return "";
-  if (value.length <= 8) return "*".repeat(value.length);
-  return `${value.slice(0, 4)}${"*".repeat(Math.max(4, value.length - 8))}${value.slice(-4)}`;
 }

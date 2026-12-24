@@ -2,6 +2,7 @@ import type { PluginInstallScope } from "@/engine/plugins/installations.ts";
 import type { LoadedPlugin } from "@/engine/plugins/loader.ts";
 import type { SkillState } from "@/kernel/config/config.ts";
 import type { McpToolInfo } from "@/kernel/mcp/index.ts";
+import type { PanelResult } from "@/ui/chrome/panel-result.ts";
 import type { PanelSearchTransition } from "@/ui/chrome/panel-search.ts";
 import type { McpServerRow } from "@/ui/panels/mcp/data.ts";
 import type { InstalledItem } from "@/ui/panels/plugins/installed-rows.ts";
@@ -48,6 +49,8 @@ export interface DiscoverSurfaceState {
   readonly optionIndex: number;
   readonly marketplaceFilter: string | null;
   readonly marked: ReadonlySet<string>;
+  /** Why the last install from the open entry's detail failed; it belongs to that entry. */
+  readonly installError: string | null;
 }
 
 /** A line a drill-down reports beside its action menu. */
@@ -78,8 +81,11 @@ export interface MarketplacesSurfaceState {
 /** What the async side feeds the surfaces: busy line, loads, and cache ticks. */
 export interface PanelDataState {
   readonly busy: string | null;
+  readonly result: (PanelResult & { readonly closesPanel?: boolean }) | null;
   readonly commandResult: string | null;
   readonly catalogTick: number;
+  /** Discover holds its list back until the mount-time catalog read settles. */
+  readonly catalogLoading: boolean;
   readonly uninstalled: ReadonlySet<string>;
   readonly favorites: ReadonlySet<string>;
   readonly disabledMcpNames: ReadonlySet<string>;
@@ -108,7 +114,13 @@ export function initialPanelState(input: {
       installedStart: 0,
     },
     search: { query: "", focused: false },
-    discover: { details: null, optionIndex: 0, marketplaceFilter: null, marked: new Set() },
+    discover: {
+      details: null,
+      optionIndex: 0,
+      marketplaceFilter: null,
+      marked: new Set(),
+      installError: null,
+    },
     installed: {
       detail: { kind: "list" },
       actionIndex: 0,
@@ -122,8 +134,10 @@ export function initialPanelState(input: {
     marketplaces: { view: "list", detailsSelection: 0, addInput: null, detailNotice: null },
     data: {
       busy: null,
+      result: null,
       commandResult: input.commandResult,
       catalogTick: 0,
+      catalogLoading: true,
       uninstalled: new Set(),
       favorites: input.favorites,
       disabledMcpNames: new Set(),
@@ -140,8 +154,10 @@ export function withSearch(state: PanelState, patch: Partial<PanelSearchState>):
   return { ...state, search: { ...state.search, ...patch } };
 }
 
+/** Opening or leaving an entry's detail drops the install failure of the one before. */
 export function withDiscover(state: PanelState, patch: Partial<DiscoverSurfaceState>): PanelState {
-  return { ...state, discover: { ...state.discover, ...patch } };
+  const forget = "details" in patch && !("installError" in patch) ? { installError: null } : {};
+  return { ...state, discover: { ...state.discover, ...forget, ...patch } };
 }
 
 export function withInstalled(
@@ -168,7 +184,7 @@ export function resetForTab(state: PanelState): PanelState {
     ...state,
     nav: { ...state.nav, selected: 0, discoverStart: 0, marketplacesStart: 0, installedStart: 0 },
     search: { query: "", focused: false },
-    discover: { ...state.discover, details: null, optionIndex: 0 },
+    discover: { ...state.discover, details: null, optionIndex: 0, installError: null },
     installed: {
       ...state.installed,
       detail: { kind: "list" },

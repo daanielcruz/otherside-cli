@@ -23,6 +23,12 @@
         "items": {
           "type": "string"
         }
+      },
+      "mode": {
+        "description": "\"standard\": the normal web search: quick and cheap; right for straightforward lookups (reference facts, official pages, documentation, well-known people, places and topics) and simple follow-up lookups. \"extended\": a thorough, fresh search at several times the cost and latency.",
+        "default": "standard",
+        "type": "string",
+        "enum": ["standard", "extended"]
       }
     },
     "required": ["query"],

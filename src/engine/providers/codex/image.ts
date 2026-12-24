@@ -1,3 +1,5 @@
+import { resolveSessionSignIn } from "@/engine/accounts/session-sign-in.ts";
+import { signInConnectionInit } from "@/engine/providers/_shared/connection.ts";
 import {
   detectQuotaExhaustion,
   ProviderHttpError,
@@ -6,28 +8,78 @@ import {
 import type {
   ImageGenerationRequest,
   ImageGenerationResult,
+  ImageRequestContext,
 } from "@/engine/providers/image-generation.ts";
-import { truncateEllipsis } from "@/kernel/std/text/text.ts";
-import { currentTokens, ensureInstallationId } from "./auth.ts";
+import { isRecord } from "@/kernel/std/value-guards.ts";
+import { chatgptTokens, installationIdOf } from "./auth.ts";
 import { buildHeaders, CHATGPT_BASE_URL } from "./fingerprint.ts";
-import { buildCodexRequestMetadata } from "./metadata.ts";
+import { buildCodexRequestMetadata, requestIdentityForContext } from "./metadata.ts";
+import { getSessionState } from "./transport/state.ts";
 
 const IMAGE_MODEL = "gpt-image-2";
+/** Names the turn an image request belongs to, beside the turn metadata it shares with chat. */
+const IMAGE_TURN_HEADER = "x-codex-image-turn-id";
+/** The image service's own id for a request, sent back on success and failure alike. */
+const IMAGEGEN_REQUEST_ID_HEADER = "x-codex-imagegen-request-id";
 
-function isAborted(error: unknown, signal?: AbortSignal): boolean {
-  return signal?.aborted === true || (error instanceof Error && error.name === "AbortError");
+type MetadataContext = Pick<
+  ImageRequestContext,
+  "cwd" | "permissionMode" | "turnId" | "agentOwnerId" | "subagentLabel" | "parentThreadId"
+>;
+
+/** The conversation the image belongs to; a call from nowhere gets one of its own. */
+function conversationIdentity(context: ImageRequestContext | undefined): {
+  metadataContext: MetadataContext;
+  conversationId: string;
+  threadId: string;
+  windowGeneration: number;
+} {
+  if (!context) {
+    const id = crypto.randomUUID();
+    return {
+      metadataContext: { cwd: process.cwd(), permissionMode: "default" },
+      conversationId: id,
+      threadId: id,
+      windowGeneration: 0,
+    };
+  }
+  const session = getSessionState(context.sessionId);
+  return {
+    metadataContext: context,
+    conversationId: session.conversationId,
+    threadId: session.threadId,
+    windowGeneration: session.windowGeneration,
+  };
+}
+
+function requestBody(req: ImageGenerationRequest): Record<string, unknown> {
+  const body: Record<string, unknown> = {
+    prompt: req.prompt,
+    background: req.transparent === true ? "transparent" : "opaque",
+    model: IMAGE_MODEL,
+    quality: "auto",
+    size: req.size ?? "auto",
+  };
+  const images = req.images ?? [];
+  if (images.length > 0) {
+    body.images = images.map((image) => ({
+      image_url: `data:${image.mediaType};base64,${image.data}`,
+    }));
+  }
+  return body;
 }
 
 export async function generateImage(req: ImageGenerationRequest): Promise<ImageGenerationResult> {
-  const tokens = await currentTokens();
-  const ids = await ensureInstallationId();
-  const conversationId = crypto.randomUUID();
+  const signIn = resolveSessionSignIn(req.context, "codex");
+  const tokens = await chatgptTokens("Codex image generation", signIn);
+  const installationId = await installationIdOf(signIn);
+  const identity = conversationIdentity(req.context);
   const requestMetadata = buildCodexRequestMetadata({
-    ctx: { cwd: process.cwd(), permissionMode: "default" },
-    installationId: ids.installationId,
-    mainSessionId: conversationId,
-    mainThreadId: conversationId,
-    windowGeneration: 0,
+    ctx: identity.metadataContext,
+    installationId,
+    mainSessionId: identity.conversationId,
+    mainThreadId: identity.threadId,
+    windowGeneration: identity.windowGeneration,
     requestKind: "turn",
   });
 
@@ -38,41 +90,18 @@ export async function generateImage(req: ImageGenerationRequest): Promise<ImageG
     transport: "http",
   });
   headers.Accept = "application/json";
+  headers[IMAGE_TURN_HEADER] = requestIdentityForContext(identity.metadataContext).turnId;
 
-  const images = req.images ?? [];
-  const operation = images.length > 0 ? "edits" : "generations";
-  const body: Record<string, unknown> = {
-    prompt: req.prompt,
-    background: "auto",
-    model: IMAGE_MODEL,
-    quality: "auto",
-    size: req.size ?? "1024x1024",
-  };
-  if (images.length > 0) {
-    body.images = images.map((image) => ({
-      image_url: `data:${image.mediaType};base64,${image.data}`,
-    }));
-  }
+  const operation = (req.images ?? []).length > 0 ? "edits" : "generations";
+  req.abortSignal?.throwIfAborted();
+  const resp = await fetch(`${CHATGPT_BASE_URL}/images/${operation}`, {
+    ...signInConnectionInit("codex", signIn),
+    method: "POST",
+    headers,
+    body: JSON.stringify(requestBody(req)),
+    ...(req.abortSignal ? { signal: req.abortSignal } : {}),
+  });
 
-  let resp: Response;
-  try {
-    resp = await fetch(`${CHATGPT_BASE_URL}/images/${operation}`, {
-      method: "POST",
-      headers,
-      body: JSON.stringify(body),
-      ...(req.abortSignal ? { signal: req.abortSignal } : {}),
-    });
-  } catch (error) {
-    if (isAborted(error, req.abortSignal)) throw new Error("image generation aborted");
-    throw error;
-  }
-
-  if (resp.status === 401) {
-    const text = await resp.text().catch(() => "");
-    throw new Error(
-      `HTTP 401 from codex /images/${operation}: ${truncateEllipsis(text, 300)} — run \`otherside login --provider codex\``,
-    );
-  }
   if (!resp.ok) {
     const text = await resp.text().catch(() => "");
     const retryAfterHeader = resp.headers.get("retry-after");
@@ -87,8 +116,7 @@ export async function generateImage(req: ImageGenerationRequest): Promise<ImageG
       provider: `codex /images/${operation}`,
       status: resp.status,
       body: text,
-      retryAfterHeader,
-      shouldRetryHeader: resp.headers.get("x-should-retry"),
+      headers: resp.headers,
       quotaExhausted: quota.quotaExhausted,
       quotaResetEpochMs: quota.resetEpochMs,
     });
@@ -98,15 +126,26 @@ export async function generateImage(req: ImageGenerationRequest): Promise<ImageG
   try {
     payload = await resp.json();
   } catch (error) {
-    if (isAborted(error, req.abortSignal)) throw new Error("image generation aborted");
+    req.abortSignal?.throwIfAborted();
     const message = error instanceof Error ? error.message : String(error);
-    throw new Error(`failed to decode image ${operation} response: ${message}`);
+    throw new Error(`failed to decode codex image ${operation} response: ${message}`);
   }
-  const data = (payload as { data?: Array<{ b64_json?: unknown }> } | null)?.data;
-  const base64 = data?.[0]?.b64_json;
+  const response = isRecord(payload) ? payload : null;
+  const first = Array.isArray(response?.data) ? response.data[0] : undefined;
+  const base64 = isRecord(first) ? first.b64_json : undefined;
   if (typeof base64 !== "string" || base64.length === 0) {
     throw new Error(`codex image ${operation} response contained no image`);
   }
+  const generationId = isRecord(first) ? first.generation_id : undefined;
+  const requestId = resp.headers.get(IMAGEGEN_REQUEST_ID_HEADER);
 
-  return { base64, mediaType: "image/png", callId: crypto.randomUUID() };
+  return {
+    base64,
+    mediaType: "image/png",
+    model:
+      typeof response?.model === "string" && response.model.trim() ? response.model : IMAGE_MODEL,
+    callId: crypto.randomUUID(),
+    ...(requestId ? { requestId } : {}),
+    ...(typeof generationId === "string" && generationId ? { generationId } : {}),
+  };
 }

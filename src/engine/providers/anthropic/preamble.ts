@@ -1,6 +1,9 @@
 import { createHash } from "node:crypto";
-import { CLAUDE_CODE_VERSION } from "./_infra/fingerprint.ts";
+import type { SessionSignIn } from "@/engine/accounts/session-sign-in.ts";
+import type { PromptPosition } from "@/kernel/std/types/prompt-position.ts";
+import { CLAUDE_CODE_VERSION, wireEntrypoint } from "./_infra/fingerprint.ts";
 import { CCH_PLACEHOLDER } from "./cch.ts";
+import type { WireEntrypoint } from "./client-identity.ts";
 
 const FINGERPRINT_SALT = "59cf53e54c78";
 const FINGERPRINT_CHAR_INDICES = [4, 7, 20];
@@ -21,27 +24,83 @@ function attributionFingerprint(firstMessageText: string): string {
     .slice(0, 3);
 }
 
+export interface BillingLine {
+  entrypoint: WireEntrypoint;
+  /** The request carries the attestation placeholder its transport fills in. */
+  attested: boolean;
+  subagent: boolean;
+  previousRequestId?: string;
+  /** The prompt the request answers; a subagent names only the prompt's id. */
+  promptPosition?: PromptPosition;
+}
+
+const PROMPT_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const TURN_ORIGIN_PATTERN = /^[a-z][a-z_]{0,31}$/;
+
+/**
+ * The prompt fields of the billing line. A main-conversation request names the
+ * prompt, what opened its turn and the prompt and turn counts; an agent's
+ * request names only the prompt its parent was answering.
+ */
+function promptTail(position: PromptPosition | undefined, subagent: boolean): string {
+  if (position === undefined || !PROMPT_ID_PATTERN.test(position.promptId)) return "";
+  const id = ` cc_prompt_id=${position.promptId};`;
+  if (subagent) return id;
+  const origin = TURN_ORIGIN_PATTERN.test(position.origin)
+    ? ` cc_turn_origin=${position.origin};`
+    : "";
+  const counts =
+    position.promptIndex >= 0 && position.turnIndex >= 1
+      ? ` cc_prompt_index=${position.promptIndex}; cc_turn_index=${position.turnIndex};`
+      : "";
+  return `${id}${origin}${counts}`;
+}
+
+export function billingHeaderLine(firstMessageText: string, line: BillingLine): string {
+  const version = `${CLAUDE_CODE_VERSION}.${attributionFingerprint(firstMessageText)}`;
+  const attestation = line.attested ? ` cch=${CCH_PLACEHOLDER};` : "";
+  const subagentTail = line.subagent ? " cc_is_subagent=true;" : "";
+  const chained =
+    line.previousRequestId !== undefined && REQUEST_ID_PATTERN.test(line.previousRequestId)
+      ? line.previousRequestId
+      : undefined;
+  const previousRequestTail = chained ? ` cc_prev_req=${chained};` : "";
+  const prompt = line.attested ? promptTail(line.promptPosition, line.subagent) : "";
+  return `x-anthropic-billing-header: cc_version=${version}; cc_entrypoint=${line.entrypoint};${attestation}${subagentTail}${previousRequestTail}${prompt}`;
+}
+
 function billingHeader(
+  signIn: SessionSignIn | null,
   firstMessageText: string,
   subagent: boolean,
   previousRequestId?: string,
+  promptPosition?: PromptPosition,
 ): string {
-  const version = `${CLAUDE_CODE_VERSION}.${attributionFingerprint(firstMessageText)}`;
-  const subagentTail = subagent ? " cc_is_subagent=true;" : "";
-  const chained =
-    previousRequestId !== undefined && REQUEST_ID_PATTERN.test(previousRequestId)
-      ? previousRequestId
-      : undefined;
-  const previousRequestTail = chained ? ` cc_prev_req=${chained};` : "";
-  return `x-anthropic-billing-header: cc_version=${version}; cc_entrypoint=cli; cch=${CCH_PLACEHOLDER};${subagentTail}${previousRequestTail}`;
+  return billingHeaderLine(firstMessageText, {
+    entrypoint: wireEntrypoint(signIn),
+    attested: true,
+    subagent,
+    ...(previousRequestId !== undefined ? { previousRequestId } : {}),
+    ...(promptPosition !== undefined ? { promptPosition } : {}),
+  });
 }
 
-export function systemBillingHeader(firstMessageText = "", previousRequestId?: string): string {
-  return billingHeader(firstMessageText, false, previousRequestId);
+export function systemBillingHeader(
+  signIn: SessionSignIn | null,
+  firstMessageText = "",
+  previousRequestId?: string,
+  promptPosition?: PromptPosition,
+): string {
+  return billingHeader(signIn, firstMessageText, false, previousRequestId, promptPosition);
 }
 
-export function subagentBillingHeader(firstMessageText = "", previousRequestId?: string): string {
-  return billingHeader(firstMessageText, true, previousRequestId);
+export function subagentBillingHeader(
+  signIn: SessionSignIn | null,
+  firstMessageText = "",
+  previousRequestId?: string,
+  promptPosition?: PromptPosition,
+): string {
+  return billingHeader(signIn, firstMessageText, true, previousRequestId, promptPosition);
 }
 
 export const SYSTEM_OPENER = "You are Claude Code, Anthropic's official CLI for Claude.";

@@ -21,7 +21,7 @@ describe("boundary policy", () => {
     const block = result.llmBlocks[0];
     const text = block?.type === "text" ? block.text : "";
     expect(text).toContain("<task-notification>done</task-notification>");
-    expect(result.notificationTexts).toEqual(["<task-notification>done</task-notification>"]);
+    expect(result.notifications).toEqual([{ text: "<task-notification>done</task-notification>" }]);
     expect(emitQueue.peek({ class: "deferred_output" }).length).toBe(0);
   });
 
@@ -80,7 +80,7 @@ describe("boundary policy", () => {
     expect(text.startsWith("<system-reminder>\n[SYSTEM NOTIFICATION - NOT USER INPUT]")).toBe(true);
     expect(text.includes("<task-notification>done</task-notification>")).toBe(true);
     expect(text.endsWith("</system-reminder>")).toBe(true);
-    expect(result.notificationTexts).toEqual(["<task-notification>done</task-notification>"]);
+    expect(result.notifications).toEqual([{ text: "<task-notification>done</task-notification>" }]);
   });
 
   test("T13b tool_loop_end delivers urgent_output mid-turn", () => {
@@ -124,7 +124,7 @@ describe("boundary policy", () => {
     expect(emitQueue.peek({ class: "idle_prompt" }).length).toBe(0);
   });
 
-  test("T13d turn_start delivers notifications as plain prefixed text (no reminder envelope)", () => {
+  test("T13d turn_start delivers notifications inside the reminder envelope too", () => {
     emitQueue.emit({
       class: "deferred_output",
       target: "both",
@@ -138,10 +138,11 @@ describe("boundary policy", () => {
     expect(result).not.toBeNull();
     const block = result?.llmBlocks[0];
     const text = block?.type === "text" ? block.text : "";
-    expect(text.startsWith("[SYSTEM NOTIFICATION - NOT USER INPUT]")).toBe(true);
+    expect(text.startsWith("<system-reminder>\n[SYSTEM NOTIFICATION - NOT USER INPUT]")).toBe(true);
     expect(text).toContain("No human input has been received");
-    expect(text).not.toContain("<system-reminder>");
-    expect(text.endsWith("<task-notification>fresh</task-notification>")).toBe(true);
+    expect(text.endsWith("<task-notification>fresh</task-notification>\n</system-reminder>")).toBe(
+      true,
+    );
   });
 
   test("T15 a stop-hook rewake item marks its consuming drain stopHookActive", () => {
@@ -203,10 +204,10 @@ describe("arrival order inside a delivery band", () => {
     const { first, second, third } = emitOutputs();
     const result = emitQueue.drainForBoundary("tool_loop_end");
     expect(result.consumedIds).toEqual([first, second, third]);
-    expect(result.notificationTexts).toEqual([
-      "<task-notification>1</task-notification>",
-      "<task-notification>2</task-notification>",
-      "<task-notification>3</task-notification>",
+    expect(result.notifications).toEqual([
+      { text: "<task-notification>1</task-notification>" },
+      { text: "<task-notification>2</task-notification>" },
+      { text: "<task-notification>3</task-notification>" },
     ]);
   });
 

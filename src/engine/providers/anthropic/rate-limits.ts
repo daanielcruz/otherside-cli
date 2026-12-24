@@ -1,11 +1,12 @@
+import type { QuotaSubject } from "@/engine/accounts/quota-account.ts";
 import {
+  mergeAnthropicUsageHeaders,
   type QuotaStatus,
   type RateLimitWindow,
   type RawUtilization,
-  setUsageLimits,
   type UsageLimitState,
 } from "@/engine/session/usage/limits.ts";
-import { isQuotaStatus } from "@/engine/session/usage/routing-usage-normalize.ts";
+import { isQuotaStatus, normalizeEpochMs } from "@/engine/session/usage/routing-usage-normalize.ts";
 
 const WINDOW_HEADERS: readonly [RateLimitWindow, string][] = [
   ["five_hour", "5h"],
@@ -37,13 +38,17 @@ const EARLY_WARNING_CONFIGS: readonly {
   },
 ];
 
-export function ingestAnthropicHeaders(headers: Headers): void {
+/** Files the limits a response reports under the account that signed its request. */
+export function ingestAnthropicHeaders(
+  headers: Headers,
+  subject: QuotaSubject = "anthropic",
+): void {
   const hasHeaders = [...headers.keys()].some((key) =>
     key.startsWith("anthropic-ratelimit-unified-"),
   );
   if (!hasHeaders) return;
 
-  setUsageLimits(parseRawUtilization(headers), computeLimits(headers));
+  mergeAnthropicUsageHeaders(parseRawUtilization(headers), computeLimits(headers), subject);
 }
 
 function parseRawUtilization(headers: Headers): RawUtilization {
@@ -52,10 +57,12 @@ function parseRawUtilization(headers: Headers): RawUtilization {
     const utilization = parseNumber(
       headers.get(`anthropic-ratelimit-unified-${abbrev}-utilization`),
     );
-    const resetsAt = parseNumber(headers.get(`anthropic-ratelimit-unified-${abbrev}-reset`));
-    if (utilization !== undefined && resetsAt !== undefined) {
-      next[window] = { utilization, resetsAt };
-    }
+    const reset = normalizeEpochMs(
+      parseNumber(headers.get(`anthropic-ratelimit-unified-${abbrev}-reset`)),
+    );
+    if (utilization === undefined || utilization < 0 || reset === undefined) continue;
+    if (reset <= Date.now() || !Number.isSafeInteger(reset)) continue;
+    next[window] = { utilization: Math.min(1, utilization), resetsAt: reset / 1000 };
   }
   return next;
 }
@@ -181,7 +188,7 @@ function computeTimeProgress(resetsAt: number, windowSeconds: number): number {
 }
 
 function parseNumber(value: string | null): number | undefined {
-  if (value === null) return undefined;
+  if (!value?.trim()) return undefined;
   const parsed = Number(value);
   return Number.isFinite(parsed) ? parsed : undefined;
 }

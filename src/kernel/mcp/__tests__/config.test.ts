@@ -1,7 +1,8 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { setPathTrusted } from "@/kernel/config/project-trust.ts";
 import {
   approveProjectMcpServer,
   disableMcpServer,
@@ -15,6 +16,12 @@ import {
 } from "@/kernel/mcp/config.ts";
 import { getRuntimeKind, setRuntimeKind } from "@/kernel/std/proc/runtime-mode.ts";
 import { isYoloMode, setYoloMode } from "@/kernel/std/proc/yolo-mode.ts";
+import {
+  type IsolatedTestEnv,
+  isolateTestEnv,
+  restoreEnvVar,
+} from "@/kernel/std/testing/isolate-env.ts";
+import { removeScratch } from "@/kernel/std/testing/remove-scratch.ts";
 
 const TMP = mkdtempSync(join(tmpdir(), "mcp-config-"));
 const USER_DIR = join(TMP, "user");
@@ -41,18 +48,27 @@ async function enabledServerNames(): Promise<string[]> {
 
 const originalRuntimeKind = getRuntimeKind();
 const originalYoloMode = isYoloMode();
+let isolatedEnv: IsolatedTestEnv | undefined;
+let previousCliMcpConfigs: string | undefined;
 
 beforeEach(() => {
-  rmSync(TMP, { recursive: true, force: true });
+  removeScratch(TMP);
   mkdirSync(USER_DIR, { recursive: true });
   mkdirSync(join(CWD, ".otherside"), { recursive: true });
-  process.env.OTHERSIDE_CONFIG_DIR = USER_DIR;
+  previousCliMcpConfigs = process.env.OTHERSIDE_CLI_MCP_CONFIGS;
+  isolatedEnv = isolateTestEnv({
+    root: TMP,
+    homeDir: join(TMP, "home"),
+    configDir: USER_DIR,
+    remoteHomeDir: USER_DIR,
+  });
 });
 
 afterEach(() => {
-  delete process.env.OTHERSIDE_CONFIG_DIR;
-  delete process.env.OTHERSIDE_CLI_MCP_CONFIGS;
-  rmSync(TMP, { recursive: true, force: true });
+  isolatedEnv?.restore();
+  isolatedEnv = undefined;
+  restoreEnvVar("OTHERSIDE_CLI_MCP_CONFIGS", previousCliMcpConfigs);
+  removeScratch(TMP);
   setRuntimeKind(originalRuntimeKind);
   setYoloMode(originalYoloMode);
 });
@@ -302,6 +318,7 @@ describe("enterprise MCP policy allow/deny (managed-settings.json)", () => {
       deniedMcpServers: [{ serverName: "evil" }],
     });
     writeJson(PROJECT_SETTINGS, { enableAllProjectMcpServers: true });
+    await setPathTrusted(CWD);
     writeProjectMcp(["evil"]);
 
     expect(await readProjectMcpServerStatus(CWD, "evil")).toBe("approved");

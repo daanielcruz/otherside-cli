@@ -1,11 +1,4 @@
-import type { VoiceProviderId } from "@/kernel/std/types/provider-ids.ts";
-
-const PROVIDER_LABELS: Record<VoiceProviderId, string> = {
-  anthropic: "Anthropic",
-  codex: "Codex",
-  xai: "Grok",
-  antigravity: "Gemini",
-};
+import { type VoiceProviderId, voiceProviderLabel } from "@/kernel/std/types/provider-ids.ts";
 
 /** Result of normalizing a user preference before per-provider routing. */
 export type NormalizedDictationLanguage = {
@@ -259,5 +252,5 @@ export function dictationLanguageFallbackMessage(value: string): string {
 }
 
 export function dictationLanguageClampMessage(code: string, provider: VoiceProviderId): string {
-  return `Dictation language "${code}" is not supported by ${PROVIDER_LABELS[provider]}; using English.`;
+  return `Dictation language "${code}" is not supported by ${voiceProviderLabel(provider)}; using English.`;
 }

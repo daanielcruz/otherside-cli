@@ -1,12 +1,15 @@
 import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { dirname } from "node:path";
-import { listSessionFileRefs, type SessionFileRef } from "@/engine/session/paths.ts";
+import type { SessionFileRef } from "@/engine/session/paths.ts";
 import type {
   AssistantMessageRecord,
   AssistantRequestUsage,
+  SessionRecord,
   UsageRecord,
 } from "@/engine/session/record/index.ts";
 import { recordsFromParsedLine } from "@/engine/session/record/index.ts";
+import { pacedScanCollector } from "@/engine/session/transcript-lines.ts";
+import { ownSpendSessionFiles } from "@/engine/session/usage/own-spend-files.ts";
 import type {
   UsageBucket,
   UsageModelBucket,
@@ -25,7 +28,7 @@ import {
   tokenTotalsFromUsageByProvider,
   type UsageByProvider,
 } from "./provider.ts";
-import { scanUsageLines } from "./scan.ts";
+import { usageLineChunks } from "./scan.ts";
 
 export type { UsageBucket, UsageModelBucket, UsageProviderBucket, UsageProviderMap };
 
@@ -80,18 +83,22 @@ export function usageRecordFromDelta({
 
 export function usageByProviderFromRecords(records: readonly unknown[]): UsageByProvider {
   const out: UsageByProvider = {};
-  for (const record of records) {
-    const contribution = usageContributionFromRecord(record);
-    if (!contribution) continue;
-    const current = out[contribution.provider] ?? emptyProviderUsage();
-    out[contribution.provider] = addProviderUsage({
-      current,
-      model: contribution.model,
-      usage: contribution.totals,
-      requestCount: contribution.requestCount,
-    });
-  }
+  for (const record of records) addRecordUsage(out, record);
   return out;
+}
+
+function addRecordUsage(target: UsageByProvider, record: unknown): boolean {
+  const spend = recordedSpend(record);
+  if (!spend) return false;
+  const { provider, model, totals, requestCount } = spend;
+  if (!isProviderId(provider)) return false;
+  target[provider] = addProviderUsage({
+    current: target[provider] ?? emptyProviderUsage(),
+    model,
+    usage: totals,
+    requestCount,
+  });
+  return true;
 }
 
 // Main-conversation totals exclude sidechain (fork) usage: forks spend tokens
@@ -116,14 +123,17 @@ export function mainTokenTotalsFromRecords(records: readonly unknown[]): TokenTo
   return tokenTotalsFromUsageByProvider(usageByProviderFromRecords(mainRecords));
 }
 
-interface UsageContribution {
-  provider: ProviderId;
+/** One record's provider spend, under whatever provider id the record names. */
+export interface RecordedSpend {
+  provider: string;
   model: string;
   totals: TokenTotals;
   requestCount: number;
 }
 
-function usageContributionFromRecord(value: unknown): UsageContribution | null {
+/** The spend a session record counts toward the ledger, or null when it counts none. */
+export function recordedSpend(value: unknown): RecordedSpend | null {
+  if (isCarriedRecord(value)) return null;
   if (isUsageRecord(value)) {
     return {
       provider: value.provider,
@@ -143,6 +153,19 @@ function usageContributionFromRecord(value: unknown): UsageContribution | null {
   return null;
 }
 
+/**
+ * The copy a conversation fork keeps of a source record: a response keeps the
+ * usage that tells the fork how full its context is, and spends nothing again.
+ */
+export function carriedCopy(record: SessionRecord): SessionRecord {
+  if (record.type !== "assistant_message" && record.type !== "usage") return record;
+  return { ...record, carried: true };
+}
+
+function isCarriedRecord(value: unknown): boolean {
+  return isRecord(value) && value.carried === true;
+}
+
 interface CachedSessionUsage {
   mtime: number;
   foldedBytes: number;
@@ -157,8 +180,8 @@ interface UsageStatsCache {
 }
 
 /** Raised whenever a persisted usage stamp is read differently, so cached totals fold again. */
-const STATS_CACHE_VERSION = 4;
-const TAIL_UUID_WINDOW = 64;
+export const STATS_CACHE_VERSION = 4;
+export const TAIL_UUID_WINDOW = 64;
 
 interface UsageFoldState {
   cache: UsageStatsCache;
@@ -177,7 +200,7 @@ function createUsageFoldState(): UsageFoldState {
       sessions: {},
     },
     dirty: false,
-    files: listSessionFileRefs().sort((a, b) => a.mtime - b.mtime),
+    files: ownSpendSessionFiles().sort((a, b) => a.mtime - b.mtime),
   };
 }
 
@@ -239,26 +262,27 @@ function foldSessionUsage(
   cached: CachedSessionUsage | undefined,
 ): SessionFold {
   const base = foldBase(file, cached);
-  const scan = scanUsageLines(file.path, base.foldedBytes);
-  const seen = new Set(base.tailUuids);
-  const records: unknown[] = [];
-  const scannedUuids: string[] = [];
-  for (const line of scan.lines) {
-    if (line.uuid && seen.has(line.uuid)) continue;
-    for (const record of recordsFromParsedLine(line.obj)) {
-      if (!usageContributionFromRecord(record)) continue;
-      if (line.uuid) {
-        seen.add(line.uuid);
-        scannedUuids.push(line.uuid);
+  const collect = pacedScanCollector();
+  let foldedBytes = base.foldedBytes;
+  const delta: UsageByProvider = {};
+  const tailUuids = [...base.tailUuids];
+  // Deduplicate across the entire scan; only the checkpoint has a bounded window.
+  const seen = new Set(tailUuids);
+  for (const chunk of usageLineChunks(file.path, foldedBytes)) {
+    for (const { obj, uuid } of chunk.lines) {
+      if (uuid && seen.has(uuid)) continue;
+      for (const record of recordsFromParsedLine(obj)) {
+        const contributed = addRecordUsage(delta, record);
+        if (!contributed || !uuid) continue;
+        seen.add(uuid);
+        tailUuids.push(uuid);
+        if (tailUuids.length > TAIL_UUID_WINDOW) tailUuids.shift();
       }
-      records.push(record);
     }
+    collect(chunk.endOffset - foldedBytes);
+    foldedBytes = chunk.endOffset;
   }
-  return {
-    foldedBytes: scan.endOffset,
-    tailUuids: [...base.tailUuids, ...scannedUuids].slice(-TAIL_UUID_WINDOW),
-    usage: mergedUsageByProvider(base.usage, usageByProviderFromRecords(records)),
-  };
+  return { foldedBytes, tailUuids, usage: mergedUsageByProvider(base.usage, delta) };
 }
 
 function foldBase(file: SessionFileRef, cached: CachedSessionUsage | undefined): SessionFold {
@@ -345,7 +369,9 @@ function normalizeTailUuids(value: unknown): string[] {
 function normalizeUsageByProvider(value: unknown): UsageByProvider {
   if (!value || typeof value !== "object") return {};
   const out: UsageByProvider = {};
-  for (const [provider, raw] of Object.entries(value)) {
+  for (const [provider, raw] of Object.entries(
+    canonicalProviderKeys(value as Record<string, unknown>),
+  )) {
     if (!isProviderId(provider) || !raw || typeof raw !== "object") continue;
     const usage = raw as Partial<ProviderUsageTotals>;
     out[provider] = {
@@ -385,7 +411,9 @@ async function saveStatsCacheAsync(cache: UsageStatsCache): Promise<void> {
   } catch {}
 }
 
-function tokenTotalsFromRecord(record: UsageRecord): TokenTotals {
+type SpendUsageRecord = Omit<UsageRecord, "provider"> & { provider: string };
+
+function tokenTotalsFromRecord(record: SpendUsageRecord): TokenTotals {
   return {
     inputTokens: positiveInt(record.input_tokens),
     outputTokens: positiveInt(record.output_tokens),
@@ -397,19 +425,19 @@ function tokenTotalsFromRecord(record: UsageRecord): TokenTotals {
 
 // Sidechain "usage" records stay in: the main-session record is the only
 // ledger source for fork spend (fork sidecar transcripts are never folded).
-function isUsageRecord(value: unknown): value is UsageRecord {
+function isUsageRecord(value: unknown): value is SpendUsageRecord {
   if (!value || typeof value !== "object") return false;
-  const record = value as Partial<UsageRecord>;
+  const record = value as Partial<SpendUsageRecord>;
   return (
     record.type === "usage" &&
-    isProviderId(record.provider) &&
+    isProviderName(record.provider) &&
     typeof record.model === "string" &&
     typeof record.session_id === "string"
   );
 }
 
 type AssistantUsageRecord = AssistantMessageRecord & {
-  provider: ProviderId;
+  provider: string;
   model: string;
   usage: AssistantRequestUsage;
 };
@@ -420,7 +448,7 @@ function isAssistantUsageRecord(value: unknown): value is AssistantUsageRecord {
   return (
     record.type === "assistant_message" &&
     record.isSidechain !== true &&
-    isProviderId(record.provider) &&
+    isProviderName(record.provider) &&
     typeof record.model === "string" &&
     !!record.usage &&
     typeof record.usage === "object"
@@ -437,7 +465,12 @@ function tokenTotalsFromAssistantUsage(usage: AssistantRequestUsage): TokenTotal
   };
 }
 
-import { isProviderId } from "@/kernel/std/types/provider-ids.ts";
+import { canonicalProviderKeys, isProviderId } from "@/kernel/std/types/provider-ids.ts";
+import { isRecord } from "@/kernel/std/value-guards.ts";
+
+function isProviderName(value: unknown): value is string {
+  return typeof value === "string" && value.length > 0;
+}
 
 function positiveInt(value: unknown): number {
   const n = Number(value);

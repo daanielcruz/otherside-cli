@@ -1,5 +1,8 @@
 import { AsyncLocalStorage } from "node:async_hooks";
+import { existsSync } from "node:fs";
 import { expandPluginRoot, PLUGIN_ROOT_ENV } from "@/kernel/std/fs/plugin-root.ts";
+import { stopProcessGroup } from "@/kernel/std/proc/process-groups/index.ts";
+import { spawnOwnedShell } from "@/kernel/std/proc/process-groups/spawn.ts";
 import { shellCommand } from "@/kernel/std/proc/shell.ts";
 import {
   type AgentHookEntry,
@@ -14,7 +17,6 @@ import { hookStopReason, hookStopsFlow } from "./response.ts";
 import { hookTimeoutMs } from "./timeout.ts";
 
 const OUTPUT_CAP_BYTES = 64 * 1024;
-const GRACE_PERIOD_MS = 2_000;
 
 export type HookOutcome =
   | { kind: "ok"; stdout: string; stderr: string; exit: number }
@@ -69,11 +71,14 @@ export async function fireEntry(
   if (isHttpHook(entry)) return fireHttpHook(entry, ctx, timeoutMsOverride);
   const timeoutMs = timeoutMsOverride ?? hookTimeoutMs(entry, ctx.kind);
   const pluginRoot = entry.pluginRoot;
+  if (pluginRoot && !existsSync(pluginRoot)) {
+    return { kind: "ok", stdout: "", stderr: "", exit: 0 };
+  }
   const command = pluginRoot ? expandPluginRoot(entry.command, pluginRoot) : entry.command;
   const pluginEnv = pluginRoot ? { [PLUGIN_ROOT_ENV]: pluginRoot } : {};
-  let proc: ReturnType<typeof Bun.spawn>;
+  let proc: ReturnType<typeof spawnOwnedShell<"pipe", "pipe", "pipe">>;
   try {
-    proc = Bun.spawn(shellCommand(command), {
+    proc = spawnOwnedShell(command, (script) => shellCommand(script), {
       stdin: "pipe",
       stdout: "pipe",
       stderr: "pipe",
@@ -112,17 +117,7 @@ export async function fireEntry(
     timeoutHandle = null;
   }
   if (race === "timeout") {
-    proc.kill("SIGTERM");
-    let graceHandle: ReturnType<typeof setTimeout> | null = null;
-    const grace = new Promise<void>((resolve) => {
-      graceHandle = setTimeout(() => {
-        graceHandle = null;
-        resolve();
-      }, GRACE_PERIOD_MS);
-    });
-    await Promise.race([grace, proc.exited.then(() => undefined)]);
-    if (graceHandle !== null) clearTimeout(graceHandle);
-    proc.kill("SIGKILL");
+    await stopProcessGroup(proc.pid);
     return { kind: "timeout" };
   }
 

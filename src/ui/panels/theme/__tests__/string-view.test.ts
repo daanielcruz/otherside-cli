@@ -1,7 +1,8 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { removeScratch } from "@/kernel/std/testing/remove-scratch.ts";
 import type { KeyEventData } from "@/terminal-runtime/input/key-decoder.ts";
 import type { StringViewContext } from "@/terminal-runtime/string-view/component.js";
 import { stripAnsi } from "@/terminal-runtime/text/presentation-sequences.ts";
@@ -61,7 +62,7 @@ beforeEach(() => {
 afterEach(() => {
   if (previousConfigDir === undefined) delete process.env.OTHERSIDE_CONFIG_DIR;
   else process.env.OTHERSIDE_CONFIG_DIR = previousConfigDir;
-  rmSync(configDir, { recursive: true, force: true });
+  removeScratch(configDir);
 });
 
 function mounted(onClose: () => void = () => {}): StringViewPanel {

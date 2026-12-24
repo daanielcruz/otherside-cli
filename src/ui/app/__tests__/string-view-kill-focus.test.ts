@@ -11,13 +11,19 @@ import {
   resetWorkflowTasksForTests,
 } from "@/engine/background/workflows/runtime/store/store.ts";
 import type { WorkflowTaskLifecycle } from "@/engine/background/workflows/runtime/store/types.ts";
+import { emitQueue } from "@/engine/queue/emit.ts";
 import { appStore, dispatch } from "@/store/app-store/index.ts";
+import { promptStore } from "@/store/prompt/index.ts";
 import {
   clearStopConfirm,
   setStopConfirmHoldForTests,
   stopConfirmStore,
 } from "@/store/stop-confirm/index.ts";
-import type { KeyEventData } from "@/terminal-runtime/input/key-decoder.js";
+import {
+  decodeTerminalInput,
+  FRESH_INPUT_DECODE_STATE,
+  type KeyEventData,
+} from "@/terminal-runtime/input/key-decoder.js";
 import { StringContainer } from "@/terminal-runtime/string-view/component.js";
 import { StringViewAgentDocument } from "@/ui/app/string-view-agent-document.ts";
 import { StringViewRoot } from "@/ui/app/string-view-root.ts";
@@ -27,12 +33,12 @@ import { StringViewDetailedTranscript } from "@/ui/transcript/string-view-detail
 import { StringViewTranscript } from "@/ui/transcript/string-view-transcript.ts";
 
 const initialAppState = appStore.getState();
+const initialPromptState = promptStore.getState();
 
 const mountedRoots: StringViewRoot[] = [];
 
-function mountedRoot(): StringViewRoot {
+function mountedRoot(prompt = new StringViewPrompt()): StringViewRoot {
   const transcript = new StringViewTranscript();
-  const prompt = new StringViewPrompt();
   const promptScreen = new StringContainer();
   promptScreen.addChild(prompt);
   const root = new StringViewRoot(
@@ -96,7 +102,7 @@ function runningWorkflow(id: string): void {
   } as WorkflowTaskLifecycle);
 }
 
-const X_KEY = { name: "x" } as KeyEventData;
+const X_KEY = { name: "x", sequence: "x" } as KeyEventData;
 const CTRL_X_KEY = { name: "x", ctrl: true } as KeyEventData;
 const CTRL_K_KEY = { name: "k", ctrl: true } as KeyEventData;
 
@@ -106,9 +112,11 @@ afterEach(() => {
   setStopConfirmHoldForTests(3_000);
   clearStopConfirm();
   appStore.setState(() => initialAppState);
+  promptStore.setState(() => initialPromptState);
   clearBackgroundTasks();
   resetWorkflowTasksForTests();
   resetEmitThrottleForTests();
+  emitQueue._resetForTests();
 });
 
 describe("stop-all chord", () => {
@@ -157,8 +165,7 @@ describe("stop-all chord", () => {
 /**
  * The stop key is a two-stage gesture on an agent row: the first press stops
  * the run and arms the row, the second press closes it. Focus must follow the
- * rows: none left → back to the prompt (panel focus over an empty strip
- * swallows every printable key); some left → the selection clamps onto them.
+ * rows: none left → back to the prompt; some left → the selection clamps onto them.
  */
 describe("two-stage stop on the focused agent row", () => {
   test("the first press stops the run, arms the row, and keeps focus on it", () => {
@@ -220,17 +227,15 @@ describe("two-stage stop on the focused agent row", () => {
     expect(view.panelSelection).toBe(0);
   });
 
-  test("a press on the main row does nothing", () => {
-    runningAgent("call-kill-focus-5");
+  test("x on main types instead of stopping the agent", () => {
+    const agent = runningAgent("call-kill-focus-5");
     const root = mountedRoot();
     dispatch({ type: "view/setPanelFocused", focused: true });
     dispatch({ type: "view/setPanelSelection", value: 0 });
 
     expect(root.handleKey(X_KEY)).toBe(false);
-
-    const view = appStore.getState().view;
-    expect(view.panelFocused).toBe(true);
-    expect(view.panelSelection).toBe(0);
+    expect(appStore.getState().view.panelFocused).toBe(false);
+    expect(getBackgroundTask(agent.id)?.status).toBe("running");
   });
 
   test("navigating to another row disarms the confirmation", () => {
@@ -298,7 +303,19 @@ describe("reactive panel focus", () => {
   });
 });
 
-describe("typing over an open agent document", () => {
+function mountedChat() {
+  const prompt = new StringViewPrompt();
+  const root = mountedRoot(prompt);
+  function press(bytes: string): void {
+    const [events] = decodeTerminalInput(FRESH_INPUT_DECODE_STATE, bytes);
+    for (const event of events) {
+      if (event.kind === "key" && !root.handleKey(event)) prompt.handleKey(event);
+    }
+  }
+  return { prompt, press };
+}
+
+describe("typing with an agent row focused", () => {
   test("an insertable key releases the rows and falls through to the prompt", () => {
     const task = runningAgent("call-doc-typing-1");
     dispatch({ type: "view/setViewingAgent", id: task.id });
@@ -311,14 +328,73 @@ describe("typing over an open agent document", () => {
     expect(appStore.getState().view.viewingAgentId).toBe(task.id);
   });
 
-  test("without a document the rows still swallow typing", () => {
-    runningAgent("call-doc-typing-2");
-    const root = mountedRoot();
-    dispatch({ type: "view/setPanelFocused", focused: true });
-    dispatch({ type: "view/setPanelSelection", value: 1 });
+  for (const status of ["running", "completed"] as const) {
+    test(`x types into the selected ${status} agent's open document`, () => {
+      const agent = runningAgent(`call-viewed-${status}`);
+      const { prompt, press } = mountedChat();
+      press("\x1b[B\x1b[B\r");
+      if (status === "completed") completeTask(agent.id, { content: "done", isError: false });
 
-    expect(root.handleKey({ name: "h", sequence: "h" } as KeyEventData)).toBe(true);
-    expect(appStore.getState().view.panelFocused).toBe(true);
+      press("x");
+
+      expect(prompt.getText()).toBe("x");
+      expect(appStore.getState().view.viewingAgentId).toBe(agent.id);
+      expect(appStore.getState().view.panelFocused).toBe(false);
+      expect(getBackgroundTask(agent.id)?.status).toBe(status);
+      expect(stopConfirmStore.getState().taskId).toBeNull();
+    });
+
+    test(`returning from a ${status} agent delivers the first key to main exactly once`, () => {
+      const agent = runningAgent(`call-return-${status}`);
+      const { prompt, press } = mountedChat();
+
+      press("\x1b[B\x1b[B\r");
+      expect(appStore.getState().view.viewingAgentId).toBe(agent.id);
+      if (status === "completed") completeTask(agent.id, { content: "done", isError: false });
+      press("\x1b[A\r");
+      expect(appStore.getState().view).toMatchObject({
+        viewingAgentId: null,
+        panelSelection: 0,
+        panelFocused: true,
+      });
+      press("d");
+      expect(prompt.getText()).toBe("d");
+      expect(appStore.getState().view.panelFocused).toBe(false);
+    });
+  }
+
+  for (const { input, text } of [
+    { input: "X", text: "X" },
+    { input: "\x1b[200~x\x1b[201~", text: "x" },
+    { input: "\x1b[200~x paste\x1b[201~", text: "x paste" },
+  ]) {
+    test(`shifted or pasted text '${text}' does not stop the selected agent`, () => {
+      const agent = runningAgent("call-doc-text");
+      const { prompt, press } = mountedChat();
+      press("\x1b[B\x1b[B");
+      expect(appStore.getState().view.panelSelection).toBe(1);
+
+      press(input);
+      expect(prompt.getText()).toBe(text);
+      expect(appStore.getState().view.panelFocused).toBe(false);
+      expect(getBackgroundTask(agent.id)?.status).toBe("running");
+      expect(stopConfirmStore.getState().taskId).toBeNull();
+    });
+  }
+
+  test("x stops a different selected agent without leaving the open document", () => {
+    const viewed = runningAgent("call-viewed");
+    const selected = runningAgent("call-child", viewed.id);
+    const { prompt, press } = mountedChat();
+    press("\x1b[B\x1b[B\r\x1b[B");
+    expect(appStore.getState().view.panelSelection).toBe(2);
+
+    press("x");
+    expect(prompt.getText()).toBe("");
+    expect(appStore.getState().view.viewingAgentId).toBe(viewed.id);
+    expect(getBackgroundTask(viewed.id)?.status).toBe("running");
+    expect(getBackgroundTask(selected.id)?.status).toBe("killed");
+    expect(stopConfirmStore.getState().taskId).toBe(selected.id);
   });
 
   test("escape blurs the rows first and only then closes the document", () => {
@@ -334,40 +410,23 @@ describe("typing over an open agent document", () => {
   });
 });
 
-const F_KEY = { name: "f", sequence: "f" } as KeyEventData;
-const K_KEY = { name: "k", sequence: "k" } as KeyEventData;
+describe("agent row actions", () => {
+  for (const letter of ["f", "k"]) {
+    test(`${letter} types into main without opening or stopping the selected agent`, () => {
+      const task = runningAgent(`call-strip-${letter}`);
+      runningAgent(`call-strip-${letter}-sibling`);
+      const { prompt, press } = mountedChat();
+      press("\x1b[B\x1b[B");
 
-/**
- * A focused row answers to two keys: Enter opens the document, x stops and then
- * closes. Every other letter is typing the rows hold back, so a stray press can
- * never open a document or end a run behind the reader.
- */
-describe("letters carry no row action", () => {
-  test("f is held back as typing and opens nothing", () => {
-    const task = runningAgent("call-strip-foreground");
-    const root = mountedRoot();
-    dispatch({ type: "view/setPanelFocused", focused: true });
-    dispatch({ type: "view/setPanelSelection", value: 1 });
+      press(letter);
 
-    expect(root.handleKey(F_KEY)).toBe(true);
-
-    expect(appStore.getState().view.viewingAgentId).toBeNull();
-    expect(appStore.getState().view.panelFocused).toBe(true);
-    expect(getBackgroundTask(task.id)?.status).toBe("running");
-  });
-
-  test("k is held back as typing and stops nothing", () => {
-    const task = runningAgent("call-strip-kill");
-    runningAgent("call-strip-kill-sibling");
-    const root = mountedRoot();
-    dispatch({ type: "view/setPanelFocused", focused: true });
-    dispatch({ type: "view/setPanelSelection", value: 1 });
-
-    expect(root.handleKey(K_KEY)).toBe(true);
-
-    expect(getBackgroundTask(task.id)?.status).toBe("running");
-    expect(stopConfirmStore.getState().taskId).toBeNull();
-  });
+      expect(prompt.getText()).toBe(letter);
+      expect(appStore.getState().view.viewingAgentId).toBeNull();
+      expect(appStore.getState().view.panelFocused).toBe(false);
+      expect(getBackgroundTask(task.id)?.status).toBe("running");
+      expect(stopConfirmStore.getState().taskId).toBeNull();
+    });
+  }
 
   test("Enter opens the selected agent's document and keeps the cursor on the rows", () => {
     const task = runningAgent("call-strip-enter-open");

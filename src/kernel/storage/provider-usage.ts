@@ -1,3 +1,4 @@
+import type { UsageSessionRef } from "@/kernel/channels/usage-limits.ts";
 import type { MessageUsageSnapshot } from "@/kernel/std/types/message.ts";
 import type { ProviderId } from "@/kernel/std/types/provider-ids.ts";
 
@@ -53,7 +54,11 @@ export interface ProviderUsageProvider {
     usageRecords?: readonly unknown[],
   ): ContextUsageSnapshot | null;
   usageByProviderFromRecords(records: readonly unknown[]): UsageByProvider;
-  fetchUsageSnapshot(currentUsage: UsageByProvider): Promise<UsageSnapshot>;
+  /** Quota is read for the accounts that answer for `session`. */
+  fetchUsageSnapshot(
+    currentUsage: UsageByProvider,
+    session?: UsageSessionRef | null,
+  ): Promise<UsageSnapshot>;
 }
 
 let provider: ProviderUsageProvider | null = null;
@@ -90,8 +95,11 @@ export function usageByProviderFromRecords(records: readonly unknown[]): UsageBy
   return requireProviderUsageProvider().usageByProviderFromRecords(records);
 }
 
-export function fetchUsageSnapshot(currentUsage: UsageByProvider): Promise<UsageSnapshot> {
-  return requireProviderUsageProvider().fetchUsageSnapshot(currentUsage);
+export function fetchUsageSnapshot(
+  currentUsage: UsageByProvider,
+  session?: UsageSessionRef | null,
+): Promise<UsageSnapshot> {
+  return requireProviderUsageProvider().fetchUsageSnapshot(currentUsage, session);
 }
 
 export function _resetProviderUsageProviderForTests(): void {

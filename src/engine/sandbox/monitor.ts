@@ -1,4 +1,6 @@
-import { type ChildProcess, spawn } from "node:child_process";
+import type { Subprocess } from "bun";
+import { stopProcessGroup } from "@/kernel/std/proc/process-groups/index.ts";
+import { spawnOwnedProcess } from "@/kernel/std/proc/process-groups/spawn.ts";
 import { getSessionSuffix } from "./macos.ts";
 
 export interface SandboxViolation {
@@ -17,8 +19,12 @@ const NOISE_SUBSTRINGS = [
   "mach-lookup com.apple.analyticsd",
 ];
 
+// A shell asks for the free disk space as it starts, whatever it is about to run,
+// and works without the answer. The same refusal to any other program is reported.
+const SHELL_STARTUP_NOISE_RE = /^(?:zsh|bash|sh)\(\d+\) deny\(\d+\) system-info vfs\.disk-space$/;
+
 const violationsByLogTag = new Map<string, SandboxViolation[]>();
-let monitorProcess: ChildProcess | null = null;
+let monitorProcess: Subprocess<"ignore", "pipe", "ignore"> | null = null;
 let monitorStarted = false;
 let ignoreViolations: Record<string, string[]> | undefined;
 
@@ -65,6 +71,7 @@ export function handleStreamLine(buffer: string): void {
   for (const noise of NOISE_SUBSTRINGS) {
     if (violationDetails.includes(noise)) return;
   }
+  if (SHELL_STARTUP_NOISE_RE.test(violationDetails.trim())) return;
   let command: string | undefined;
   let encodedCommand: string | undefined;
   if (commandLine) {
@@ -96,35 +103,49 @@ export function startSandboxMonitor(opts?: { ignoreViolations?: Record<string, s
   monitorStarted = true;
   ignoreViolations = opts?.ignoreViolations;
   const suffix = getSessionSuffix();
+  let child: Subprocess<"ignore", "pipe", "ignore">;
   try {
-    monitorProcess = spawn(
-      "/usr/bin/log",
-      ["stream", "--predicate", `(eventMessage ENDSWITH "${suffix}")`, "--style", "compact"],
-      { stdio: ["ignore", "pipe", "pipe"] },
+    // An owned group: the session's end, the shutdown sweep and the next start
+    // after a crash all stop it, so the stream never outlives the runtime.
+    child = spawnOwnedProcess(
+      [
+        "/usr/bin/log",
+        "stream",
+        "--predicate",
+        `(eventMessage ENDSWITH "${suffix}")`,
+        "--style",
+        "compact",
+      ],
+      { stdin: "ignore", stdout: "pipe", stderr: "ignore" },
+      { kind: "service" },
     );
   } catch {
     monitorStarted = false;
     return;
   }
-  let buffer = "";
-  monitorProcess.stdout?.on("data", (data: Buffer) => {
-    buffer += data.toString();
-    const lastNewline = buffer.lastIndexOf("\n");
-    if (lastNewline === -1) return;
-    handleStreamLine(buffer.slice(0, lastNewline));
-    buffer = buffer.slice(lastNewline + 1);
-  });
-  monitorProcess.on("exit", () => {
+  monitorProcess = child;
+  void readMonitorStream(child.stdout);
+  void child.exited.then(() => {
+    if (monitorProcess !== child) return;
     monitorStarted = false;
     monitorProcess = null;
   });
-  process.on("exit", () => {
-    if (monitorProcess) {
-      try {
-        monitorProcess.kill("SIGTERM");
-      } catch {}
+}
+
+async function readMonitorStream(stream: ReadableStream<Uint8Array>): Promise<void> {
+  const decoder = new TextDecoder();
+  let buffer = "";
+  try {
+    for await (const chunk of stream) {
+      buffer += decoder.decode(chunk, { stream: true });
+      const lastNewline = buffer.lastIndexOf("\n");
+      if (lastNewline === -1) continue;
+      handleStreamLine(buffer.slice(0, lastNewline));
+      buffer = buffer.slice(lastNewline + 1);
     }
-  });
+  } catch {
+    // The stream ends with its process; the exit handler resets the monitor.
+  }
 }
 
 export function takeViolationsForLogTag(logTag: string): SandboxViolation[] {
@@ -134,12 +155,8 @@ export function takeViolationsForLogTag(logTag: string): SandboxViolation[] {
 }
 
 export function stopSandboxMonitor(): void {
-  if (monitorProcess) {
-    try {
-      monitorProcess.kill("SIGTERM");
-    } catch {}
-    monitorProcess = null;
-  }
+  if (monitorProcess) void stopProcessGroup(monitorProcess.pid);
+  monitorProcess = null;
   monitorStarted = false;
   violationsByLogTag.clear();
 }

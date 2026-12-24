@@ -1,16 +1,25 @@
 import { compactionSummaryRefFromUnknown } from "@/engine/session/compact/summary-spill.ts";
 import { readMcpCallIdentity } from "@/kernel/mcp/protocol/tool-label.ts";
 import { isMcpToolName } from "@/kernel/mcp/protocol/wire-name.ts";
-import type { ContentBlock } from "@/kernel/std/types/message.ts";
+import { readAgentMessageAddressing } from "@/kernel/std/types/agent-message.ts";
 import {
-  isProviderId,
-  type ProviderId,
+  type AssistantPhase,
+  type ContentBlock,
+  isAssistantPhase,
+} from "@/kernel/std/types/message.ts";
+import {
+  canonicalProviderId,
+  canonicalProviderKeys,
+  LEGACY_ZAI_ID,
   type ProviderModelRoute,
 } from "@/kernel/std/types/provider-ids.ts";
-import { nullableNonNegativeFiniteOrUndefined } from "@/kernel/std/value-guards.ts";
+import { isRecord, nullableNonNegativeFiniteOrUndefined } from "@/kernel/std/value-guards.ts";
+import { isExtraSignInId } from "@/kernel/storage/extra-sign-ins.ts";
 import { recordsFromForeignLine } from "./foreign-line.ts";
 import { measuredStamp } from "./measured-stamp.ts";
+import { parseQueuedInput } from "./queued-input.ts";
 import type {
+  ApiErrorRecord,
   AssistantMessageRecord,
   AssistantRequestUsage,
   AttachmentRecord,
@@ -18,6 +27,7 @@ import type {
   CompactKeepList,
   ForeignAttachment,
   GoalStatusAttachment,
+  NestedToolCall,
   OsSidecar,
   PreservedSegment,
   QueuedCommandAttachment,
@@ -31,33 +41,61 @@ import { KNOWN_TYPES, normalizeRecordRoute, nowIso } from "./schema.ts";
 
 export const SYNTHETIC_MODEL = "<synthetic>";
 
+/** The addressing a message from another conversation keeps in its sidecar. */
+function agentMessageFieldsFromSidecar(
+  sidecar: OsSidecar,
+): Pick<UserMessageRecord, "agentMessage"> {
+  const addressing = readAgentMessageAddressing(sidecar.agentMessage);
+  return addressing === null ? {} : { agentMessage: addressing };
+}
+
+/** The calls an agent made under a tool call, as its result's sidecar kept them. */
+function nestedCallsFromSidecar(sidecar: OsSidecar): { nestedCalls?: NestedToolCall[] } {
+  if (!Array.isArray(sidecar.nestedCalls)) return {};
+  const calls = sidecar.nestedCalls.flatMap(readNestedCall);
+  return calls.length > 0 ? { nestedCalls: calls } : {};
+}
+
+function readNestedCall(value: unknown): NestedToolCall[] {
+  if (!isRecord(value) || typeof value.toolName !== "string") return [];
+  const identity = isMcpToolName(value.toolName) ? readMcpCallIdentity(value.mcpIdentity) : null;
+  return [
+    {
+      toolName: value.toolName,
+      args: value.args ?? null,
+      ...(identity ? { mcpIdentity: identity } : {}),
+    },
+  ];
+}
+
 /** Prefer atomic agentRoute; fall back to legacy agentModel + agentProvider. */
 function agentRouteFieldsFromSidecar(sidecar: OsSidecar): {
   agentRoute?: ProviderModelRoute;
   agentModel?: string;
+  agentSignInId?: string | null;
 } {
-  const fromRoute = routeFromUnknown(sidecar.agentRoute);
-  if (fromRoute) {
-    return { agentRoute: fromRoute, agentModel: fromRoute.model };
+  const agentRoute =
+    routeFromUnknown(sidecar.agentRoute) ??
+    routeFromUnknown({ provider: sidecar.agentProvider, model: sidecar.agentModel });
+  if (!agentRoute) {
+    const model = sidecar.agentModel;
+    return typeof model === "string" && model.length > 0 ? { agentModel: model } : {};
   }
-  const model = typeof sidecar.agentModel === "string" ? sidecar.agentModel : undefined;
-  if (!model) return {};
-  const provider =
-    typeof sidecar.agentProvider === "string" && isProviderId(sidecar.agentProvider)
-      ? sidecar.agentProvider
-      : undefined;
-  if (provider !== undefined) {
-    return { agentRoute: { provider, model }, agentModel: model };
-  }
-  return { agentModel: model };
+  const { agentSignInId } = sidecar;
+  return {
+    agentRoute,
+    agentModel: agentRoute.model,
+    ...(agentSignInId === null || isExtraSignInId(agentSignInId) ? { agentSignInId } : {}),
+  };
 }
 
 function routeFromUnknown(value: unknown): ProviderModelRoute | undefined {
   if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
   const rec = value as { provider?: unknown; model?: unknown };
-  if (typeof rec.provider !== "string" || !isProviderId(rec.provider)) return undefined;
+  const provider = canonicalProviderId(rec.provider);
+  if (!provider) return undefined;
   if (typeof rec.model !== "string" || rec.model.length === 0) return undefined;
-  return { provider: rec.provider as ProviderId, model: rec.model };
+  return { provider, model: rec.model };
 }
 
 interface FlatLineCommon {
@@ -98,27 +136,97 @@ export function lineToRecord(line: string): SessionRecord | null {
 
 export function lineToRecords(line: string): SessionRecord[] {
   try {
-    const obj = JSON.parse(line) as Record<string, unknown>;
-    if (typeof obj !== "object" || obj === null) return [];
+    const obj: unknown = JSON.parse(line);
+    if (!isRecord(obj)) return [];
     return recordsFromParsedLine(obj);
   } catch {
     return [];
   }
 }
 
+export function isApiErrorEnvelope(envelope: Record<string, unknown>): boolean {
+  return (
+    envelope.type === "assistant" &&
+    envelope.isApiErrorMessage === true &&
+    isRecord(envelope.message) &&
+    envelope.message.model === SYNTHETIC_MODEL
+  );
+}
+
+function apiErrorFromEnvelope(envelope: Record<string, unknown>): ApiErrorRecord {
+  const message = objectRecord(envelope.message);
+  const sidecar = objectRecord(envelope._os);
+  const content = Array.isArray(message?.content) ? message.content : [];
+  return {
+    type: "api_error",
+    ts: typeof envelope.timestamp === "string" ? envelope.timestamp : nowIso(),
+    content: content
+      .flatMap((block) =>
+        isRecord(block) && block.type === "text" && typeof block.text === "string"
+          ? [block.text]
+          : [],
+      )
+      .join("\n"),
+    error: typeof envelope.error === "string" ? envelope.error : "unknown",
+    ...(typeof envelope.uuid === "string" ? { uuid: envelope.uuid } : {}),
+    ...(typeof envelope.requestId === "string" ? { requestId: envelope.requestId } : {}),
+    ...(typeof sidecar?.provider === "string"
+      ? { provider: canonicalProviderId(sidecar.provider) ?? sidecar.provider }
+      : {}),
+    ...(typeof sidecar?.model === "string" ? { model: sidecar.model } : {}),
+    ...(typeof sidecar?.status === "number" ? { status: sidecar.status } : {}),
+    ...(typeof sidecar?.attempt === "number" ? { attempt: sidecar.attempt } : {}),
+    ...(typeof sidecar?.parentToolCallId === "string"
+      ? { parentToolCallId: sidecar.parentToolCallId }
+      : {}),
+    ...(typeof sidecar?.parentAgentId === "string" ? { parentAgentId: sidecar.parentAgentId } : {}),
+    ...(typeof sidecar?.agentDepth === "number" ? { agentDepth: sidecar.agentDepth } : {}),
+    ...(envelope.truncatedAfterOutput === true ? { truncatedAfterOutput: true } : {}),
+    ...(envelope.isSidechain === true ? { isSidechain: true } : {}),
+    ...(typeof envelope.agentId === "string" ? { agentId: envelope.agentId } : {}),
+  };
+}
+
+function storedRecord(record: SessionRecord): SessionRecord {
+  if (!isRecord(record)) return record;
+  const patch: Record<string, unknown> = {};
+  if (record.provider === LEGACY_ZAI_ID) patch.provider = canonicalProviderId(record.provider);
+  for (const key of ["route", "agentRoute"] as const) {
+    const route = record[key];
+    if (isRecord(route) && route.provider === LEGACY_ZAI_ID) {
+      patch[key] = { ...route, provider: canonicalProviderId(route.provider) };
+    }
+  }
+  if (isStringRecord(record.signIns)) patch.signIns = canonicalProviderKeys(record.signIns);
+  return Object.keys(patch).length === 0 ? record : { ...record, ...patch };
+}
+
 export function recordsFromParsedLine(obj: Record<string, unknown>): SessionRecord[] {
   try {
+    if (isApiErrorEnvelope(obj)) return [apiErrorFromEnvelope(obj)];
     const sidecar = obj._os;
+    const queued =
+      sidecar &&
+      typeof sidecar === "object" &&
+      "type" in sidecar &&
+      sidecar.type === "injection_queued"
+        ? sidecar
+        : obj;
+    if (queued.type === "injection_queued") {
+      const record = parseQueuedInput(queued);
+      return record ? [record] : [];
+    }
     if (sidecar && typeof sidecar === "object") {
       const rec = sidecar as SessionRecord;
       if (rec.type === "attachment")
         return [healAttachmentSidecar(sidecar as Record<string, unknown>, obj)];
-      if (typeof rec.type === "string") return [rec];
+      if (typeof rec.type === "string") return [storedRecord(rec)];
       return recordsFromFlatLine(obj, sidecar as OsSidecar);
     }
     const type = typeof obj.type === "string" ? obj.type : null;
     if (type === "attachment") return recordsFromForeignLine(obj);
-    if (type && KNOWN_TYPES.has(type as RecordType)) return [obj as unknown as SessionRecord];
+    if (type && KNOWN_TYPES.has(type as RecordType))
+      return [storedRecord(obj as unknown as SessionRecord)];
     return recordsFromForeignLine(obj);
   } catch {
     return [];
@@ -147,6 +255,8 @@ function recordsFromFlatLine(env: Record<string, unknown>, sidecar: OsSidecar): 
       ts,
       ...(typeof env.uuid === "string" ? { uuid: env.uuid } : {}),
       attachment: attachment as GoalStatusAttachment | QueuedCommandAttachment | ForeignAttachment,
+      ...agentMessageFieldsFromSidecar(sidecar),
+      ...agentRouteFieldsFromSidecar(sidecar),
     };
     if (env.isSidechain === true) rec.isSidechain = true;
     return [rec];
@@ -178,7 +288,16 @@ function flatConfigRecord(
     ...(sidecar.fastMode !== undefined ? { fastMode: sidecar.fastMode } : {}),
     ...(sidecar.ultracode !== undefined ? { ultracode: sidecar.ultracode } : {}),
     ...(sidecar.remoteEnabled !== undefined ? { remoteEnabled: sidecar.remoteEnabled } : {}),
+    ...(typeof sidecar.clientContext === "string" ? { clientContext: sidecar.clientContext } : {}),
+    ...(typeof sidecar.permissionMode === "string"
+      ? { permissionMode: sidecar.permissionMode }
+      : {}),
+    ...(isStringRecord(sidecar.signIns) ? { signIns: canonicalProviderKeys(sidecar.signIns) } : {}),
   };
+}
+
+function isStringRecord(value: unknown): value is Record<string, string> {
+  return isRecord(value) && Object.values(value).every((item) => typeof item === "string");
 }
 
 function flatMessageBlocks(env: Record<string, unknown>): Record<string, unknown>[] {
@@ -213,9 +332,15 @@ function flatUserRecords(
         ...(typeof env.uuid === "string" ? { uuid: env.uuid } : {}),
         call_id: block.tool_use_id,
         result: block.content ?? "",
+        ...(env.toolUseResult !== undefined && env.toolUseResult !== block.content
+          ? { toolUseResult: env.toolUseResult }
+          : {}),
         is_error: block.is_error === true,
         ...(sidecar.toolResultMeta ? { meta: sidecar.toolResultMeta } : {}),
+        ...(env.isMeta === true ? { isMeta: true } : {}),
+        ...(sidecar.modelOnly ? { modelOnly: true } : {}),
         ...agentRouteFieldsFromSidecar(sidecar),
+        ...nestedCallsFromSidecar(sidecar),
         ...common,
       });
     }
@@ -228,13 +353,20 @@ function flatUserRecords(
     ...(typeof env.uuid === "string" ? { uuid: env.uuid } : {}),
     content: textParts.join("\n"),
     ...(typeof env.permissionMode === "string" ? { permissionMode: env.permissionMode } : {}),
+    ...(env.isMeta === true ? { isMeta: true } : {}),
     ...routeFields,
     ...(sidecar.pastedImages ? { pastedImages: sidecar.pastedImages } : {}),
     ...(sidecar.imagePasteIds ? { imagePasteIds: sidecar.imagePasteIds } : {}),
     ...(inlineImages.length > 0 ? { inlineImages } : {}),
     ...(sidecar.attachments ? { attachments: sidecar.attachments } : {}),
     ...(sidecar.queueId ? { queueId: sidecar.queueId } : {}),
+    ...(sidecar.submissionId ? { submissionId: sidecar.submissionId } : {}),
     ...(sidecar.isRemote ? { isRemote: true } : {}),
+    ...(sidecar.fromVoice ? { fromVoice: true } : {}),
+    ...(sidecar.speechAttached ? { speechAttached: true } : {}),
+    ...(sidecar.modelOnly ? { modelOnly: true } : {}),
+    ...(Array.isArray(sidecar.modelContent) ? { modelContent: sidecar.modelContent } : {}),
+    ...agentMessageFieldsFromSidecar(sidecar),
     ...common,
   };
   return [rec];
@@ -259,6 +391,8 @@ function flatAssistantRecords(
   });
   const out: SessionRecord[] = [];
   const textParts: string[] = [];
+  const blockTextRuns: Array<{ text: string; phase?: AssistantPhase }> = [];
+  let sawBlockPhase = false;
   let thinking = "";
   let thinkingSignature: string | undefined;
   for (const block of flatMessageBlocks(env)) {
@@ -271,6 +405,14 @@ function flatAssistantRecords(
     }
     if (block.type === "text" && typeof block.text === "string") {
       textParts.push(block.text);
+      if (block.text.length > 0) {
+        const phase = isAssistantPhase(block.phase) ? block.phase : undefined;
+        if (phase !== undefined) sawBlockPhase = true;
+        blockTextRuns.push({
+          text: block.text,
+          ...(phase !== undefined ? { phase } : {}),
+        });
+      }
       continue;
     }
     if (
@@ -289,11 +431,17 @@ function flatAssistantRecords(
         args: block.input ?? {},
         call_id: block.id,
         ...(identity ? { mcpIdentity: identity } : {}),
+        ...(env.isMeta === true ? { isMeta: true } : {}),
+        ...(sidecar.modelOnly ? { modelOnly: true } : {}),
         ...routeFields,
         ...common,
       });
     }
   }
+  const hasTextRuns = sawBlockPhase || blockTextRuns.length > 1;
+  const hasLocalSidecar =
+    env._os !== null && typeof env._os === "object" && !Array.isArray(env._os);
+  const textSeparator = hasLocalSidecar ? "" : "\n";
   const recordedUsage = assistantUsageFromLine(message?.usage, sidecar);
   const usage =
     recordedUsage &&
@@ -308,10 +456,12 @@ function flatAssistantRecords(
       type: "assistant_message",
       ts,
       ...(typeof env.uuid === "string" ? { uuid: env.uuid } : {}),
-      content: textParts.join("\n"),
+      content: textParts.join(textSeparator),
+      ...(hasTextRuns ? { textRuns: blockTextRuns } : {}),
       ...(thinking ? { thinking } : {}),
       ...(thinkingSignature ? { thinkingSignature } : {}),
       ...(usage ? { usage } : {}),
+      ...(sidecar.carried === true ? { carried: true } : {}),
       ...routeFields,
       ...(typeof sidecar.producedAccount === "string" && sidecar.producedAccount
         ? { producedAccount: sidecar.producedAccount }
@@ -385,7 +535,15 @@ function flatCompactionRecord(
     rec.rapidRefillCount = compaction.rapidRefillCount;
   if (compaction?.consecutiveFailures !== undefined)
     rec.consecutiveFailures = compaction.consecutiveFailures;
+  if (compaction?.includedVoiceCallTalk === true) rec.includedVoiceCallTalk = true;
+  if (isTextList(compaction?.continuationTexts))
+    rec.continuationTexts = compaction.continuationTexts;
+  if (isTextList(compaction?.loadedTools)) rec.loadedTools = compaction.loadedTools;
   return rec;
+}
+
+function isTextList(value: unknown): value is string[] {
+  return Array.isArray(value) && value.every((item) => typeof item === "string");
 }
 
 export function compactionSummaryFromEnvelope(env: Record<string, unknown>): unknown {

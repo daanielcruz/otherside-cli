@@ -1,4 +1,5 @@
 import type { ProviderPromptAdapter } from "@/engine/contract/prompt-adapter.ts";
+import type { RequestBuildOptions } from "@/engine/contract/types.ts";
 import type { DeferredOverrides } from "@/engine/tools/deferred-overrides.ts";
 import type { ComposedHarness, InjectionQueue } from "@/harness/composer/injections.ts";
 import type { UserConfig } from "@/kernel/config/config.ts";
@@ -24,16 +25,16 @@ export interface TurnProvider {
   readonly id: ProviderId;
   deferredOverrides(): DeferredOverrides;
   promptAdapter(): ProviderPromptAdapter;
-  composeMessages(harness: ComposedHarness, history: Message[]): Message[];
+  composeMessages(harness: ComposedHarness, history: Message[], ctx: RequestContext): Message[];
 }
 
-export interface AssembleArgs {
+export interface AssembleArgs extends RequestBuildOptions {
   ctx: RequestContext;
   provider: TurnProvider;
   messages: Message[];
   injections: InjectionQueue;
   config: UserConfig;
+  workflowRequested?: boolean;
   currentDate?: string;
   gitStatus?: string;
-  nestedMemory?: { path: string; content: string }[];
 }

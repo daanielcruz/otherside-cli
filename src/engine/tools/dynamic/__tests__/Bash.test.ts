@@ -1,57 +1,32 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { join } from "node:path";
-import {
-  BashSchema,
-  forgetDedicatedToolSteer,
-  getBashPrompt,
-  leanDedicatedToolSteer,
-} from "@/engine/tools/dynamic/Bash.ts";
+import { BashSchema, buildBashInputSchema, getBashPrompt } from "@/engine/tools/dynamic/Bash.ts";
 import { type BashTimeoutLimits, buildBashDescription } from "@/harness/tools/Bash/description.ts";
 import { getRuntimeKind, setRuntimeKind } from "@/kernel/std/proc/runtime-mode.ts";
 
 const STEER = "IMPORTANT: Avoid using this tool to run";
 const OUTPUT_NOTE = "- Command output is displayed to you, not reliably to the user.";
-
-afterEach(() => {
-  for (const id of ["yolo-session", "prompted-session"]) forgetDedicatedToolSteer(id);
-});
+const FULL_DEDICATED_TOOL_LIST =
+  "user:\n\n - Read files: Use Read (NOT cat/head/tail)\n - Edit files: Use Edit (NOT sed/awk)\n - Write files: Use Write (NOT echo >/cat <<EOF)\n - Communication: Output text directly (NOT echo/printf)\nWhile the Bash tool can do similar things, it’s better to use the built-in tools as they provide a better user experience and make it easier to review tool calls and give permission.\n\n# Instructions\n";
 
 describe("lean Bash description", () => {
   test("tells the model its command output is not what the user sees", () => {
     expect(getBashPrompt({ lean: true })).toContain(OUTPUT_NOTE);
   });
 
-  test("drops the dedicated-tool steer only when asked to", () => {
-    expect(getBashPrompt({ lean: true })).toContain(STEER);
-    const trimmed = getBashPrompt({ lean: true, dedicatedToolSteer: false });
-    expect(trimmed).not.toContain(STEER);
-    expect(trimmed).toContain(OUTPUT_NOTE);
-    expect(trimmed).not.toContain("{{");
-    expect(trimmed).not.toMatch(/\n\n- Command output/);
-  });
-
-  test("the full description keeps its own steer", () => {
-    expect(getBashPrompt({ lean: false, dedicatedToolSteer: false })).toContain(
-      "IMPORTANT: Avoid using this tool to run",
-    );
+  test("always steers toward the dedicated file tools", () => {
+    const lean = getBashPrompt({ lean: true });
+    expect(lean).toContain(STEER);
+    expect(lean).not.toContain("{{");
   });
 });
 
-describe("leanDedicatedToolSteer", () => {
-  test("a session opened in yolo drops the steer and keeps that for the session", () => {
-    expect(leanDedicatedToolSteer("yolo-session", "yolo")).toBe(false);
-    expect(leanDedicatedToolSteer("yolo-session", "default")).toBe(false);
-  });
-
-  test("a session opened with prompts keeps the steer after switching to yolo", () => {
-    expect(leanDedicatedToolSteer("prompted-session", "accept-edits")).toBe(true);
-    expect(leanDedicatedToolSteer("prompted-session", "yolo")).toBe(true);
-  });
-
-  test("a finished session decides again", () => {
-    expect(leanDedicatedToolSteer("yolo-session", "yolo")).toBe(false);
-    forgetDedicatedToolSteer("yolo-session");
-    expect(leanDedicatedToolSteer("yolo-session", "default")).toBe(true);
+describe("full Bash description", () => {
+  test("always steers toward the dedicated file tools", () => {
+    const full = getBashPrompt({ lean: false });
+    expect(full).toContain(STEER);
+    expect(full).toContain(FULL_DEDICATED_TOOL_LIST);
+    expect(full).not.toContain("{{");
   });
 });
 
@@ -63,11 +38,24 @@ const CUSTOM_LIMITS: BashTimeoutLimits = {
   backgroundDeadline: true,
 };
 
+test.each(["lean", "full"])("Bash Git guidance warns against committing secrets (%s)", (tier) => {
+  const options = {
+    lean: tier === "lean",
+    sandbox: { enabled: false },
+    backgroundEnabled: true,
+    ...CUSTOM_LIMITS,
+  };
+  const warning = "Do not commit files that likely contain secrets";
+  expect(buildBashDescription({ ...options, includeGit: true })).toContain(warning);
+  expect(buildBashDescription({ ...options, includeGit: false })).not.toContain(warning);
+});
+
 function describeWithLimits(lean: boolean): string {
   return buildBashDescription({
     lean,
     sandbox: { enabled: false },
     includeGit: false,
+    backgroundEnabled: true,
     ...CUSTOM_LIMITS,
   });
 }
@@ -85,6 +73,10 @@ const FULL_BACKGROUND_BULLET_END =
   "You do not need to use '&' at the end of the command when using this parameter.";
 const FULL_BACKGROUND_LIMIT =
   " With `run_in_background` the timeout is instead how long the command may run in the background (default 1800000ms / 30 minutes, max 7200000ms / 2 hours); at that limit it is stopped and you are notified.";
+const COMPLETION_NOTICE =
+  " You will be notified when it exits — do not poll its output file while waiting.";
+const MONITOR_STEER =
+  " To wait on a condition, use Monitor with an until-loop, not a long foreground `sleep`.";
 const BACKGROUND_PARAMETER = "Set to true to run this command in the background.";
 const BACKGROUND_PARAMETER_LIMIT =
   " With it, `timeout` limits how long the command may run in the background before it is stopped (default 1800000 ms, max 7200000 ms).";
@@ -103,6 +95,12 @@ describe("Bash timeout texts", () => {
   test("the lean timeout line limits a foreground command", () => {
     expect(getBashPrompt({ lean: true })).toContain(
       "- `timeout` is in milliseconds: default 120000, max 600000 for a foreground command.\n",
+    );
+  });
+
+  test("the description parameter asks for plain words rather than the command's own text", () => {
+    expect(schemaProperty("description")?.description).toContain(
+      "just describe what it does.\n\nSay what the command does in plain words: do not echo the command's text, its flags, or file paths - the user reads this description, often without seeing the command.\n\nFor simple commands",
     );
   });
 
@@ -174,6 +172,10 @@ describe("Bash background time limit texts in a session without a terminal", () 
     setRuntimeKind("piped");
     expect(getBashPrompt({ lean: true })).toContain(LEAN_BACKGROUND_LIMIT);
   });
+
+  test("the lean run_in_background line reports the limit instead of the completion notice", () => {
+    expect(getBashPrompt({ lean: true })).not.toContain(COMPLETION_NOTICE);
+  });
 });
 
 describe("Bash background texts in an interactive session", () => {
@@ -181,15 +183,68 @@ describe("Bash background texts in an interactive session", () => {
     setRuntimeKind("interactive");
   });
 
-  test("the lean run_in_background line names no time limit", () => {
-    const lean = getBashPrompt({ lean: true });
+  test("main conversation omits timeout and run_in_background from wire schema in interactive and acp", () => {
+    for (const runtime of ["interactive", "acp"] as const) {
+      setRuntimeKind(runtime);
+      const mainProps = buildBashInputSchema(true).properties as Record<string, unknown>;
+      expect(mainProps.command).toBeDefined();
+      expect(mainProps.description).toBeDefined();
+      expect(mainProps.dangerouslyDisableSandbox).toBeDefined();
+      expect(mainProps.timeout).toBeUndefined();
+      expect(mainProps.run_in_background).toBeUndefined();
+      expect(buildBashInputSchema(true)).toBe(buildBashInputSchema(true));
+
+      const subagentProps = buildBashInputSchema(false).properties as Record<string, unknown>;
+      expect(subagentProps.timeout).toBeDefined();
+      expect(subagentProps.run_in_background).toBeDefined();
+    }
+  });
+
+  test("print and piped runtimes keep timeout and run_in_background in wire schema", () => {
+    for (const runtime of ["print", "piped"] as const) {
+      setRuntimeKind(runtime);
+      const mainProps = buildBashInputSchema(true).properties as Record<string, unknown>;
+      expect(mainProps.timeout).toBeDefined();
+      expect(mainProps.run_in_background).toBeDefined();
+    }
+  });
+
+  test("main conversation lean and full texts describe quick direct return and background notification without false foreground rules", () => {
+    const expectedSentence =
+      "A command that ends quickly returns its output directly; any other keeps running in the background and its output arrives in a notification, so there is never a reason to sleep or poll for it. Commands of one message run in order, so a command that does not end by itself (a server) goes last or alone.";
+    for (const runtime of ["interactive", "acp"] as const) {
+      setRuntimeKind(runtime);
+      for (const lean of [true, false]) {
+        const prompt = getBashPrompt({ lean, mainAgent: true });
+        expect(prompt).toContain(expectedSentence);
+        expect(prompt).not.toContain("run_in_background");
+        expect(prompt).not.toContain("120000");
+        expect(prompt).not.toContain("600000");
+        expect(prompt).not.toContain("optional timeout");
+        expect(prompt).not.toContain("`timeout`");
+        expect(prompt.toLowerCase()).not.toContain("do not poll");
+        expect(prompt).not.toContain("long foreground `sleep`");
+        expect(prompt).not.toContain("{{");
+      }
+    }
+  });
+
+  test("subagent lean run_in_background line names no time limit", () => {
+    const lean = getBashPrompt({ lean: true, mainAgent: false });
     expect(lean).toContain(`${LEAN_BACKGROUND_LINE} No \`&\` needed.`);
     expect(lean).not.toContain("at that limit");
     expect(lean).not.toContain("{{");
   });
 
-  test("the full run_in_background bullet names no time limit", () => {
-    const full = getBashPrompt({ lean: false });
+  test("subagent lean run_in_background line says the exit is announced and the output needs no polling", () => {
+    expect(getBashPrompt({ lean: true, mainAgent: false })).toContain(
+      `${LEAN_BACKGROUND_LINE} No \`&\` needed.${COMPLETION_NOTICE}${MONITOR_STEER}\n`,
+    );
+    expect(getBashPrompt({ lean: false, mainAgent: false })).not.toContain(COMPLETION_NOTICE);
+  });
+
+  test("subagent full run_in_background bullet names no time limit", () => {
+    const full = getBashPrompt({ lean: false, mainAgent: false });
     expect(full).toContain(`${FULL_BACKGROUND_BULLET_END}\n`);
     expect(full).not.toContain("at that limit");
     expect(full).not.toContain("{{");
@@ -201,5 +256,56 @@ describe("Bash background texts in an interactive session", () => {
 
   test("the schema stays the same object while the answer holds", () => {
     expect(BashSchema.inputSchema).toBe(BashSchema.inputSchema);
+  });
+});
+
+describe("Bash guidance for waiting on a condition", () => {
+  const FULL_SLEEP_GUIDANCE = [
+    " - Avoid unnecessary `sleep` commands:",
+    "  - Do not sleep between commands that can run immediately — just run them.",
+    '  - Use the Monitor tool to stream events from a background process (each stdout line is a notification). For one-shot "wait until done," use Bash with run_in_background instead.',
+    "  - If your command is long running and you would like to be notified when it finishes — use `run_in_background`. No sleep needed.",
+    "  - Do not retry failing commands in a sleep loop — diagnose the root cause.",
+    "  - If waiting for a background task you started with `run_in_background`, you will be notified when it completes — do not poll.",
+    "  - To poll until a condition is met, use Monitor with an until-loop (e.g. `until <check>; do sleep 2; done`), not a long foreground `sleep` — you get a notification when the loop exits.",
+    " - When running `find`",
+  ].join("\n");
+
+  function described(lean: boolean, backgroundEnabled: boolean): string {
+    return buildBashDescription({
+      lean,
+      sandbox: { enabled: false },
+      includeGit: false,
+      backgroundEnabled,
+      ...CUSTOM_LIMITS,
+      backgroundDeadline: false,
+    });
+  }
+
+  test("the lean description ends the run_in_background line with the Monitor wait", () => {
+    expect(described(true, true)).toEndWith(`No \`&\` needed.${COMPLETION_NOTICE}${MONITOR_STEER}`);
+  });
+
+  test("the full description steers streams and condition waits to Monitor", () => {
+    expect(described(false, true)).toContain(FULL_SLEEP_GUIDANCE);
+  });
+
+  test("only the full prompt with background work warns against same-message follow-ups", () => {
+    const guidance =
+      "Don't follow a command in the same message if it uses `run_in_background` or a command that may outlast its `timeout`.";
+    expect(described(false, true)).toContain(`${guidance} ${FULL_BACKGROUND_BULLET_END}`);
+    expect(describeWithLimits(false)).toContain(guidance);
+    expect(described(false, false)).not.toContain(guidance);
+    expect(described(true, true)).not.toContain(guidance);
+  });
+
+  test("without background work the waits keep the check-command advice", () => {
+    const lean = described(true, false);
+    const full = described(false, false);
+    expect(lean).not.toContain("Monitor");
+    expect(full).not.toContain("Monitor");
+    expect(full).toContain(
+      "  - If you must poll an external process, use a check command (e.g. `gh run view`) rather than sleeping first.\n  - If you must sleep, keep the duration short to avoid blocking the user.\n",
+    );
   });
 });

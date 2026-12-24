@@ -5,6 +5,7 @@ export interface ProviderPromptAdapter {
   prepend?: LayerDescriptor[];
   append?: LayerDescriptor[];
   excludeBaseTools?: string[];
+  compactSummaryPrompt?: string;
 }
 
 export function applyAdapter(

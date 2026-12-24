@@ -38,11 +38,22 @@ export function applyAnthropicThinkingDisplay(
 
 export function maxOutputTokensForModel(model: string): number {
   const m = model.toLowerCase();
-  if (m.includes("opus-5-5") || m.includes("sonnet-5-5") || m.includes("haiku-5-5")) return 128_000;
+  if (
+    m.includes("opus-5-6") ||
+    m.includes("opus-5-5") ||
+    m.includes("sonnet-5-6") ||
+    m.includes("sonnet-5-5") ||
+    m.includes("haiku-5-5") ||
+    m.includes("fable-5-2") ||
+    m.includes("mythos-5-2")
+  )
+    return 128_000;
   if (
     m.includes("fable-5") ||
+    m.includes("mythos-5") ||
     m.includes("opus-5") ||
     m.includes("opus-4-8") ||
+    m.includes("opus-4-7") ||
     m.includes("opus-4-6") ||
     m.includes("sonnet-5")
   )

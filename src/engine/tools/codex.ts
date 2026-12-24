@@ -1,9 +1,12 @@
+import { resolveSessionSignIn } from "@/engine/accounts/session-sign-in.ts";
+import { signInGuidance } from "@/engine/accounts/sign-in-guidance.ts";
+import { signInConnectionInit } from "@/engine/providers/_shared/connection.ts";
 import {
   detectQuotaExhaustion,
   ProviderHttpError,
   parseRetryAfterHeader,
 } from "@/engine/providers/_shared/retry.ts";
-import { currentTokens, ensureInstallationId } from "@/engine/providers/codex/auth.ts";
+import { chatgptTokens, installationIdOf } from "@/engine/providers/codex/auth.ts";
 import { buildHeaders, CHATGPT_BASE_URL } from "@/engine/providers/codex/fingerprint.ts";
 import { buildCodexRequestMetadata } from "@/engine/providers/codex/metadata.ts";
 import { getSessionState } from "@/engine/providers/codex/transport/state.ts";
@@ -20,12 +23,13 @@ export async function searchCodex(
   ctx: RequestContext,
 ): Promise<WebSearchPayload> {
   const started = Date.now();
-  const tokens = await currentTokens();
-  const ids = await ensureInstallationId();
+  const signIn = resolveSessionSignIn(ctx, "codex");
+  const tokens = await chatgptTokens("Codex web search", signIn);
+  const installationId = await installationIdOf(signIn);
   const session = getSessionState(ctx.sessionId);
   const requestMetadata = buildCodexRequestMetadata({
     ctx,
-    installationId: ids.installationId,
+    installationId,
     mainSessionId: session.conversationId,
     mainThreadId: session.threadId,
     windowGeneration: session.windowGeneration,
@@ -43,7 +47,7 @@ export async function searchCodex(
   if (input.allowedDomains.length > 0) filters.allowed_domains = input.allowedDomains;
   if (input.blockedDomains.length > 0) filters.blocked_domains = input.blockedDomains;
   const settings: Record<string, unknown> = {
-    search_context_size: "medium",
+    search_context_size: input.mode === "extended" ? "high" : "medium",
     allowed_callers: ["direct"],
     external_web_access: true,
   };
@@ -52,6 +56,7 @@ export async function searchCodex(
   let resp: Response;
   try {
     resp = await fetch(`${CHATGPT_BASE_URL}/alpha/search`, {
+      ...signInConnectionInit("codex", signIn),
       method: "POST",
       headers,
       body: JSON.stringify({
@@ -74,7 +79,7 @@ export async function searchCodex(
   if (resp.status === 401) {
     const text = await resp.text().catch(() => "");
     throw new Error(
-      `HTTP 401 from codex /alpha/search: ${truncateEllipsis(text, 300)} — run \`otherside login --provider codex\``,
+      `HTTP 401 from codex /alpha/search: ${truncateEllipsis(text, 300)} — ${signInGuidance("codex")}`,
     );
   }
   if (!resp.ok) {

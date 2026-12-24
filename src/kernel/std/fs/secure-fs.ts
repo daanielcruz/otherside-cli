@@ -1,5 +1,18 @@
-import { chmodSync, mkdirSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { chmodSync, mkdirSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { open } from "node:fs/promises";
 import { isWindows } from "../proc/platform.ts";
+
+export async function syncDirectory(path: string): Promise<void> {
+  // Windows does not support fsync on directory handles; file data is synced separately.
+  if (isWindows()) return;
+  const directory = await open(path, "r");
+  try {
+    await directory.sync();
+  } finally {
+    await directory.close();
+  }
+}
 
 const RENAME_RETRY_ATTEMPTS = 10;
 const RENAME_RETRY_BACKOFF_MS = 25;
@@ -22,10 +35,26 @@ export function writeFileSecure(path: string, data: string | Uint8Array, mode: n
 }
 
 export function atomicWriteFileSync(path: string, data: string | Uint8Array, mode?: number): void {
-  const tmp = `${path}.tmp.${process.pid}.${Date.now()}`;
-  if (mode !== undefined) writeFileSecure(tmp, data, mode);
-  else writeFileSync(tmp, data);
-  renameReplaceSync(tmp, path);
+  const tmp = `${path}.tmp.${process.pid}.${randomUUID()}`;
+  const targetMode = mode ?? existingFileMode(path);
+  try {
+    writeFileSecure(tmp, data, targetMode);
+    renameReplaceSync(tmp, path);
+  } catch (error) {
+    try {
+      unlinkSync(tmp);
+    } catch {}
+    throw error;
+  }
+}
+
+function existingFileMode(path: string): number {
+  try {
+    return statSync(path).mode & 0o777;
+  } catch (error) {
+    if (error instanceof Error && Reflect.get(error, "code") === "ENOENT") return 0o600;
+    throw error;
+  }
 }
 
 function isRetryableRenameError(error: unknown): boolean {

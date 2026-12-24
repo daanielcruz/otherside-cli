@@ -47,7 +47,8 @@ export function ephemeralSessionsRoot(): string {
   return process.env.OTHERSIDE_EPHEMERAL_SESSIONS_DIR ?? join(tmpdir(), "otherside-sessions");
 }
 
-function sessionDiscoveryRoots(): string[] {
+/** The folders whose project directories hold session files. */
+export function sessionDiscoveryRoots(): string[] {
   return [projectsRoot(), ephemeralSessionsRoot()];
 }
 
@@ -93,10 +94,6 @@ export function agentTranscriptPathForCwd(cwd: string, sessionId: string, agentI
 
 export function forkSpecPathForCwd(cwd: string, sessionId: string, forkId: string): string {
   return join(sessionsRootForCwd(cwd), sessionId, "subagents", `agent-${forkId}.spec.json`);
-}
-
-export function forkStopPathForCwd(cwd: string, sessionId: string, forkId: string): string {
-  return join(sessionsRootForCwd(cwd), sessionId, "subagents", `agent-${forkId}.stopped`);
 }
 
 export interface SessionFileMeta {

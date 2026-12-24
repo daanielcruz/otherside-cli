@@ -7,7 +7,23 @@ import {
 import type { Message, MessageUsageSnapshot } from "@/kernel/std/types/message.ts";
 import type { ProviderModelRoute } from "@/kernel/std/types/provider-ids.ts";
 
-export type ContextUsageSnapshot = Omit<MessageUsageSnapshot, "thoughtTokens">;
+export type ContextUsageSnapshot = Omit<MessageUsageSnapshot, "thoughtTokens"> & {
+  measuredFor?: ProviderModelRoute;
+};
+
+export function mainContextSnapshot(
+  usage: ContextUsageSnapshot,
+  route?: ProviderModelRoute,
+): ContextUsageSnapshot {
+  return {
+    ...(route ? { measuredFor: { provider: route.provider, model: route.model } } : {}),
+    inputTokens: usage.inputTokens,
+    outputTokens: usage.outputTokens,
+    cacheCreationInputTokens: usage.cacheCreationInputTokens,
+    cacheReadInputTokens: usage.cacheReadInputTokens,
+    ...(usage.contextTokens !== undefined ? { contextTokens: usage.contextTokens } : {}),
+  };
+}
 
 export function mergeContextUsageSnapshot(
   previous: ContextUsageSnapshot,

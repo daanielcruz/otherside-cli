@@ -1,10 +1,13 @@
 import type { LoadedPlugin } from "@/engine/plugins/loader.ts";
+import type { PluginNameOwner } from "@/engine/plugins/part-names.ts";
 import type { SkillState } from "@/kernel/config/config.ts";
 import type { McpConnectionStatus } from "@/kernel/mcp/client/registry.ts";
 import { pluralize } from "@/kernel/std/text/pluralize.ts";
+import { truncateEllipsis } from "@/kernel/std/text/text.ts";
 import { cellClip } from "@/terminal-runtime/text/cell-clip.ts";
+import { stringWidth } from "@/terminal-runtime/text/cell-width.js";
 import { renderTextWithStyles } from "@/terminal-runtime/text/color-codes.js";
-import { renderPanelRowLine } from "@/ui/chrome/string-view-panel.ts";
+import { formatHint, hintFor } from "@/ui/chrome/panel-hints.ts";
 import { Color, Glyph } from "@/ui/theme/theme.ts";
 
 // Unified installed-list model: plugins (with indented child MCP rows),
@@ -22,6 +25,7 @@ export type InstalledItem =
       errorCount: number;
       unusedDays?: number;
       activity?: { skillCount: number; totalCount: number };
+      overriddenBy?: PluginNameOwner;
     }
   | {
       type: "failed-plugin";
@@ -36,9 +40,10 @@ export type InstalledItem =
       id: string;
       name: string;
       scope: string;
-      status: McpConnectionStatus | "disabled";
+      status: McpConnectionStatus | "disabled" | "overridden";
       indented: boolean;
       parentId?: string;
+      overriddenBy?: PluginNameOwner;
     }
   | {
       type: "skill";
@@ -59,10 +64,23 @@ export type InstalledSection = "attention" | "favorites" | "disused" | "main" | 
 
 export type InstalledRow =
   | { kind: "spacer"; id: string }
-  | { kind: "section"; id: string; section: "attention" | "favorites" | "disused" }
+  | {
+      kind: "section";
+      id: string;
+      section: "attention" | "favorites" | "disused";
+      /** Servers the heading asks to sign in, when signing in is all that needs attention. */
+      signInCount?: number;
+    }
   | { kind: "scope"; id: string; scope: string }
   | { kind: "fold"; id: string; disabledCount: number }
-  | { kind: "item"; id: string; section: InstalledSection; item: InstalledItem };
+  | {
+      kind: "item";
+      id: string;
+      section: InstalledSection;
+      item: InstalledItem;
+      /** Its state is told by the heading above, so only the cursor's row repeats it. */
+      statusHoisted?: boolean;
+    };
 
 const SCOPE_RANK: Record<string, number> = {
   project: 0,
@@ -194,6 +212,7 @@ export function buildInstalledRows(
       claimed.add(item.id);
     }
   }
+  hoistSignIn(rows);
   for (const item of items) {
     if (options.favoriteIds.has(item.id) && !claimed.has(item.id)) {
       pushRow("favorites", item);
@@ -227,6 +246,29 @@ export function buildInstalledRows(
     }
   }
   return rows;
+}
+
+/**
+ * When every row needing attention only waits for a sign-in, the heading says so
+ * once — how many, and the key that starts one — instead of each row repeating it.
+ */
+function hoistSignIn(rows: InstalledRow[]): void {
+  const attention = rows.filter(
+    (row): row is Extract<InstalledRow, { kind: "item" }> =>
+      row.kind === "item" && row.section === "attention",
+  );
+  const waiting = attention.every(
+    (row) => row.item.type === "mcp" && row.item.status === "needs-auth",
+  );
+  if (attention.length === 0 || !waiting) return;
+  for (let index = 0; index < rows.length; index++) {
+    const row = rows[index]!;
+    if (row.kind === "section" && row.section === "attention") {
+      rows[index] = { ...row, signInCount: attention.length };
+    } else if (row.kind === "item" && row.section === "attention") {
+      rows[index] = { ...row, statusHoisted: true };
+    }
+  }
 }
 
 // Groups items into scope buckets ordered by scope rank; within a bucket,
@@ -301,6 +343,16 @@ interface InstalledStatus {
   glyph: string;
   label: string;
   color: typeof Color.muted;
+  /** A row in its ordinary state says nothing after its type. */
+  isDefault?: boolean;
+  /** What the row says in place of its label, when that is an instruction. */
+  hint?: string;
+}
+
+/** One fact after the type column; a toned fact keeps its hue under or away from the cursor. */
+interface InstalledFact {
+  text: string;
+  color?: typeof Color.muted;
 }
 
 interface InstalledLine {
@@ -308,48 +360,76 @@ interface InstalledLine {
   type: "Plugin" | "MCP" | "Skill";
   status: InstalledStatus;
   selected: boolean;
-  contentWidth: number;
-  source?: string;
+  columns: InstalledColumns;
   indented?: boolean;
-  suffix?: string;
-  warningSuffix?: string;
+  facts?: readonly InstalledFact[];
+  statusHoisted?: boolean;
 }
 
-function flowingInstalledLine(input: InstalledLine): string {
-  const idleStyle = input.selected ? {} : { color: Color.muted };
-  const marker = input.selected
+/** The widths an installed row lays out to, shared by every row of one list. */
+export interface InstalledColumns {
+  contentWidth: number;
+  nameWidth: number;
+}
+
+/** The name column's width, before a narrow frame takes some back. */
+const NAME_COLUMN_WIDTH = 26;
+/** What a row spends outside the name column: cursor, glyph, the type column and gaps. */
+const ROW_FIXED_COLUMNS = 32;
+const TYPE_COLUMN_WIDTH = 6;
+const COLUMN_GAP = "  ";
+const CHILD_BRANCH = "└ ";
+/** Headings and the disabled fold sit under the rows' status glyphs. */
+const HEADING_INDENT = "  ";
+
+/**
+ * The name column: one width for every row, so types and states line up down the
+ * list, given back column by column on a frame too narrow to hold it. A longer
+ * name is cut rather than pushing its row out of line.
+ */
+export function installedColumns(contentWidth: number): InstalledColumns {
+  const room = Math.max(1, contentWidth - ROW_FIXED_COLUMNS);
+  return { contentWidth, nameWidth: Math.min(NAME_COLUMN_WIDTH, room) };
+}
+
+/**
+ * `❯ ✔ name   Type    status · facts`: the status glyph leads, the name and the type
+ * each hold a column, and only a row out of its ordinary state names that state.
+ */
+function columnInstalledLine(input: InstalledLine): string {
+  const { selected, status } = input;
+  const idle = (text: string) => renderTextWithStyles(text, selected ? {} : { color: Color.muted });
+  const marker = selected
     ? renderTextWithStyles(Glyph.chevron, { color: Color.panelAccent })
     : "  ";
-  const branch = input.indented ? renderTextWithStyles("└ ", idleStyle) : "";
-  const name = renderTextWithStyles(input.name, {
-    ...(input.selected ? { color: Color.panelAccent } : {}),
-  });
-  const chip =
-    renderTextWithStyles(" ", idleStyle) +
-    renderTextWithStyles(input.type, {
-      backgroundColor: Color.inverseBg,
-      color: Color.textStrong,
-    });
-  const source =
-    input.source === undefined
-      ? ""
-      : renderTextWithStyles(` · ${input.source}`, { color: Color.muted });
-  const status =
-    renderTextWithStyles(" · ", idleStyle) +
-    renderTextWithStyles(input.status.glyph, { color: input.status.color }) +
-    renderTextWithStyles(` ${input.status.label}`, idleStyle);
-  const suffix =
-    input.suffix === undefined
-      ? ""
-      : renderTextWithStyles(` · ${input.suffix}`, { color: Color.muted });
-  const warningSuffix =
-    input.warningSuffix === undefined
-      ? ""
-      : renderTextWithStyles(` · ${input.warningSuffix}`, { color: Color.warning });
-  return cellClip(
-    marker + branch + name + chip + source + status + suffix + warningSuffix,
-    input.contentWidth,
+  const glyph = renderTextWithStyles(status.glyph, { color: status.color });
+  const branch = input.indented ? CHILD_BRANCH : "";
+  const name = truncateEllipsis(
+    input.name,
+    Math.max(1, input.columns.nameWidth - stringWidth(branch)),
   );
+  const nameCell =
+    (branch ? idle(branch) : "") +
+    renderTextWithStyles(name, selected ? { color: Color.panelAccent } : {}) +
+    " ".repeat(Math.max(0, input.columns.nameWidth - stringWidth(branch + name)));
+  const quiet = status.isDefault === true || (input.statusHoisted === true && !selected);
+  const said = quiet ? [] : [status.hint ?? status.label];
+  const facts = (input.facts ?? []).map((fact) =>
+    fact.color ? renderTextWithStyles(fact.text, { color: fact.color }) : idle(fact.text),
+  );
+  const tail = [...said, ...facts].join(idle(Glyph.divider));
+  const type = renderTextWithStyles(tail ? input.type.padEnd(TYPE_COLUMN_WIDTH) : input.type, {
+    color: Color.muted,
+  });
+  return cellClip(
+    `${marker}${glyph} ${nameCell}${COLUMN_GAP}${type}${tail ? COLUMN_GAP + tail : ""}`,
+    input.columns.contentWidth,
+  );
+}
+
+function overriddenStatus(owner: PluginNameOwner | undefined): InstalledStatus {
+  const label = owner ? `Overridden by ${owner.plugin} from ${owner.marketplace}` : "Overridden";
+  return { glyph: Glyph.circleLarge, color: Color.muted, label };
 }
 
 function pluginStatus(item: Extract<InstalledItem, { type: "plugin" }>): InstalledStatus {
@@ -368,27 +448,36 @@ function pluginStatus(item: Extract<InstalledItem, { type: "plugin" }>): Install
     };
   }
   if (!item.isEnabled) return { glyph: Glyph.circleLarge, color: Color.muted, label: "disabled" };
-  return { glyph: Glyph.check, color: Color.success, label: "enabled" };
+  if (item.overriddenBy) return overriddenStatus(item.overriddenBy);
+  return { glyph: Glyph.check, color: Color.success, label: "enabled", isDefault: true };
 }
 
 function mcpStatus(item: Extract<InstalledItem, { type: "mcp" }>): InstalledStatus {
   if (item.status === "connected") {
-    return { glyph: Glyph.check, color: Color.success, label: "connected" };
+    return { glyph: Glyph.check, color: Color.success, label: "connected", isDefault: true };
   }
   if (item.status === "disabled") {
     return { glyph: Glyph.circleLarge, color: Color.muted, label: "disabled" };
   }
+  if (item.status === "overridden") return overriddenStatus(item.overriddenBy);
   if (item.status === "pending") {
     return { glyph: Glyph.circleLarge, color: Color.muted, label: "connecting…" };
   }
   if (item.status === "needs-auth") {
-    return { glyph: "△", color: Color.warning, label: "Enter to auth" };
+    return {
+      glyph: Glyph.warning,
+      color: Color.warning,
+      label: "needs sign-in",
+      hint: formatHint(hintFor("authenticate")),
+    };
   }
   return { glyph: "✘", color: Color.error, label: "failed" };
 }
 
 function skillStatus(item: Extract<InstalledItem, { type: "skill" }>): InstalledStatus {
-  if (item.state === "on") return { glyph: Glyph.check, color: Color.success, label: "on" };
+  if (item.state === "on") {
+    return { glyph: Glyph.check, color: Color.success, label: "on", isDefault: !item.authorLocked };
+  }
   if (item.state === "name-only") {
     return { glyph: Glyph.bulletFilled, color: Color.muted, label: "name-only" };
   }
@@ -408,7 +497,7 @@ export function renderInstalledRowLines(
   row: InstalledRow,
   selected: boolean,
   showDisabled: boolean,
-  contentWidth: number,
+  columns: InstalledColumns,
 ): string[] {
   if (row.kind === "spacer") return [""];
   if (row.kind === "section") {
@@ -418,98 +507,107 @@ export function renderInstalledRowLines(
         : row.section === "disused"
           ? "Not used recently"
           : "Favorites";
+    const signIn =
+      row.signInCount === undefined
+        ? ""
+        : renderTextWithStyles(
+            `${Glyph.divider}${row.signInCount} to sign in${Glyph.divider}${formatHint(hintFor("authenticate"))}`,
+            { color: Color.warning },
+          );
     return [
-      "  " +
+      HEADING_INDENT +
         renderTextWithStyles(label, {
           bold: true,
           color: row.section === "attention" ? Color.warning : Color.muted,
-        }),
+        }) +
+        signIn,
     ];
   }
   if (row.kind === "scope") {
-    return [renderTextWithStyles(`    ${installedScopeLabel(row.scope)}`, { color: Color.muted })];
+    return [
+      HEADING_INDENT +
+        renderTextWithStyles(installedScopeLabel(row.scope), { bold: true, color: Color.muted }),
+    ];
   }
   if (row.kind === "fold") {
-    const arrow = showDisabled ? Glyph.arrowDown : "→";
+    const arrow = showDisabled ? Glyph.arrowDown : Glyph.arrowRight;
+    const focus = selected ? { color: Color.panelAccent } : {};
     return [
-      renderPanelRowLine(
-        {
-          label: `${arrow} Show disabled`,
-          value: `(${row.disabledCount})`,
-          selected,
-        },
-        contentWidth,
-        24,
-      ),
+      HEADING_INDENT +
+        renderTextWithStyles(`${selected ? Glyph.chevron : "  "}${arrow} Show disabled `, focus) +
+        renderTextWithStyles(`(${row.disabledCount})`, { color: Color.muted }),
     ];
   }
 
   const item = row.item;
   if (item.type === "plugin") {
-    const activity =
-      item.activity !== undefined && item.activity.skillCount > 0
-        ? `${item.activity.skillCount} ${pluralize(item.activity.skillCount, "skill")} · ${item.activity.totalCount} ${pluralize(item.activity.totalCount, "use")}`
-        : undefined;
-    const unused =
-      item.unusedDays === undefined
-        ? undefined
-        : `not used in ${item.unusedDays} ${pluralize(item.unusedDays, "day")}`;
-    const suffix = [activity, unused].filter((value) => value !== undefined).join(" · ");
+    const facts: InstalledFact[] = [{ text: item.marketplace }];
+    if (item.activity !== undefined && item.activity.skillCount > 0) {
+      facts.push({
+        text: `${item.activity.skillCount} ${pluralize(item.activity.skillCount, "skill")}`,
+      });
+      if (item.activity.totalCount > 0) {
+        facts.push({
+          text: `${item.activity.totalCount} ${pluralize(item.activity.totalCount, "use")}`,
+        });
+      }
+    }
+    if (item.unusedDays !== undefined) {
+      facts.push({ text: `not used in ${item.unusedDays} ${pluralize(item.unusedDays, "day")}` });
+    }
     return [
-      flowingInstalledLine({
+      columnInstalledLine({
         name: item.name,
         type: "Plugin",
-        source: item.marketplace,
         status: pluginStatus(item),
+        facts,
         selected,
-        contentWidth,
-        ...(suffix === "" ? {} : { suffix }),
+        columns,
       }),
     ];
   }
   if (item.type === "failed-plugin") {
     return [
-      flowingInstalledLine({
+      columnInstalledLine({
         name: item.name,
         type: "Plugin",
-        source: item.marketplace,
-        status: {
-          glyph: "✘",
-          color: Color.error,
-          label: `failed to load · ${item.errorCount} ${pluralize(item.errorCount, "error")}`,
-        },
+        status: { glyph: Glyph.cross, color: Color.error, label: "failed to load" },
+        facts: [
+          { text: `${item.errorCount} ${pluralize(item.errorCount, "error")}` },
+          { text: item.marketplace },
+        ],
         selected,
-        contentWidth,
+        columns,
       }),
     ];
   }
   if (item.type === "mcp") {
     return [
-      flowingInstalledLine({
+      columnInstalledLine({
         name: item.name,
         type: "MCP",
         status: mcpStatus(item),
         indented: item.indented,
+        statusHoisted: row.statusHoisted === true,
         selected,
-        contentWidth,
+        columns,
       }),
     ];
   }
 
-  const usage = item.usage
-    ? `${item.usage.count}× ${item.usage.daysSinceUse === 0 ? "today" : `${item.usage.daysSinceUse}d`}`
-    : undefined;
-  const suffix = `~${item.tokenEstimate} tok${usage === undefined ? "" : ` · ${usage}`}`;
+  const usage: InstalledFact = item.usage
+    ? {
+        text: `${item.usage.count}× ${item.usage.daysSinceUse === 0 ? "today" : `${item.usage.daysSinceUse}d`}`,
+      }
+    : { text: "never used", color: Color.warning };
   return [
-    flowingInstalledLine({
+    columnInstalledLine({
       name: item.name,
       type: "Skill",
-      source: item.sourceLabel,
       status: skillStatus(item),
-      suffix,
-      ...(usage === undefined ? { warningSuffix: "never used" } : {}),
+      facts: [{ text: item.sourceLabel }, { text: `~${item.tokenEstimate} tok` }, usage],
       selected,
-      contentWidth,
+      columns,
     }),
   ];
 }

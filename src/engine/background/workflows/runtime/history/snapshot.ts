@@ -1,4 +1,5 @@
-import { mkdir, readdir, readFile, writeFile } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
+import { mkdir, readdir, readFile, rename, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import type { WorkflowPhaseSpec } from "@/engine/background/workflows/runtime/parser/types.ts";
 import type {
@@ -7,6 +8,11 @@ import type {
 } from "@/engine/background/workflows/runtime/store/types.ts";
 import { sessionsRootForCwd } from "@/engine/session/paths.ts";
 import type { WorkflowTaskStatus } from "@/kernel/channels/workflow-tasks.ts";
+import { errorMessage } from "@/kernel/std/errno.ts";
+import { recoveredAgentProgress } from "../subagent/recovered-progress.ts";
+import { workflowTranscriptDir } from "./paths.ts";
+import { workflowRunHasLiveLease } from "./run-lease.ts";
+import { WorkflowRunLedger } from "./run-ledger.ts";
 
 export interface WorkflowSnapshot {
   runId: string;
@@ -31,6 +37,8 @@ export interface WorkflowSnapshot {
   workflowProgress: WorkflowProgressItem[];
   totalTokens: number;
   totalToolCalls: number;
+  historicalSuccesses?: number;
+  leaseLive?: boolean;
 }
 
 export function workflowSnapshotsDir(cwd: string, sessionId: string): string {
@@ -80,16 +88,10 @@ export async function persistWorkflowRun(options: {
       summary: task.summary,
       workflowName: task.workflowName,
       title: task.title,
-      status:
-        task.status === "running"
-          ? "running"
-          : task.status === "paused"
-            ? "paused"
-            : task.status === "killed"
-              ? "killed"
-              : task.status === "completed"
-                ? "completed"
-                : "failed",
+      status: task.status,
+      ...(task.historicalSuccesses !== undefined
+        ? { historicalSuccesses: task.historicalSuccesses }
+        : {}),
       startTime: task.startedAt,
       phases: task.phases,
       workflowProgress: task.workflowProgress,
@@ -97,8 +99,15 @@ export async function persistWorkflowRun(options: {
       totalToolCalls: task.totalToolCalls,
     };
     await mkdir(dirname(path), { recursive: true });
-    await writeFile(path, JSON.stringify(snapshot, null, 2), "utf8");
-  } catch {}
+    const temporary = `${path}.${randomUUID()}.tmp`;
+    await writeFile(temporary, JSON.stringify(snapshot, null, 2), {
+      encoding: "utf8",
+      mode: 0o600,
+    });
+    await rename(temporary, path);
+  } catch (error) {
+    task.logs.push(`Workflow snapshot could not be saved: ${errorMessage(error)}`);
+  }
 }
 
 export async function loadWorkflowHistory(
@@ -113,7 +122,36 @@ export async function loadWorkflowHistory(
       jsonFiles.map(async (name) => {
         try {
           const raw = await readFile(join(dir, name), "utf8");
-          return JSON.parse(raw) as WorkflowSnapshot;
+          const snapshot = JSON.parse(raw) as WorkflowSnapshot;
+          if (!snapshot || !/^wf_[a-z0-9-]{6,}$/.test(snapshot.runId)) return null;
+          const folder = workflowTranscriptDir(cwd, sessionId, snapshot.runId);
+          snapshot.leaseLive = await workflowRunHasLiveLease(folder);
+          if (!snapshot.leaseLive) {
+            const journal = await new WorkflowRunLedger(folder).recoverIndex();
+            if (
+              journal.outputsByCacheKey.size ||
+              journal.events.some((event) => event.type === "failed")
+            ) {
+              const progress = [
+                ...new Set(
+                  recoveredAgentProgress(journal.outputsByCacheKey, journal.events).values(),
+                ),
+              ];
+              snapshot.workflowProgress = progress.map((event) => ({
+                ...event,
+                type: "workflow_agent",
+                lastProgressAt: snapshot.startTime,
+              }));
+              snapshot.agentCount = Math.max(snapshot.agentCount, progress.length);
+              snapshot.historicalSuccesses = progress.filter(
+                (event) => event.state === "done",
+              ).length;
+            }
+            const usage = journal.events.filter((event) => event.type === "usage_delta");
+            if (usage.length)
+              snapshot.totalTokens = usage.reduce((sum, event) => sum + (event.tokens ?? 0), 0);
+          }
+          return snapshot;
         } catch {
           return null;
         }

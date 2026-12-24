@@ -1,12 +1,19 @@
-import { describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { beforeAll, describe, expect, test } from "bun:test";
+import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { registerAllProviders } from "@/engine/providers/bootstrap.ts";
 import { activeDeferredToolNames, clearDeferredAnnouncements } from "@/engine/tools/deferred.ts";
+import { requireSchema } from "@/engine/tools/index.ts";
 import * as toolRegistry from "@/engine/tools/registry.ts";
+import { removeScratch } from "@/kernel/std/testing/remove-scratch.ts";
 import { EnterWorktree } from "../../worktree-enter.ts";
 import { ExitWorktree } from "../../worktree-exit.ts";
 import { keywordSearch, ToolSearch } from "../toolsearch.ts";
+
+beforeAll(() => {
+  registerAllProviders();
+});
 
 describe("keywordSearch ranking", () => {
   const pool = [
@@ -35,6 +42,16 @@ describe("keywordSearch ranking", () => {
 
   test("returns nothing when no term matches", () => {
     expect(keywordSearch(pool, "kubernetes")).toEqual([]);
+  });
+
+  test("a regular-expression query matches by pattern", () => {
+    expect(keywordSearch(pool, "^(Read|Task)$").map((e) => e.name)).toEqual(["Read"]);
+    expect(keywordSearch(pool, "kubernetes|jupyter").map((e) => e.name)).toEqual(["NotebookEdit"]);
+  });
+
+  test("an invalid regular expression falls back to keyword terms", () => {
+    expect(() => keywordSearch(pool, "(read|kubernetes")).not.toThrow();
+    expect(keywordSearch(pool, "(read|kubernetes").map((e) => e.name)).toEqual(["Read"]);
   });
 });
 
@@ -71,6 +88,82 @@ describe("deferred tool references", () => {
       if (!hadEnter) toolRegistry.unregister("EnterWorktree");
       if (!hadExit) toolRegistry.unregister("ExitWorktree");
     }
+  });
+});
+
+describe("tools the request already declares", () => {
+  const ctx = {
+    provider: "zai",
+    model: "glm-5-turbo",
+    effort: null,
+    permissionMode: "default",
+    sessionId: "toolsearch-declared",
+    cwd: process.cwd(),
+  } as const;
+  const search = (query: string, declared?: string[]) =>
+    ToolSearch.run(
+      { id: "toolsearch-declared", name: "ToolSearch", input: { query } },
+      { ...ctx, ...(declared ? { declaredToolNames: new Set(declared) } : {}) },
+    );
+
+  test("finds an exact eager tool before matching descriptions of deferred tools", async () => {
+    const existing = toolRegistry.get("Agent");
+    if (!existing) {
+      toolRegistry.registerWithNamespace("builtin", {
+        schema: requireSchema("Agent"),
+        async run(call) {
+          return { tool_use_id: call.id, content: "fixture" };
+        },
+      });
+    }
+    try {
+      clearDeferredAnnouncements();
+      expect((await search("Agent", ["Agent", "ToolSearch"])).content).toEqual([
+        { type: "tool_reference", tool_name: "Agent" },
+      ]);
+      expect((await search("  agent  ", ["Agent", "ToolSearch"])).content).toEqual([
+        { type: "tool_reference", tool_name: "Agent" },
+      ]);
+      expect(activeDeferredToolNames()).toEqual([]);
+    } finally {
+      if (!existing) toolRegistry.unregister("Agent");
+      clearDeferredAnnouncements();
+    }
+  });
+
+  test("finds a request-specific tool by name instead of reporting it missing", async () => {
+    clearDeferredAnnouncements();
+    const declared = ["Read", "ToolSearch", "StructuredOutput"];
+    expect((await search("StructuredOutput", declared)).content).toEqual([
+      { type: "tool_reference", tool_name: "StructuredOutput" },
+    ]);
+    expect((await search("select:StructuredOutput", declared)).content).toEqual([
+      { type: "tool_reference", tool_name: "StructuredOutput" },
+    ]);
+    // It is already declared, so nothing is announced for the next request.
+    expect(activeDeferredToolNames()).toEqual([]);
+  });
+
+  test("keyword matches stay with deferred tools on every provider", async () => {
+    for (const provider of ["zai", "anthropic"] as const) {
+      clearDeferredAnnouncements();
+      const result = await ToolSearch.run(
+        { id: "toolsearch-visible", name: "ToolSearch", input: { query: "^(Agent|Task)$" } },
+        { ...ctx, provider, declaredToolNames: new Set(["Agent", "ToolSearch"]) },
+      );
+      const names = Array.isArray(result.content)
+        ? result.content.map((block) => ("tool_name" in block ? block.tool_name : ""))
+        : [];
+      expect(names).not.toContain("Agent");
+    }
+    clearDeferredAnnouncements();
+  });
+
+  test("still reports a name the request does not declare as missing", async () => {
+    expect((await search("StructuredOutput")).content).toBe("No matching deferred tools found");
+    expect((await search("select:Nope", ["Read"])).content).toBe(
+      "No matching deferred tools found",
+    );
   });
 });
 
@@ -130,8 +223,8 @@ describe("MCP catalog permissions", () => {
       toolRegistry.unregister(name);
       if (previousConfigDir === undefined) delete process.env.OTHERSIDE_CONFIG_DIR;
       else process.env.OTHERSIDE_CONFIG_DIR = previousConfigDir;
-      rmSync(configDir, { recursive: true, force: true });
-      rmSync(workspace, { recursive: true, force: true });
+      removeScratch(configDir);
+      removeScratch(workspace);
     }
   });
 });

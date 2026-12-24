@@ -1,15 +1,281 @@
 // Bun Snapshot v1, https://bun.sh/docs/test/snapshots
 
+exports[`anthropic wire-fact golden (gates model registry #1) claude-opus-5-6 / default-effort 1`] = `
+{
+  "betas": [
+    "claude-code-20250219",
+    "oauth-2025-04-20",
+    "interleaved-thinking-2025-05-14",
+    "context-management-2025-06-27",
+    "prompt-caching-scope-2026-01-05",
+    "thinking-token-count-2026-05-13",
+    "advanced-tool-use-2025-11-20",
+    "effort-2025-11-24",
+    "thinking-binding-controls-2026-08-01",
+    "extended-cache-ttl-2025-04-11",
+  ],
+  "contextManagement": {
+    "edits": [
+      {
+        "keep": "all",
+        "type": "clear_thinking_20251015",
+      },
+    ],
+  },
+  "hasSystem": false,
+  "hasTools": true,
+  "maxTokens": 128000,
+  "model": "claude-opus-5-6",
+  "outputConfig": {
+    "effort": "medium",
+  },
+  "runtimeVersion": "v26.12.1",
+  "thinking": {
+    "display": "summarized",
+    "type": "adaptive",
+  },
+  "userAgent": "claude-cli/2.1.354 (external, cli)",
+}
+`;
+
+exports[`anthropic wire-fact golden (gates model registry #1) claude-opus-5-6 / effort:low 1`] = `
+{
+  "betas": [
+    "claude-code-20250219",
+    "oauth-2025-04-20",
+    "interleaved-thinking-2025-05-14",
+    "context-management-2025-06-27",
+    "prompt-caching-scope-2026-01-05",
+    "thinking-token-count-2026-05-13",
+    "advanced-tool-use-2025-11-20",
+    "effort-2025-11-24",
+    "thinking-binding-controls-2026-08-01",
+    "extended-cache-ttl-2025-04-11",
+  ],
+  "contextManagement": {
+    "edits": [
+      {
+        "keep": "all",
+        "type": "clear_thinking_20251015",
+      },
+    ],
+  },
+  "hasSystem": false,
+  "hasTools": true,
+  "maxTokens": 128000,
+  "model": "claude-opus-5-6",
+  "outputConfig": {
+    "effort": "low",
+  },
+  "runtimeVersion": "v26.12.1",
+  "thinking": {
+    "display": "summarized",
+    "type": "adaptive",
+  },
+  "userAgent": "claude-cli/2.1.354 (external, cli)",
+}
+`;
+
+exports[`anthropic wire-fact golden (gates model registry #1) claude-opus-5-6 / effort:medium 1`] = `
+{
+  "betas": [
+    "claude-code-20250219",
+    "oauth-2025-04-20",
+    "interleaved-thinking-2025-05-14",
+    "context-management-2025-06-27",
+    "prompt-caching-scope-2026-01-05",
+    "thinking-token-count-2026-05-13",
+    "advanced-tool-use-2025-11-20",
+    "effort-2025-11-24",
+    "thinking-binding-controls-2026-08-01",
+    "extended-cache-ttl-2025-04-11",
+  ],
+  "contextManagement": {
+    "edits": [
+      {
+        "keep": "all",
+        "type": "clear_thinking_20251015",
+      },
+    ],
+  },
+  "hasSystem": false,
+  "hasTools": true,
+  "maxTokens": 128000,
+  "model": "claude-opus-5-6",
+  "outputConfig": {
+    "effort": "medium",
+  },
+  "runtimeVersion": "v26.12.1",
+  "thinking": {
+    "display": "summarized",
+    "type": "adaptive",
+  },
+  "userAgent": "claude-cli/2.1.354 (external, cli)",
+}
+`;
+
+exports[`anthropic wire-fact golden (gates model registry #1) claude-opus-5-6 / effort:high 1`] = `
+{
+  "betas": [
+    "claude-code-20250219",
+    "oauth-2025-04-20",
+    "interleaved-thinking-2025-05-14",
+    "context-management-2025-06-27",
+    "prompt-caching-scope-2026-01-05",
+    "thinking-token-count-2026-05-13",
+    "advanced-tool-use-2025-11-20",
+    "effort-2025-11-24",
+    "thinking-binding-controls-2026-08-01",
+    "extended-cache-ttl-2025-04-11",
+  ],
+  "contextManagement": {
+    "edits": [
+      {
+        "keep": "all",
+        "type": "clear_thinking_20251015",
+      },
+    ],
+  },
+  "hasSystem": false,
+  "hasTools": true,
+  "maxTokens": 128000,
+  "model": "claude-opus-5-6",
+  "outputConfig": {
+    "effort": "high",
+  },
+  "runtimeVersion": "v26.12.1",
+  "thinking": {
+    "display": "summarized",
+    "type": "adaptive",
+  },
+  "userAgent": "claude-cli/2.1.354 (external, cli)",
+}
+`;
+
+exports[`anthropic wire-fact golden (gates model registry #1) claude-opus-5-6 / effort:xhigh 1`] = `
+{
+  "betas": [
+    "claude-code-20250219",
+    "oauth-2025-04-20",
+    "interleaved-thinking-2025-05-14",
+    "context-management-2025-06-27",
+    "prompt-caching-scope-2026-01-05",
+    "thinking-token-count-2026-05-13",
+    "advanced-tool-use-2025-11-20",
+    "effort-2025-11-24",
+    "thinking-binding-controls-2026-08-01",
+    "extended-cache-ttl-2025-04-11",
+  ],
+  "contextManagement": {
+    "edits": [
+      {
+        "keep": "all",
+        "type": "clear_thinking_20251015",
+      },
+    ],
+  },
+  "hasSystem": false,
+  "hasTools": true,
+  "maxTokens": 128000,
+  "model": "claude-opus-5-6",
+  "outputConfig": {
+    "effort": "xhigh",
+  },
+  "runtimeVersion": "v26.12.1",
+  "thinking": {
+    "display": "summarized",
+    "type": "adaptive",
+  },
+  "userAgent": "claude-cli/2.1.354 (external, cli)",
+}
+`;
+
+exports[`anthropic wire-fact golden (gates model registry #1) claude-opus-5-6 / effort:max 1`] = `
+{
+  "betas": [
+    "claude-code-20250219",
+    "oauth-2025-04-20",
+    "interleaved-thinking-2025-05-14",
+    "context-management-2025-06-27",
+    "prompt-caching-scope-2026-01-05",
+    "thinking-token-count-2026-05-13",
+    "advanced-tool-use-2025-11-20",
+    "effort-2025-11-24",
+    "thinking-binding-controls-2026-08-01",
+    "extended-cache-ttl-2025-04-11",
+  ],
+  "contextManagement": {
+    "edits": [
+      {
+        "keep": "all",
+        "type": "clear_thinking_20251015",
+      },
+    ],
+  },
+  "hasSystem": false,
+  "hasTools": true,
+  "maxTokens": 128000,
+  "model": "claude-opus-5-6",
+  "outputConfig": {
+    "effort": "max",
+  },
+  "runtimeVersion": "v26.12.1",
+  "thinking": {
+    "display": "summarized",
+    "type": "adaptive",
+  },
+  "userAgent": "claude-cli/2.1.354 (external, cli)",
+}
+`;
+
+exports[`anthropic wire-fact golden (gates model registry #1) claude-opus-5-6[1m] / default-effort 1`] = `
+{
+  "betas": [
+    "claude-code-20250219",
+    "oauth-2025-04-20",
+    "context-1m-2025-08-07",
+    "interleaved-thinking-2025-05-14",
+    "context-management-2025-06-27",
+    "prompt-caching-scope-2026-01-05",
+    "thinking-token-count-2026-05-13",
+    "advanced-tool-use-2025-11-20",
+    "effort-2025-11-24",
+    "thinking-binding-controls-2026-08-01",
+    "extended-cache-ttl-2025-04-11",
+  ],
+  "contextManagement": {
+    "edits": [
+      {
+        "keep": "all",
+        "type": "clear_thinking_20251015",
+      },
+    ],
+  },
+  "hasSystem": false,
+  "hasTools": true,
+  "maxTokens": 128000,
+  "model": "claude-opus-5-6",
+  "outputConfig": {
+    "effort": "medium",
+  },
+  "runtimeVersion": "v26.12.1",
+  "thinking": {
+    "display": "summarized",
+    "type": "adaptive",
+  },
+  "userAgent": "claude-cli/2.1.354 (external, cli)",
+}
+`;
+
 exports[`anthropic wire-fact golden (gates model registry #1) claude-opus-5-5 / default-effort 1`] = `
 {
   "betas": [
     "claude-code-20250219",
     "oauth-2025-04-20",
     "interleaved-thinking-2025-05-14",
-    "thinking-token-count-2026-05-13",
     "context-management-2025-06-27",
     "prompt-caching-scope-2026-01-05",
-    "mid-conversation-system-2026-04-07",
+    "thinking-token-count-2026-05-13",
     "advanced-tool-use-2025-11-20",
     "effort-2025-11-24",
     "thinking-binding-controls-2026-08-01",
@@ -30,12 +296,12 @@ exports[`anthropic wire-fact golden (gates model registry #1) claude-opus-5-5 / 
   "outputConfig": {
     "effort": "high",
   },
-  "runtimeVersion": "v26.3.0",
+  "runtimeVersion": "v26.12.1",
   "thinking": {
     "display": "summarized",
     "type": "adaptive",
   },
-  "userAgent": "claude-cli/2.1.296 (external, cli)",
+  "userAgent": "claude-cli/2.1.354 (external, cli)",
 }
 `;
 
@@ -45,10 +311,9 @@ exports[`anthropic wire-fact golden (gates model registry #1) claude-opus-5-5 / 
     "claude-code-20250219",
     "oauth-2025-04-20",
     "interleaved-thinking-2025-05-14",
-    "thinking-token-count-2026-05-13",
     "context-management-2025-06-27",
     "prompt-caching-scope-2026-01-05",
-    "mid-conversation-system-2026-04-07",
+    "thinking-token-count-2026-05-13",
     "advanced-tool-use-2025-11-20",
     "effort-2025-11-24",
     "thinking-binding-controls-2026-08-01",
@@ -69,12 +334,12 @@ exports[`anthropic wire-fact golden (gates model registry #1) claude-opus-5-5 / 
   "outputConfig": {
     "effort": "low",
   },
-  "runtimeVersion": "v26.3.0",
+  "runtimeVersion": "v26.12.1",
   "thinking": {
     "display": "summarized",
     "type": "adaptive",
   },
-  "userAgent": "claude-cli/2.1.296 (external, cli)",
+  "userAgent": "claude-cli/2.1.354 (external, cli)",
 }
 `;
 
@@ -84,10 +349,9 @@ exports[`anthropic wire-fact golden (gates model registry #1) claude-opus-5-5 / 
     "claude-code-20250219",
     "oauth-2025-04-20",
     "interleaved-thinking-2025-05-14",
-    "thinking-token-count-2026-05-13",
     "context-management-2025-06-27",
     "prompt-caching-scope-2026-01-05",
-    "mid-conversation-system-2026-04-07",
+    "thinking-token-count-2026-05-13",
     "advanced-tool-use-2025-11-20",
     "effort-2025-11-24",
     "thinking-binding-controls-2026-08-01",
@@ -108,12 +372,12 @@ exports[`anthropic wire-fact golden (gates model registry #1) claude-opus-5-5 / 
   "outputConfig": {
     "effort": "medium",
   },
-  "runtimeVersion": "v26.3.0",
+  "runtimeVersion": "v26.12.1",
   "thinking": {
     "display": "summarized",
     "type": "adaptive",
   },
-  "userAgent": "claude-cli/2.1.296 (external, cli)",
+  "userAgent": "claude-cli/2.1.354 (external, cli)",
 }
 `;
 
@@ -123,10 +387,9 @@ exports[`anthropic wire-fact golden (gates model registry #1) claude-opus-5-5 / 
     "claude-code-20250219",
     "oauth-2025-04-20",
     "interleaved-thinking-2025-05-14",
-    "thinking-token-count-2026-05-13",
     "context-management-2025-06-27",
     "prompt-caching-scope-2026-01-05",
-    "mid-conversation-system-2026-04-07",
+    "thinking-token-count-2026-05-13",
     "advanced-tool-use-2025-11-20",
     "effort-2025-11-24",
     "thinking-binding-controls-2026-08-01",
@@ -147,12 +410,12 @@ exports[`anthropic wire-fact golden (gates model registry #1) claude-opus-5-5 / 
   "outputConfig": {
     "effort": "high",
   },
-  "runtimeVersion": "v26.3.0",
+  "runtimeVersion": "v26.12.1",
   "thinking": {
     "display": "summarized",
     "type": "adaptive",
   },
-  "userAgent": "claude-cli/2.1.296 (external, cli)",
+  "userAgent": "claude-cli/2.1.354 (external, cli)",
 }
 `;
 
@@ -162,10 +425,9 @@ exports[`anthropic wire-fact golden (gates model registry #1) claude-opus-5-5 / 
     "claude-code-20250219",
     "oauth-2025-04-20",
     "interleaved-thinking-2025-05-14",
-    "thinking-token-count-2026-05-13",
     "context-management-2025-06-27",
     "prompt-caching-scope-2026-01-05",
-    "mid-conversation-system-2026-04-07",
+    "thinking-token-count-2026-05-13",
     "advanced-tool-use-2025-11-20",
     "effort-2025-11-24",
     "thinking-binding-controls-2026-08-01",
@@ -186,12 +448,12 @@ exports[`anthropic wire-fact golden (gates model registry #1) claude-opus-5-5 / 
   "outputConfig": {
     "effort": "xhigh",
   },
-  "runtimeVersion": "v26.3.0",
+  "runtimeVersion": "v26.12.1",
   "thinking": {
     "display": "summarized",
     "type": "adaptive",
   },
-  "userAgent": "claude-cli/2.1.296 (external, cli)",
+  "userAgent": "claude-cli/2.1.354 (external, cli)",
 }
 `;
 
@@ -201,10 +463,9 @@ exports[`anthropic wire-fact golden (gates model registry #1) claude-opus-5-5 / 
     "claude-code-20250219",
     "oauth-2025-04-20",
     "interleaved-thinking-2025-05-14",
-    "thinking-token-count-2026-05-13",
     "context-management-2025-06-27",
     "prompt-caching-scope-2026-01-05",
-    "mid-conversation-system-2026-04-07",
+    "thinking-token-count-2026-05-13",
     "advanced-tool-use-2025-11-20",
     "effort-2025-11-24",
     "thinking-binding-controls-2026-08-01",
@@ -225,12 +486,12 @@ exports[`anthropic wire-fact golden (gates model registry #1) claude-opus-5-5 / 
   "outputConfig": {
     "effort": "max",
   },
-  "runtimeVersion": "v26.3.0",
+  "runtimeVersion": "v26.12.1",
   "thinking": {
     "display": "summarized",
     "type": "adaptive",
   },
-  "userAgent": "claude-cli/2.1.296 (external, cli)",
+  "userAgent": "claude-cli/2.1.354 (external, cli)",
 }
 `;
 
@@ -241,10 +502,9 @@ exports[`anthropic wire-fact golden (gates model registry #1) claude-opus-5-5[1m
     "oauth-2025-04-20",
     "context-1m-2025-08-07",
     "interleaved-thinking-2025-05-14",
-    "thinking-token-count-2026-05-13",
     "context-management-2025-06-27",
     "prompt-caching-scope-2026-01-05",
-    "mid-conversation-system-2026-04-07",
+    "thinking-token-count-2026-05-13",
     "advanced-tool-use-2025-11-20",
     "effort-2025-11-24",
     "thinking-binding-controls-2026-08-01",
@@ -265,25 +525,24 @@ exports[`anthropic wire-fact golden (gates model registry #1) claude-opus-5-5[1m
   "outputConfig": {
     "effort": "high",
   },
-  "runtimeVersion": "v26.3.0",
+  "runtimeVersion": "v26.12.1",
   "thinking": {
     "display": "summarized",
     "type": "adaptive",
   },
-  "userAgent": "claude-cli/2.1.296 (external, cli)",
+  "userAgent": "claude-cli/2.1.354 (external, cli)",
 }
 `;
 
-exports[`anthropic wire-fact golden (gates model registry #1) claude-fable-5-1 / default-effort 1`] = `
+exports[`anthropic wire-fact golden (gates model registry #1) claude-opus-4-8 / default-effort 1`] = `
 {
   "betas": [
     "claude-code-20250219",
     "oauth-2025-04-20",
     "interleaved-thinking-2025-05-14",
-    "thinking-token-count-2026-05-13",
     "context-management-2025-06-27",
     "prompt-caching-scope-2026-01-05",
-    "mid-conversation-system-2026-04-07",
+    "thinking-token-count-2026-05-13",
     "advanced-tool-use-2025-11-20",
     "effort-2025-11-24",
     "thinking-binding-controls-2026-08-01",
@@ -300,29 +559,28 @@ exports[`anthropic wire-fact golden (gates model registry #1) claude-fable-5-1 /
   "hasSystem": false,
   "hasTools": true,
   "maxTokens": 64000,
-  "model": "claude-fable-5-1",
+  "model": "claude-opus-4-8",
   "outputConfig": {
     "effort": "high",
   },
-  "runtimeVersion": "v26.3.0",
+  "runtimeVersion": "v26.12.1",
   "thinking": {
     "display": "summarized",
     "type": "adaptive",
   },
-  "userAgent": "claude-cli/2.1.296 (external, cli)",
+  "userAgent": "claude-cli/2.1.354 (external, cli)",
 }
 `;
 
-exports[`anthropic wire-fact golden (gates model registry #1) claude-fable-5-1 / effort:low 1`] = `
+exports[`anthropic wire-fact golden (gates model registry #1) claude-opus-4-8 / effort:low 1`] = `
 {
   "betas": [
     "claude-code-20250219",
     "oauth-2025-04-20",
     "interleaved-thinking-2025-05-14",
-    "thinking-token-count-2026-05-13",
     "context-management-2025-06-27",
     "prompt-caching-scope-2026-01-05",
-    "mid-conversation-system-2026-04-07",
+    "thinking-token-count-2026-05-13",
     "advanced-tool-use-2025-11-20",
     "effort-2025-11-24",
     "thinking-binding-controls-2026-08-01",
@@ -339,29 +597,28 @@ exports[`anthropic wire-fact golden (gates model registry #1) claude-fable-5-1 /
   "hasSystem": false,
   "hasTools": true,
   "maxTokens": 64000,
-  "model": "claude-fable-5-1",
+  "model": "claude-opus-4-8",
   "outputConfig": {
     "effort": "low",
   },
-  "runtimeVersion": "v26.3.0",
+  "runtimeVersion": "v26.12.1",
   "thinking": {
     "display": "summarized",
     "type": "adaptive",
   },
-  "userAgent": "claude-cli/2.1.296 (external, cli)",
+  "userAgent": "claude-cli/2.1.354 (external, cli)",
 }
 `;
 
-exports[`anthropic wire-fact golden (gates model registry #1) claude-fable-5-1 / effort:medium 1`] = `
+exports[`anthropic wire-fact golden (gates model registry #1) claude-opus-4-8 / effort:medium 1`] = `
 {
   "betas": [
     "claude-code-20250219",
     "oauth-2025-04-20",
     "interleaved-thinking-2025-05-14",
-    "thinking-token-count-2026-05-13",
     "context-management-2025-06-27",
     "prompt-caching-scope-2026-01-05",
-    "mid-conversation-system-2026-04-07",
+    "thinking-token-count-2026-05-13",
     "advanced-tool-use-2025-11-20",
     "effort-2025-11-24",
     "thinking-binding-controls-2026-08-01",
@@ -378,29 +635,28 @@ exports[`anthropic wire-fact golden (gates model registry #1) claude-fable-5-1 /
   "hasSystem": false,
   "hasTools": true,
   "maxTokens": 64000,
-  "model": "claude-fable-5-1",
+  "model": "claude-opus-4-8",
   "outputConfig": {
     "effort": "medium",
   },
-  "runtimeVersion": "v26.3.0",
+  "runtimeVersion": "v26.12.1",
   "thinking": {
     "display": "summarized",
     "type": "adaptive",
   },
-  "userAgent": "claude-cli/2.1.296 (external, cli)",
+  "userAgent": "claude-cli/2.1.354 (external, cli)",
 }
 `;
 
-exports[`anthropic wire-fact golden (gates model registry #1) claude-fable-5-1 / effort:high 1`] = `
+exports[`anthropic wire-fact golden (gates model registry #1) claude-opus-4-8 / effort:high 1`] = `
 {
   "betas": [
     "claude-code-20250219",
     "oauth-2025-04-20",
     "interleaved-thinking-2025-05-14",
-    "thinking-token-count-2026-05-13",
     "context-management-2025-06-27",
     "prompt-caching-scope-2026-01-05",
-    "mid-conversation-system-2026-04-07",
+    "thinking-token-count-2026-05-13",
     "advanced-tool-use-2025-11-20",
     "effort-2025-11-24",
     "thinking-binding-controls-2026-08-01",
@@ -417,29 +673,28 @@ exports[`anthropic wire-fact golden (gates model registry #1) claude-fable-5-1 /
   "hasSystem": false,
   "hasTools": true,
   "maxTokens": 64000,
-  "model": "claude-fable-5-1",
+  "model": "claude-opus-4-8",
   "outputConfig": {
     "effort": "high",
   },
-  "runtimeVersion": "v26.3.0",
+  "runtimeVersion": "v26.12.1",
   "thinking": {
     "display": "summarized",
     "type": "adaptive",
   },
-  "userAgent": "claude-cli/2.1.296 (external, cli)",
+  "userAgent": "claude-cli/2.1.354 (external, cli)",
 }
 `;
 
-exports[`anthropic wire-fact golden (gates model registry #1) claude-fable-5-1 / effort:xhigh 1`] = `
+exports[`anthropic wire-fact golden (gates model registry #1) claude-opus-4-8 / effort:xhigh 1`] = `
 {
   "betas": [
     "claude-code-20250219",
     "oauth-2025-04-20",
     "interleaved-thinking-2025-05-14",
-    "thinking-token-count-2026-05-13",
     "context-management-2025-06-27",
     "prompt-caching-scope-2026-01-05",
-    "mid-conversation-system-2026-04-07",
+    "thinking-token-count-2026-05-13",
     "advanced-tool-use-2025-11-20",
     "effort-2025-11-24",
     "thinking-binding-controls-2026-08-01",
@@ -456,29 +711,28 @@ exports[`anthropic wire-fact golden (gates model registry #1) claude-fable-5-1 /
   "hasSystem": false,
   "hasTools": true,
   "maxTokens": 64000,
-  "model": "claude-fable-5-1",
+  "model": "claude-opus-4-8",
   "outputConfig": {
     "effort": "xhigh",
   },
-  "runtimeVersion": "v26.3.0",
+  "runtimeVersion": "v26.12.1",
   "thinking": {
     "display": "summarized",
     "type": "adaptive",
   },
-  "userAgent": "claude-cli/2.1.296 (external, cli)",
+  "userAgent": "claude-cli/2.1.354 (external, cli)",
 }
 `;
 
-exports[`anthropic wire-fact golden (gates model registry #1) claude-fable-5-1 / effort:max 1`] = `
+exports[`anthropic wire-fact golden (gates model registry #1) claude-opus-4-8 / effort:max 1`] = `
 {
   "betas": [
     "claude-code-20250219",
     "oauth-2025-04-20",
     "interleaved-thinking-2025-05-14",
-    "thinking-token-count-2026-05-13",
     "context-management-2025-06-27",
     "prompt-caching-scope-2026-01-05",
-    "mid-conversation-system-2026-04-07",
+    "thinking-token-count-2026-05-13",
     "advanced-tool-use-2025-11-20",
     "effort-2025-11-24",
     "thinking-binding-controls-2026-08-01",
@@ -495,16 +749,1235 @@ exports[`anthropic wire-fact golden (gates model registry #1) claude-fable-5-1 /
   "hasSystem": false,
   "hasTools": true,
   "maxTokens": 64000,
-  "model": "claude-fable-5-1",
+  "model": "claude-opus-4-8",
   "outputConfig": {
     "effort": "max",
   },
-  "runtimeVersion": "v26.3.0",
+  "runtimeVersion": "v26.12.1",
   "thinking": {
     "display": "summarized",
     "type": "adaptive",
   },
-  "userAgent": "claude-cli/2.1.296 (external, cli)",
+  "userAgent": "claude-cli/2.1.354 (external, cli)",
+}
+`;
+
+exports[`anthropic wire-fact golden (gates model registry #1) claude-opus-4-8[1m] / default-effort 1`] = `
+{
+  "betas": [
+    "claude-code-20250219",
+    "oauth-2025-04-20",
+    "context-1m-2025-08-07",
+    "interleaved-thinking-2025-05-14",
+    "context-management-2025-06-27",
+    "prompt-caching-scope-2026-01-05",
+    "thinking-token-count-2026-05-13",
+    "advanced-tool-use-2025-11-20",
+    "effort-2025-11-24",
+    "thinking-binding-controls-2026-08-01",
+    "extended-cache-ttl-2025-04-11",
+  ],
+  "contextManagement": {
+    "edits": [
+      {
+        "keep": "all",
+        "type": "clear_thinking_20251015",
+      },
+    ],
+  },
+  "hasSystem": false,
+  "hasTools": true,
+  "maxTokens": 64000,
+  "model": "claude-opus-4-8",
+  "outputConfig": {
+    "effort": "high",
+  },
+  "runtimeVersion": "v26.12.1",
+  "thinking": {
+    "display": "summarized",
+    "type": "adaptive",
+  },
+  "userAgent": "claude-cli/2.1.354 (external, cli)",
+}
+`;
+
+exports[`anthropic wire-fact golden (gates model registry #1) claude-opus-4-7 / default-effort 1`] = `
+{
+  "betas": [
+    "claude-code-20250219",
+    "oauth-2025-04-20",
+    "interleaved-thinking-2025-05-14",
+    "context-management-2025-06-27",
+    "prompt-caching-scope-2026-01-05",
+    "thinking-token-count-2026-05-13",
+    "advanced-tool-use-2025-11-20",
+    "effort-2025-11-24",
+    "thinking-binding-controls-2026-08-01",
+    "extended-cache-ttl-2025-04-11",
+  ],
+  "contextManagement": {
+    "edits": [
+      {
+        "keep": "all",
+        "type": "clear_thinking_20251015",
+      },
+    ],
+  },
+  "hasSystem": false,
+  "hasTools": true,
+  "maxTokens": 64000,
+  "model": "claude-opus-4-7",
+  "outputConfig": {
+    "effort": "xhigh",
+  },
+  "runtimeVersion": "v26.12.1",
+  "thinking": {
+    "display": "summarized",
+    "type": "adaptive",
+  },
+  "userAgent": "claude-cli/2.1.354 (external, cli)",
+}
+`;
+
+exports[`anthropic wire-fact golden (gates model registry #1) claude-opus-4-7 / effort:low 1`] = `
+{
+  "betas": [
+    "claude-code-20250219",
+    "oauth-2025-04-20",
+    "interleaved-thinking-2025-05-14",
+    "context-management-2025-06-27",
+    "prompt-caching-scope-2026-01-05",
+    "thinking-token-count-2026-05-13",
+    "advanced-tool-use-2025-11-20",
+    "effort-2025-11-24",
+    "thinking-binding-controls-2026-08-01",
+    "extended-cache-ttl-2025-04-11",
+  ],
+  "contextManagement": {
+    "edits": [
+      {
+        "keep": "all",
+        "type": "clear_thinking_20251015",
+      },
+    ],
+  },
+  "hasSystem": false,
+  "hasTools": true,
+  "maxTokens": 64000,
+  "model": "claude-opus-4-7",
+  "outputConfig": {
+    "effort": "low",
+  },
+  "runtimeVersion": "v26.12.1",
+  "thinking": {
+    "display": "summarized",
+    "type": "adaptive",
+  },
+  "userAgent": "claude-cli/2.1.354 (external, cli)",
+}
+`;
+
+exports[`anthropic wire-fact golden (gates model registry #1) claude-opus-4-7 / effort:medium 1`] = `
+{
+  "betas": [
+    "claude-code-20250219",
+    "oauth-2025-04-20",
+    "interleaved-thinking-2025-05-14",
+    "context-management-2025-06-27",
+    "prompt-caching-scope-2026-01-05",
+    "thinking-token-count-2026-05-13",
+    "advanced-tool-use-2025-11-20",
+    "effort-2025-11-24",
+    "thinking-binding-controls-2026-08-01",
+    "extended-cache-ttl-2025-04-11",
+  ],
+  "contextManagement": {
+    "edits": [
+      {
+        "keep": "all",
+        "type": "clear_thinking_20251015",
+      },
+    ],
+  },
+  "hasSystem": false,
+  "hasTools": true,
+  "maxTokens": 64000,
+  "model": "claude-opus-4-7",
+  "outputConfig": {
+    "effort": "medium",
+  },
+  "runtimeVersion": "v26.12.1",
+  "thinking": {
+    "display": "summarized",
+    "type": "adaptive",
+  },
+  "userAgent": "claude-cli/2.1.354 (external, cli)",
+}
+`;
+
+exports[`anthropic wire-fact golden (gates model registry #1) claude-opus-4-7 / effort:high 1`] = `
+{
+  "betas": [
+    "claude-code-20250219",
+    "oauth-2025-04-20",
+    "interleaved-thinking-2025-05-14",
+    "context-management-2025-06-27",
+    "prompt-caching-scope-2026-01-05",
+    "thinking-token-count-2026-05-13",
+    "advanced-tool-use-2025-11-20",
+    "effort-2025-11-24",
+    "thinking-binding-controls-2026-08-01",
+    "extended-cache-ttl-2025-04-11",
+  ],
+  "contextManagement": {
+    "edits": [
+      {
+        "keep": "all",
+        "type": "clear_thinking_20251015",
+      },
+    ],
+  },
+  "hasSystem": false,
+  "hasTools": true,
+  "maxTokens": 64000,
+  "model": "claude-opus-4-7",
+  "outputConfig": {
+    "effort": "high",
+  },
+  "runtimeVersion": "v26.12.1",
+  "thinking": {
+    "display": "summarized",
+    "type": "adaptive",
+  },
+  "userAgent": "claude-cli/2.1.354 (external, cli)",
+}
+`;
+
+exports[`anthropic wire-fact golden (gates model registry #1) claude-opus-4-7 / effort:xhigh 1`] = `
+{
+  "betas": [
+    "claude-code-20250219",
+    "oauth-2025-04-20",
+    "interleaved-thinking-2025-05-14",
+    "context-management-2025-06-27",
+    "prompt-caching-scope-2026-01-05",
+    "thinking-token-count-2026-05-13",
+    "advanced-tool-use-2025-11-20",
+    "effort-2025-11-24",
+    "thinking-binding-controls-2026-08-01",
+    "extended-cache-ttl-2025-04-11",
+  ],
+  "contextManagement": {
+    "edits": [
+      {
+        "keep": "all",
+        "type": "clear_thinking_20251015",
+      },
+    ],
+  },
+  "hasSystem": false,
+  "hasTools": true,
+  "maxTokens": 64000,
+  "model": "claude-opus-4-7",
+  "outputConfig": {
+    "effort": "xhigh",
+  },
+  "runtimeVersion": "v26.12.1",
+  "thinking": {
+    "display": "summarized",
+    "type": "adaptive",
+  },
+  "userAgent": "claude-cli/2.1.354 (external, cli)",
+}
+`;
+
+exports[`anthropic wire-fact golden (gates model registry #1) claude-opus-4-7 / effort:max 1`] = `
+{
+  "betas": [
+    "claude-code-20250219",
+    "oauth-2025-04-20",
+    "interleaved-thinking-2025-05-14",
+    "context-management-2025-06-27",
+    "prompt-caching-scope-2026-01-05",
+    "thinking-token-count-2026-05-13",
+    "advanced-tool-use-2025-11-20",
+    "effort-2025-11-24",
+    "thinking-binding-controls-2026-08-01",
+    "extended-cache-ttl-2025-04-11",
+  ],
+  "contextManagement": {
+    "edits": [
+      {
+        "keep": "all",
+        "type": "clear_thinking_20251015",
+      },
+    ],
+  },
+  "hasSystem": false,
+  "hasTools": true,
+  "maxTokens": 64000,
+  "model": "claude-opus-4-7",
+  "outputConfig": {
+    "effort": "max",
+  },
+  "runtimeVersion": "v26.12.1",
+  "thinking": {
+    "display": "summarized",
+    "type": "adaptive",
+  },
+  "userAgent": "claude-cli/2.1.354 (external, cli)",
+}
+`;
+
+exports[`anthropic wire-fact golden (gates model registry #1) claude-opus-4-7[1m] / default-effort 1`] = `
+{
+  "betas": [
+    "claude-code-20250219",
+    "oauth-2025-04-20",
+    "context-1m-2025-08-07",
+    "interleaved-thinking-2025-05-14",
+    "context-management-2025-06-27",
+    "prompt-caching-scope-2026-01-05",
+    "thinking-token-count-2026-05-13",
+    "advanced-tool-use-2025-11-20",
+    "effort-2025-11-24",
+    "thinking-binding-controls-2026-08-01",
+    "extended-cache-ttl-2025-04-11",
+  ],
+  "contextManagement": {
+    "edits": [
+      {
+        "keep": "all",
+        "type": "clear_thinking_20251015",
+      },
+    ],
+  },
+  "hasSystem": false,
+  "hasTools": true,
+  "maxTokens": 64000,
+  "model": "claude-opus-4-7",
+  "outputConfig": {
+    "effort": "xhigh",
+  },
+  "runtimeVersion": "v26.12.1",
+  "thinking": {
+    "display": "summarized",
+    "type": "adaptive",
+  },
+  "userAgent": "claude-cli/2.1.354 (external, cli)",
+}
+`;
+
+exports[`anthropic wire-fact golden (gates model registry #1) claude-opus-4-6 / default-effort 1`] = `
+{
+  "betas": [
+    "claude-code-20250219",
+    "oauth-2025-04-20",
+    "interleaved-thinking-2025-05-14",
+    "context-management-2025-06-27",
+    "prompt-caching-scope-2026-01-05",
+    "thinking-token-count-2026-05-13",
+    "advanced-tool-use-2025-11-20",
+    "effort-2025-11-24",
+    "thinking-binding-controls-2026-08-01",
+    "extended-cache-ttl-2025-04-11",
+  ],
+  "contextManagement": {
+    "edits": [
+      {
+        "keep": "all",
+        "type": "clear_thinking_20251015",
+      },
+    ],
+  },
+  "hasSystem": false,
+  "hasTools": true,
+  "maxTokens": 64000,
+  "model": "claude-opus-4-6",
+  "outputConfig": {
+    "effort": "high",
+  },
+  "runtimeVersion": "v26.12.1",
+  "thinking": {
+    "display": "summarized",
+    "type": "adaptive",
+  },
+  "userAgent": "claude-cli/2.1.354 (external, cli)",
+}
+`;
+
+exports[`anthropic wire-fact golden (gates model registry #1) claude-opus-4-6 / effort:low 1`] = `
+{
+  "betas": [
+    "claude-code-20250219",
+    "oauth-2025-04-20",
+    "interleaved-thinking-2025-05-14",
+    "context-management-2025-06-27",
+    "prompt-caching-scope-2026-01-05",
+    "thinking-token-count-2026-05-13",
+    "advanced-tool-use-2025-11-20",
+    "effort-2025-11-24",
+    "thinking-binding-controls-2026-08-01",
+    "extended-cache-ttl-2025-04-11",
+  ],
+  "contextManagement": {
+    "edits": [
+      {
+        "keep": "all",
+        "type": "clear_thinking_20251015",
+      },
+    ],
+  },
+  "hasSystem": false,
+  "hasTools": true,
+  "maxTokens": 64000,
+  "model": "claude-opus-4-6",
+  "outputConfig": {
+    "effort": "low",
+  },
+  "runtimeVersion": "v26.12.1",
+  "thinking": {
+    "display": "summarized",
+    "type": "adaptive",
+  },
+  "userAgent": "claude-cli/2.1.354 (external, cli)",
+}
+`;
+
+exports[`anthropic wire-fact golden (gates model registry #1) claude-opus-4-6 / effort:medium 1`] = `
+{
+  "betas": [
+    "claude-code-20250219",
+    "oauth-2025-04-20",
+    "interleaved-thinking-2025-05-14",
+    "context-management-2025-06-27",
+    "prompt-caching-scope-2026-01-05",
+    "thinking-token-count-2026-05-13",
+    "advanced-tool-use-2025-11-20",
+    "effort-2025-11-24",
+    "thinking-binding-controls-2026-08-01",
+    "extended-cache-ttl-2025-04-11",
+  ],
+  "contextManagement": {
+    "edits": [
+      {
+        "keep": "all",
+        "type": "clear_thinking_20251015",
+      },
+    ],
+  },
+  "hasSystem": false,
+  "hasTools": true,
+  "maxTokens": 64000,
+  "model": "claude-opus-4-6",
+  "outputConfig": {
+    "effort": "medium",
+  },
+  "runtimeVersion": "v26.12.1",
+  "thinking": {
+    "display": "summarized",
+    "type": "adaptive",
+  },
+  "userAgent": "claude-cli/2.1.354 (external, cli)",
+}
+`;
+
+exports[`anthropic wire-fact golden (gates model registry #1) claude-opus-4-6 / effort:high 1`] = `
+{
+  "betas": [
+    "claude-code-20250219",
+    "oauth-2025-04-20",
+    "interleaved-thinking-2025-05-14",
+    "context-management-2025-06-27",
+    "prompt-caching-scope-2026-01-05",
+    "thinking-token-count-2026-05-13",
+    "advanced-tool-use-2025-11-20",
+    "effort-2025-11-24",
+    "thinking-binding-controls-2026-08-01",
+    "extended-cache-ttl-2025-04-11",
+  ],
+  "contextManagement": {
+    "edits": [
+      {
+        "keep": "all",
+        "type": "clear_thinking_20251015",
+      },
+    ],
+  },
+  "hasSystem": false,
+  "hasTools": true,
+  "maxTokens": 64000,
+  "model": "claude-opus-4-6",
+  "outputConfig": {
+    "effort": "high",
+  },
+  "runtimeVersion": "v26.12.1",
+  "thinking": {
+    "display": "summarized",
+    "type": "adaptive",
+  },
+  "userAgent": "claude-cli/2.1.354 (external, cli)",
+}
+`;
+
+exports[`anthropic wire-fact golden (gates model registry #1) claude-opus-4-6 / effort:max 1`] = `
+{
+  "betas": [
+    "claude-code-20250219",
+    "oauth-2025-04-20",
+    "interleaved-thinking-2025-05-14",
+    "context-management-2025-06-27",
+    "prompt-caching-scope-2026-01-05",
+    "thinking-token-count-2026-05-13",
+    "advanced-tool-use-2025-11-20",
+    "effort-2025-11-24",
+    "thinking-binding-controls-2026-08-01",
+    "extended-cache-ttl-2025-04-11",
+  ],
+  "contextManagement": {
+    "edits": [
+      {
+        "keep": "all",
+        "type": "clear_thinking_20251015",
+      },
+    ],
+  },
+  "hasSystem": false,
+  "hasTools": true,
+  "maxTokens": 64000,
+  "model": "claude-opus-4-6",
+  "outputConfig": {
+    "effort": "max",
+  },
+  "runtimeVersion": "v26.12.1",
+  "thinking": {
+    "display": "summarized",
+    "type": "adaptive",
+  },
+  "userAgent": "claude-cli/2.1.354 (external, cli)",
+}
+`;
+
+exports[`anthropic wire-fact golden (gates model registry #1) claude-opus-4-6[1m] / default-effort 1`] = `
+{
+  "betas": [
+    "claude-code-20250219",
+    "oauth-2025-04-20",
+    "context-1m-2025-08-07",
+    "interleaved-thinking-2025-05-14",
+    "context-management-2025-06-27",
+    "prompt-caching-scope-2026-01-05",
+    "thinking-token-count-2026-05-13",
+    "advanced-tool-use-2025-11-20",
+    "effort-2025-11-24",
+    "thinking-binding-controls-2026-08-01",
+    "extended-cache-ttl-2025-04-11",
+  ],
+  "contextManagement": {
+    "edits": [
+      {
+        "keep": "all",
+        "type": "clear_thinking_20251015",
+      },
+    ],
+  },
+  "hasSystem": false,
+  "hasTools": true,
+  "maxTokens": 64000,
+  "model": "claude-opus-4-6",
+  "outputConfig": {
+    "effort": "high",
+  },
+  "runtimeVersion": "v26.12.1",
+  "thinking": {
+    "display": "summarized",
+    "type": "adaptive",
+  },
+  "userAgent": "claude-cli/2.1.354 (external, cli)",
+}
+`;
+
+exports[`anthropic wire-fact golden (gates model registry #1) claude-fable-5-2 / default-effort 1`] = `
+{
+  "betas": [
+    "claude-code-20250219",
+    "oauth-2025-04-20",
+    "interleaved-thinking-2025-05-14",
+    "context-management-2025-06-27",
+    "prompt-caching-scope-2026-01-05",
+    "thinking-token-count-2026-05-13",
+    "advanced-tool-use-2025-11-20",
+    "effort-2025-11-24",
+    "thinking-binding-controls-2026-08-01",
+    "extended-cache-ttl-2025-04-11",
+  ],
+  "contextManagement": {
+    "edits": [
+      {
+        "keep": "all",
+        "type": "clear_thinking_20251015",
+      },
+    ],
+  },
+  "hasSystem": false,
+  "hasTools": true,
+  "maxTokens": 128000,
+  "model": "claude-fable-5-2",
+  "outputConfig": {
+    "effort": "medium",
+  },
+  "runtimeVersion": "v26.12.1",
+  "thinking": {
+    "display": "summarized",
+    "type": "adaptive",
+  },
+  "userAgent": "claude-cli/2.1.354 (external, cli)",
+}
+`;
+
+exports[`anthropic wire-fact golden (gates model registry #1) claude-fable-5-2 / effort:low 1`] = `
+{
+  "betas": [
+    "claude-code-20250219",
+    "oauth-2025-04-20",
+    "interleaved-thinking-2025-05-14",
+    "context-management-2025-06-27",
+    "prompt-caching-scope-2026-01-05",
+    "thinking-token-count-2026-05-13",
+    "advanced-tool-use-2025-11-20",
+    "effort-2025-11-24",
+    "thinking-binding-controls-2026-08-01",
+    "extended-cache-ttl-2025-04-11",
+  ],
+  "contextManagement": {
+    "edits": [
+      {
+        "keep": "all",
+        "type": "clear_thinking_20251015",
+      },
+    ],
+  },
+  "hasSystem": false,
+  "hasTools": true,
+  "maxTokens": 128000,
+  "model": "claude-fable-5-2",
+  "outputConfig": {
+    "effort": "low",
+  },
+  "runtimeVersion": "v26.12.1",
+  "thinking": {
+    "display": "summarized",
+    "type": "adaptive",
+  },
+  "userAgent": "claude-cli/2.1.354 (external, cli)",
+}
+`;
+
+exports[`anthropic wire-fact golden (gates model registry #1) claude-fable-5-2 / effort:medium 1`] = `
+{
+  "betas": [
+    "claude-code-20250219",
+    "oauth-2025-04-20",
+    "interleaved-thinking-2025-05-14",
+    "context-management-2025-06-27",
+    "prompt-caching-scope-2026-01-05",
+    "thinking-token-count-2026-05-13",
+    "advanced-tool-use-2025-11-20",
+    "effort-2025-11-24",
+    "thinking-binding-controls-2026-08-01",
+    "extended-cache-ttl-2025-04-11",
+  ],
+  "contextManagement": {
+    "edits": [
+      {
+        "keep": "all",
+        "type": "clear_thinking_20251015",
+      },
+    ],
+  },
+  "hasSystem": false,
+  "hasTools": true,
+  "maxTokens": 128000,
+  "model": "claude-fable-5-2",
+  "outputConfig": {
+    "effort": "medium",
+  },
+  "runtimeVersion": "v26.12.1",
+  "thinking": {
+    "display": "summarized",
+    "type": "adaptive",
+  },
+  "userAgent": "claude-cli/2.1.354 (external, cli)",
+}
+`;
+
+exports[`anthropic wire-fact golden (gates model registry #1) claude-fable-5-2 / effort:high 1`] = `
+{
+  "betas": [
+    "claude-code-20250219",
+    "oauth-2025-04-20",
+    "interleaved-thinking-2025-05-14",
+    "context-management-2025-06-27",
+    "prompt-caching-scope-2026-01-05",
+    "thinking-token-count-2026-05-13",
+    "advanced-tool-use-2025-11-20",
+    "effort-2025-11-24",
+    "thinking-binding-controls-2026-08-01",
+    "extended-cache-ttl-2025-04-11",
+  ],
+  "contextManagement": {
+    "edits": [
+      {
+        "keep": "all",
+        "type": "clear_thinking_20251015",
+      },
+    ],
+  },
+  "hasSystem": false,
+  "hasTools": true,
+  "maxTokens": 128000,
+  "model": "claude-fable-5-2",
+  "outputConfig": {
+    "effort": "high",
+  },
+  "runtimeVersion": "v26.12.1",
+  "thinking": {
+    "display": "summarized",
+    "type": "adaptive",
+  },
+  "userAgent": "claude-cli/2.1.354 (external, cli)",
+}
+`;
+
+exports[`anthropic wire-fact golden (gates model registry #1) claude-fable-5-2 / effort:xhigh 1`] = `
+{
+  "betas": [
+    "claude-code-20250219",
+    "oauth-2025-04-20",
+    "interleaved-thinking-2025-05-14",
+    "context-management-2025-06-27",
+    "prompt-caching-scope-2026-01-05",
+    "thinking-token-count-2026-05-13",
+    "advanced-tool-use-2025-11-20",
+    "effort-2025-11-24",
+    "thinking-binding-controls-2026-08-01",
+    "extended-cache-ttl-2025-04-11",
+  ],
+  "contextManagement": {
+    "edits": [
+      {
+        "keep": "all",
+        "type": "clear_thinking_20251015",
+      },
+    ],
+  },
+  "hasSystem": false,
+  "hasTools": true,
+  "maxTokens": 128000,
+  "model": "claude-fable-5-2",
+  "outputConfig": {
+    "effort": "xhigh",
+  },
+  "runtimeVersion": "v26.12.1",
+  "thinking": {
+    "display": "summarized",
+    "type": "adaptive",
+  },
+  "userAgent": "claude-cli/2.1.354 (external, cli)",
+}
+`;
+
+exports[`anthropic wire-fact golden (gates model registry #1) claude-fable-5-2 / effort:max 1`] = `
+{
+  "betas": [
+    "claude-code-20250219",
+    "oauth-2025-04-20",
+    "interleaved-thinking-2025-05-14",
+    "context-management-2025-06-27",
+    "prompt-caching-scope-2026-01-05",
+    "thinking-token-count-2026-05-13",
+    "advanced-tool-use-2025-11-20",
+    "effort-2025-11-24",
+    "thinking-binding-controls-2026-08-01",
+    "extended-cache-ttl-2025-04-11",
+  ],
+  "contextManagement": {
+    "edits": [
+      {
+        "keep": "all",
+        "type": "clear_thinking_20251015",
+      },
+    ],
+  },
+  "hasSystem": false,
+  "hasTools": true,
+  "maxTokens": 128000,
+  "model": "claude-fable-5-2",
+  "outputConfig": {
+    "effort": "max",
+  },
+  "runtimeVersion": "v26.12.1",
+  "thinking": {
+    "display": "summarized",
+    "type": "adaptive",
+  },
+  "userAgent": "claude-cli/2.1.354 (external, cli)",
+}
+`;
+
+exports[`anthropic wire-fact golden (gates model registry #1) claude-mythos-5-2 / default-effort 1`] = `
+{
+  "betas": [
+    "claude-code-20250219",
+    "oauth-2025-04-20",
+    "interleaved-thinking-2025-05-14",
+    "context-management-2025-06-27",
+    "prompt-caching-scope-2026-01-05",
+    "thinking-token-count-2026-05-13",
+    "advanced-tool-use-2025-11-20",
+    "effort-2025-11-24",
+    "thinking-binding-controls-2026-08-01",
+    "extended-cache-ttl-2025-04-11",
+  ],
+  "contextManagement": {
+    "edits": [
+      {
+        "keep": "all",
+        "type": "clear_thinking_20251015",
+      },
+    ],
+  },
+  "hasSystem": false,
+  "hasTools": true,
+  "maxTokens": 128000,
+  "model": "claude-mythos-5-2",
+  "outputConfig": {
+    "effort": "medium",
+  },
+  "runtimeVersion": "v26.12.1",
+  "thinking": {
+    "display": "summarized",
+    "type": "adaptive",
+  },
+  "userAgent": "claude-cli/2.1.354 (external, cli)",
+}
+`;
+
+exports[`anthropic wire-fact golden (gates model registry #1) claude-mythos-5-2 / effort:low 1`] = `
+{
+  "betas": [
+    "claude-code-20250219",
+    "oauth-2025-04-20",
+    "interleaved-thinking-2025-05-14",
+    "context-management-2025-06-27",
+    "prompt-caching-scope-2026-01-05",
+    "thinking-token-count-2026-05-13",
+    "advanced-tool-use-2025-11-20",
+    "effort-2025-11-24",
+    "thinking-binding-controls-2026-08-01",
+    "extended-cache-ttl-2025-04-11",
+  ],
+  "contextManagement": {
+    "edits": [
+      {
+        "keep": "all",
+        "type": "clear_thinking_20251015",
+      },
+    ],
+  },
+  "hasSystem": false,
+  "hasTools": true,
+  "maxTokens": 128000,
+  "model": "claude-mythos-5-2",
+  "outputConfig": {
+    "effort": "low",
+  },
+  "runtimeVersion": "v26.12.1",
+  "thinking": {
+    "display": "summarized",
+    "type": "adaptive",
+  },
+  "userAgent": "claude-cli/2.1.354 (external, cli)",
+}
+`;
+
+exports[`anthropic wire-fact golden (gates model registry #1) claude-mythos-5-2 / effort:medium 1`] = `
+{
+  "betas": [
+    "claude-code-20250219",
+    "oauth-2025-04-20",
+    "interleaved-thinking-2025-05-14",
+    "context-management-2025-06-27",
+    "prompt-caching-scope-2026-01-05",
+    "thinking-token-count-2026-05-13",
+    "advanced-tool-use-2025-11-20",
+    "effort-2025-11-24",
+    "thinking-binding-controls-2026-08-01",
+    "extended-cache-ttl-2025-04-11",
+  ],
+  "contextManagement": {
+    "edits": [
+      {
+        "keep": "all",
+        "type": "clear_thinking_20251015",
+      },
+    ],
+  },
+  "hasSystem": false,
+  "hasTools": true,
+  "maxTokens": 128000,
+  "model": "claude-mythos-5-2",
+  "outputConfig": {
+    "effort": "medium",
+  },
+  "runtimeVersion": "v26.12.1",
+  "thinking": {
+    "display": "summarized",
+    "type": "adaptive",
+  },
+  "userAgent": "claude-cli/2.1.354 (external, cli)",
+}
+`;
+
+exports[`anthropic wire-fact golden (gates model registry #1) claude-mythos-5-2 / effort:high 1`] = `
+{
+  "betas": [
+    "claude-code-20250219",
+    "oauth-2025-04-20",
+    "interleaved-thinking-2025-05-14",
+    "context-management-2025-06-27",
+    "prompt-caching-scope-2026-01-05",
+    "thinking-token-count-2026-05-13",
+    "advanced-tool-use-2025-11-20",
+    "effort-2025-11-24",
+    "thinking-binding-controls-2026-08-01",
+    "extended-cache-ttl-2025-04-11",
+  ],
+  "contextManagement": {
+    "edits": [
+      {
+        "keep": "all",
+        "type": "clear_thinking_20251015",
+      },
+    ],
+  },
+  "hasSystem": false,
+  "hasTools": true,
+  "maxTokens": 128000,
+  "model": "claude-mythos-5-2",
+  "outputConfig": {
+    "effort": "high",
+  },
+  "runtimeVersion": "v26.12.1",
+  "thinking": {
+    "display": "summarized",
+    "type": "adaptive",
+  },
+  "userAgent": "claude-cli/2.1.354 (external, cli)",
+}
+`;
+
+exports[`anthropic wire-fact golden (gates model registry #1) claude-mythos-5-2 / effort:xhigh 1`] = `
+{
+  "betas": [
+    "claude-code-20250219",
+    "oauth-2025-04-20",
+    "interleaved-thinking-2025-05-14",
+    "context-management-2025-06-27",
+    "prompt-caching-scope-2026-01-05",
+    "thinking-token-count-2026-05-13",
+    "advanced-tool-use-2025-11-20",
+    "effort-2025-11-24",
+    "thinking-binding-controls-2026-08-01",
+    "extended-cache-ttl-2025-04-11",
+  ],
+  "contextManagement": {
+    "edits": [
+      {
+        "keep": "all",
+        "type": "clear_thinking_20251015",
+      },
+    ],
+  },
+  "hasSystem": false,
+  "hasTools": true,
+  "maxTokens": 128000,
+  "model": "claude-mythos-5-2",
+  "outputConfig": {
+    "effort": "xhigh",
+  },
+  "runtimeVersion": "v26.12.1",
+  "thinking": {
+    "display": "summarized",
+    "type": "adaptive",
+  },
+  "userAgent": "claude-cli/2.1.354 (external, cli)",
+}
+`;
+
+exports[`anthropic wire-fact golden (gates model registry #1) claude-mythos-5-2 / effort:max 1`] = `
+{
+  "betas": [
+    "claude-code-20250219",
+    "oauth-2025-04-20",
+    "interleaved-thinking-2025-05-14",
+    "context-management-2025-06-27",
+    "prompt-caching-scope-2026-01-05",
+    "thinking-token-count-2026-05-13",
+    "advanced-tool-use-2025-11-20",
+    "effort-2025-11-24",
+    "thinking-binding-controls-2026-08-01",
+    "extended-cache-ttl-2025-04-11",
+  ],
+  "contextManagement": {
+    "edits": [
+      {
+        "keep": "all",
+        "type": "clear_thinking_20251015",
+      },
+    ],
+  },
+  "hasSystem": false,
+  "hasTools": true,
+  "maxTokens": 128000,
+  "model": "claude-mythos-5-2",
+  "outputConfig": {
+    "effort": "max",
+  },
+  "runtimeVersion": "v26.12.1",
+  "thinking": {
+    "display": "summarized",
+    "type": "adaptive",
+  },
+  "userAgent": "claude-cli/2.1.354 (external, cli)",
+}
+`;
+
+exports[`anthropic wire-fact golden (gates model registry #1) claude-sonnet-5-6 / default-effort 1`] = `
+{
+  "betas": [
+    "claude-code-20250219",
+    "oauth-2025-04-20",
+    "interleaved-thinking-2025-05-14",
+    "context-management-2025-06-27",
+    "prompt-caching-scope-2026-01-05",
+    "thinking-token-count-2026-05-13",
+    "advanced-tool-use-2025-11-20",
+    "effort-2025-11-24",
+    "thinking-binding-controls-2026-08-01",
+    "extended-cache-ttl-2025-04-11",
+  ],
+  "contextManagement": {
+    "edits": [
+      {
+        "keep": "all",
+        "type": "clear_thinking_20251015",
+      },
+    ],
+  },
+  "hasSystem": false,
+  "hasTools": true,
+  "maxTokens": 128000,
+  "model": "claude-sonnet-5-6",
+  "outputConfig": {
+    "effort": "high",
+  },
+  "runtimeVersion": "v26.12.1",
+  "thinking": {
+    "display": "summarized",
+    "type": "adaptive",
+  },
+  "userAgent": "claude-cli/2.1.354 (external, cli)",
+}
+`;
+
+exports[`anthropic wire-fact golden (gates model registry #1) claude-sonnet-5-6 / effort:low 1`] = `
+{
+  "betas": [
+    "claude-code-20250219",
+    "oauth-2025-04-20",
+    "interleaved-thinking-2025-05-14",
+    "context-management-2025-06-27",
+    "prompt-caching-scope-2026-01-05",
+    "thinking-token-count-2026-05-13",
+    "advanced-tool-use-2025-11-20",
+    "effort-2025-11-24",
+    "thinking-binding-controls-2026-08-01",
+    "extended-cache-ttl-2025-04-11",
+  ],
+  "contextManagement": {
+    "edits": [
+      {
+        "keep": "all",
+        "type": "clear_thinking_20251015",
+      },
+    ],
+  },
+  "hasSystem": false,
+  "hasTools": true,
+  "maxTokens": 128000,
+  "model": "claude-sonnet-5-6",
+  "outputConfig": {
+    "effort": "low",
+  },
+  "runtimeVersion": "v26.12.1",
+  "thinking": {
+    "display": "summarized",
+    "type": "adaptive",
+  },
+  "userAgent": "claude-cli/2.1.354 (external, cli)",
+}
+`;
+
+exports[`anthropic wire-fact golden (gates model registry #1) claude-sonnet-5-6 / effort:medium 1`] = `
+{
+  "betas": [
+    "claude-code-20250219",
+    "oauth-2025-04-20",
+    "interleaved-thinking-2025-05-14",
+    "context-management-2025-06-27",
+    "prompt-caching-scope-2026-01-05",
+    "thinking-token-count-2026-05-13",
+    "advanced-tool-use-2025-11-20",
+    "effort-2025-11-24",
+    "thinking-binding-controls-2026-08-01",
+    "extended-cache-ttl-2025-04-11",
+  ],
+  "contextManagement": {
+    "edits": [
+      {
+        "keep": "all",
+        "type": "clear_thinking_20251015",
+      },
+    ],
+  },
+  "hasSystem": false,
+  "hasTools": true,
+  "maxTokens": 128000,
+  "model": "claude-sonnet-5-6",
+  "outputConfig": {
+    "effort": "medium",
+  },
+  "runtimeVersion": "v26.12.1",
+  "thinking": {
+    "display": "summarized",
+    "type": "adaptive",
+  },
+  "userAgent": "claude-cli/2.1.354 (external, cli)",
+}
+`;
+
+exports[`anthropic wire-fact golden (gates model registry #1) claude-sonnet-5-6 / effort:high 1`] = `
+{
+  "betas": [
+    "claude-code-20250219",
+    "oauth-2025-04-20",
+    "interleaved-thinking-2025-05-14",
+    "context-management-2025-06-27",
+    "prompt-caching-scope-2026-01-05",
+    "thinking-token-count-2026-05-13",
+    "advanced-tool-use-2025-11-20",
+    "effort-2025-11-24",
+    "thinking-binding-controls-2026-08-01",
+    "extended-cache-ttl-2025-04-11",
+  ],
+  "contextManagement": {
+    "edits": [
+      {
+        "keep": "all",
+        "type": "clear_thinking_20251015",
+      },
+    ],
+  },
+  "hasSystem": false,
+  "hasTools": true,
+  "maxTokens": 128000,
+  "model": "claude-sonnet-5-6",
+  "outputConfig": {
+    "effort": "high",
+  },
+  "runtimeVersion": "v26.12.1",
+  "thinking": {
+    "display": "summarized",
+    "type": "adaptive",
+  },
+  "userAgent": "claude-cli/2.1.354 (external, cli)",
+}
+`;
+
+exports[`anthropic wire-fact golden (gates model registry #1) claude-sonnet-5-6 / effort:xhigh 1`] = `
+{
+  "betas": [
+    "claude-code-20250219",
+    "oauth-2025-04-20",
+    "interleaved-thinking-2025-05-14",
+    "context-management-2025-06-27",
+    "prompt-caching-scope-2026-01-05",
+    "thinking-token-count-2026-05-13",
+    "advanced-tool-use-2025-11-20",
+    "effort-2025-11-24",
+    "thinking-binding-controls-2026-08-01",
+    "extended-cache-ttl-2025-04-11",
+  ],
+  "contextManagement": {
+    "edits": [
+      {
+        "keep": "all",
+        "type": "clear_thinking_20251015",
+      },
+    ],
+  },
+  "hasSystem": false,
+  "hasTools": true,
+  "maxTokens": 128000,
+  "model": "claude-sonnet-5-6",
+  "outputConfig": {
+    "effort": "xhigh",
+  },
+  "runtimeVersion": "v26.12.1",
+  "thinking": {
+    "display": "summarized",
+    "type": "adaptive",
+  },
+  "userAgent": "claude-cli/2.1.354 (external, cli)",
+}
+`;
+
+exports[`anthropic wire-fact golden (gates model registry #1) claude-sonnet-5-6 / effort:max 1`] = `
+{
+  "betas": [
+    "claude-code-20250219",
+    "oauth-2025-04-20",
+    "interleaved-thinking-2025-05-14",
+    "context-management-2025-06-27",
+    "prompt-caching-scope-2026-01-05",
+    "thinking-token-count-2026-05-13",
+    "advanced-tool-use-2025-11-20",
+    "effort-2025-11-24",
+    "thinking-binding-controls-2026-08-01",
+    "extended-cache-ttl-2025-04-11",
+  ],
+  "contextManagement": {
+    "edits": [
+      {
+        "keep": "all",
+        "type": "clear_thinking_20251015",
+      },
+    ],
+  },
+  "hasSystem": false,
+  "hasTools": true,
+  "maxTokens": 128000,
+  "model": "claude-sonnet-5-6",
+  "outputConfig": {
+    "effort": "max",
+  },
+  "runtimeVersion": "v26.12.1",
+  "thinking": {
+    "display": "summarized",
+    "type": "adaptive",
+  },
+  "userAgent": "claude-cli/2.1.354 (external, cli)",
 }
 `;
 
@@ -514,10 +1987,9 @@ exports[`anthropic wire-fact golden (gates model registry #1) claude-sonnet-5-5 
     "claude-code-20250219",
     "oauth-2025-04-20",
     "interleaved-thinking-2025-05-14",
-    "thinking-token-count-2026-05-13",
     "context-management-2025-06-27",
     "prompt-caching-scope-2026-01-05",
-    "mid-conversation-system-2026-04-07",
+    "thinking-token-count-2026-05-13",
     "advanced-tool-use-2025-11-20",
     "effort-2025-11-24",
     "thinking-binding-controls-2026-08-01",
@@ -538,12 +2010,12 @@ exports[`anthropic wire-fact golden (gates model registry #1) claude-sonnet-5-5 
   "outputConfig": {
     "effort": "high",
   },
-  "runtimeVersion": "v26.3.0",
+  "runtimeVersion": "v26.12.1",
   "thinking": {
     "display": "summarized",
     "type": "adaptive",
   },
-  "userAgent": "claude-cli/2.1.296 (external, cli)",
+  "userAgent": "claude-cli/2.1.354 (external, cli)",
 }
 `;
 
@@ -553,10 +2025,9 @@ exports[`anthropic wire-fact golden (gates model registry #1) claude-sonnet-5-5 
     "claude-code-20250219",
     "oauth-2025-04-20",
     "interleaved-thinking-2025-05-14",
-    "thinking-token-count-2026-05-13",
     "context-management-2025-06-27",
     "prompt-caching-scope-2026-01-05",
-    "mid-conversation-system-2026-04-07",
+    "thinking-token-count-2026-05-13",
     "advanced-tool-use-2025-11-20",
     "effort-2025-11-24",
     "thinking-binding-controls-2026-08-01",
@@ -577,12 +2048,12 @@ exports[`anthropic wire-fact golden (gates model registry #1) claude-sonnet-5-5 
   "outputConfig": {
     "effort": "low",
   },
-  "runtimeVersion": "v26.3.0",
+  "runtimeVersion": "v26.12.1",
   "thinking": {
     "display": "summarized",
     "type": "adaptive",
   },
-  "userAgent": "claude-cli/2.1.296 (external, cli)",
+  "userAgent": "claude-cli/2.1.354 (external, cli)",
 }
 `;
 
@@ -592,10 +2063,9 @@ exports[`anthropic wire-fact golden (gates model registry #1) claude-sonnet-5-5 
     "claude-code-20250219",
     "oauth-2025-04-20",
     "interleaved-thinking-2025-05-14",
-    "thinking-token-count-2026-05-13",
     "context-management-2025-06-27",
     "prompt-caching-scope-2026-01-05",
-    "mid-conversation-system-2026-04-07",
+    "thinking-token-count-2026-05-13",
     "advanced-tool-use-2025-11-20",
     "effort-2025-11-24",
     "thinking-binding-controls-2026-08-01",
@@ -616,12 +2086,12 @@ exports[`anthropic wire-fact golden (gates model registry #1) claude-sonnet-5-5 
   "outputConfig": {
     "effort": "medium",
   },
-  "runtimeVersion": "v26.3.0",
+  "runtimeVersion": "v26.12.1",
   "thinking": {
     "display": "summarized",
     "type": "adaptive",
   },
-  "userAgent": "claude-cli/2.1.296 (external, cli)",
+  "userAgent": "claude-cli/2.1.354 (external, cli)",
 }
 `;
 
@@ -631,10 +2101,9 @@ exports[`anthropic wire-fact golden (gates model registry #1) claude-sonnet-5-5 
     "claude-code-20250219",
     "oauth-2025-04-20",
     "interleaved-thinking-2025-05-14",
-    "thinking-token-count-2026-05-13",
     "context-management-2025-06-27",
     "prompt-caching-scope-2026-01-05",
-    "mid-conversation-system-2026-04-07",
+    "thinking-token-count-2026-05-13",
     "advanced-tool-use-2025-11-20",
     "effort-2025-11-24",
     "thinking-binding-controls-2026-08-01",
@@ -655,12 +2124,12 @@ exports[`anthropic wire-fact golden (gates model registry #1) claude-sonnet-5-5 
   "outputConfig": {
     "effort": "high",
   },
-  "runtimeVersion": "v26.3.0",
+  "runtimeVersion": "v26.12.1",
   "thinking": {
     "display": "summarized",
     "type": "adaptive",
   },
-  "userAgent": "claude-cli/2.1.296 (external, cli)",
+  "userAgent": "claude-cli/2.1.354 (external, cli)",
 }
 `;
 
@@ -670,10 +2139,9 @@ exports[`anthropic wire-fact golden (gates model registry #1) claude-sonnet-5-5 
     "claude-code-20250219",
     "oauth-2025-04-20",
     "interleaved-thinking-2025-05-14",
-    "thinking-token-count-2026-05-13",
     "context-management-2025-06-27",
     "prompt-caching-scope-2026-01-05",
-    "mid-conversation-system-2026-04-07",
+    "thinking-token-count-2026-05-13",
     "advanced-tool-use-2025-11-20",
     "effort-2025-11-24",
     "thinking-binding-controls-2026-08-01",
@@ -694,12 +2162,12 @@ exports[`anthropic wire-fact golden (gates model registry #1) claude-sonnet-5-5 
   "outputConfig": {
     "effort": "xhigh",
   },
-  "runtimeVersion": "v26.3.0",
+  "runtimeVersion": "v26.12.1",
   "thinking": {
     "display": "summarized",
     "type": "adaptive",
   },
-  "userAgent": "claude-cli/2.1.296 (external, cli)",
+  "userAgent": "claude-cli/2.1.354 (external, cli)",
 }
 `;
 
@@ -709,10 +2177,9 @@ exports[`anthropic wire-fact golden (gates model registry #1) claude-sonnet-5-5 
     "claude-code-20250219",
     "oauth-2025-04-20",
     "interleaved-thinking-2025-05-14",
-    "thinking-token-count-2026-05-13",
     "context-management-2025-06-27",
     "prompt-caching-scope-2026-01-05",
-    "mid-conversation-system-2026-04-07",
+    "thinking-token-count-2026-05-13",
     "advanced-tool-use-2025-11-20",
     "effort-2025-11-24",
     "thinking-binding-controls-2026-08-01",
@@ -733,12 +2200,12 @@ exports[`anthropic wire-fact golden (gates model registry #1) claude-sonnet-5-5 
   "outputConfig": {
     "effort": "max",
   },
-  "runtimeVersion": "v26.3.0",
+  "runtimeVersion": "v26.12.1",
   "thinking": {
     "display": "summarized",
     "type": "adaptive",
   },
-  "userAgent": "claude-cli/2.1.296 (external, cli)",
+  "userAgent": "claude-cli/2.1.354 (external, cli)",
 }
 `;
 
@@ -747,11 +2214,10 @@ exports[`anthropic wire-fact golden (gates model registry #1) claude-haiku-5-5 /
   "betas": [
     "oauth-2025-04-20",
     "interleaved-thinking-2025-05-14",
-    "thinking-token-count-2026-05-13",
     "context-management-2025-06-27",
     "prompt-caching-scope-2026-01-05",
-    "mid-conversation-system-2026-04-07",
     "claude-code-20250219",
+    "thinking-token-count-2026-05-13",
     "advanced-tool-use-2025-11-20",
     "effort-2025-11-24",
     "thinking-binding-controls-2026-08-01",
@@ -772,12 +2238,12 @@ exports[`anthropic wire-fact golden (gates model registry #1) claude-haiku-5-5 /
   "outputConfig": {
     "effort": "high",
   },
-  "runtimeVersion": "v26.3.0",
+  "runtimeVersion": "v26.12.1",
   "thinking": {
     "display": "summarized",
     "type": "adaptive",
   },
-  "userAgent": "claude-cli/2.1.296 (external, cli)",
+  "userAgent": "claude-cli/2.1.354 (external, cli)",
 }
 `;
 
@@ -786,11 +2252,10 @@ exports[`anthropic wire-fact golden (gates model registry #1) claude-haiku-5-5 /
   "betas": [
     "oauth-2025-04-20",
     "interleaved-thinking-2025-05-14",
-    "thinking-token-count-2026-05-13",
     "context-management-2025-06-27",
     "prompt-caching-scope-2026-01-05",
-    "mid-conversation-system-2026-04-07",
     "claude-code-20250219",
+    "thinking-token-count-2026-05-13",
     "advanced-tool-use-2025-11-20",
     "effort-2025-11-24",
     "thinking-binding-controls-2026-08-01",
@@ -811,12 +2276,12 @@ exports[`anthropic wire-fact golden (gates model registry #1) claude-haiku-5-5 /
   "outputConfig": {
     "effort": "low",
   },
-  "runtimeVersion": "v26.3.0",
+  "runtimeVersion": "v26.12.1",
   "thinking": {
     "display": "summarized",
     "type": "adaptive",
   },
-  "userAgent": "claude-cli/2.1.296 (external, cli)",
+  "userAgent": "claude-cli/2.1.354 (external, cli)",
 }
 `;
 
@@ -825,11 +2290,10 @@ exports[`anthropic wire-fact golden (gates model registry #1) claude-haiku-5-5 /
   "betas": [
     "oauth-2025-04-20",
     "interleaved-thinking-2025-05-14",
-    "thinking-token-count-2026-05-13",
     "context-management-2025-06-27",
     "prompt-caching-scope-2026-01-05",
-    "mid-conversation-system-2026-04-07",
     "claude-code-20250219",
+    "thinking-token-count-2026-05-13",
     "advanced-tool-use-2025-11-20",
     "effort-2025-11-24",
     "thinking-binding-controls-2026-08-01",
@@ -850,12 +2314,12 @@ exports[`anthropic wire-fact golden (gates model registry #1) claude-haiku-5-5 /
   "outputConfig": {
     "effort": "medium",
   },
-  "runtimeVersion": "v26.3.0",
+  "runtimeVersion": "v26.12.1",
   "thinking": {
     "display": "summarized",
     "type": "adaptive",
   },
-  "userAgent": "claude-cli/2.1.296 (external, cli)",
+  "userAgent": "claude-cli/2.1.354 (external, cli)",
 }
 `;
 
@@ -864,11 +2328,10 @@ exports[`anthropic wire-fact golden (gates model registry #1) claude-haiku-5-5 /
   "betas": [
     "oauth-2025-04-20",
     "interleaved-thinking-2025-05-14",
-    "thinking-token-count-2026-05-13",
     "context-management-2025-06-27",
     "prompt-caching-scope-2026-01-05",
-    "mid-conversation-system-2026-04-07",
     "claude-code-20250219",
+    "thinking-token-count-2026-05-13",
     "advanced-tool-use-2025-11-20",
     "effort-2025-11-24",
     "thinking-binding-controls-2026-08-01",
@@ -889,12 +2352,12 @@ exports[`anthropic wire-fact golden (gates model registry #1) claude-haiku-5-5 /
   "outputConfig": {
     "effort": "high",
   },
-  "runtimeVersion": "v26.3.0",
+  "runtimeVersion": "v26.12.1",
   "thinking": {
     "display": "summarized",
     "type": "adaptive",
   },
-  "userAgent": "claude-cli/2.1.296 (external, cli)",
+  "userAgent": "claude-cli/2.1.354 (external, cli)",
 }
 `;
 
@@ -903,11 +2366,10 @@ exports[`anthropic wire-fact golden (gates model registry #1) claude-haiku-5-5 /
   "betas": [
     "oauth-2025-04-20",
     "interleaved-thinking-2025-05-14",
-    "thinking-token-count-2026-05-13",
     "context-management-2025-06-27",
     "prompt-caching-scope-2026-01-05",
-    "mid-conversation-system-2026-04-07",
     "claude-code-20250219",
+    "thinking-token-count-2026-05-13",
     "advanced-tool-use-2025-11-20",
     "effort-2025-11-24",
     "thinking-binding-controls-2026-08-01",
@@ -928,12 +2390,12 @@ exports[`anthropic wire-fact golden (gates model registry #1) claude-haiku-5-5 /
   "outputConfig": {
     "effort": "xhigh",
   },
-  "runtimeVersion": "v26.3.0",
+  "runtimeVersion": "v26.12.1",
   "thinking": {
     "display": "summarized",
     "type": "adaptive",
   },
-  "userAgent": "claude-cli/2.1.296 (external, cli)",
+  "userAgent": "claude-cli/2.1.354 (external, cli)",
 }
 `;
 
@@ -942,11 +2404,10 @@ exports[`anthropic wire-fact golden (gates model registry #1) claude-haiku-5-5 /
   "betas": [
     "oauth-2025-04-20",
     "interleaved-thinking-2025-05-14",
-    "thinking-token-count-2026-05-13",
     "context-management-2025-06-27",
     "prompt-caching-scope-2026-01-05",
-    "mid-conversation-system-2026-04-07",
     "claude-code-20250219",
+    "thinking-token-count-2026-05-13",
     "advanced-tool-use-2025-11-20",
     "effort-2025-11-24",
     "thinking-binding-controls-2026-08-01",
@@ -967,12 +2428,49 @@ exports[`anthropic wire-fact golden (gates model registry #1) claude-haiku-5-5 /
   "outputConfig": {
     "effort": "max",
   },
-  "runtimeVersion": "v26.3.0",
+  "runtimeVersion": "v26.12.1",
   "thinking": {
     "display": "summarized",
     "type": "adaptive",
   },
-  "userAgent": "claude-cli/2.1.296 (external, cli)",
+  "userAgent": "claude-cli/2.1.354 (external, cli)",
+}
+`;
+
+exports[`anthropic wire-fact golden (gates model registry #1) claude-opus-5-6 / non-agentic side query 1`] = `
+{
+  "betas": [
+    "claude-code-20250219",
+    "oauth-2025-04-20",
+    "interleaved-thinking-2025-05-14",
+    "context-management-2025-06-27",
+    "prompt-caching-scope-2026-01-05",
+    "thinking-token-count-2026-05-13",
+    "claude-code-side-query-2026-09-29",
+    "effort-2025-11-24",
+    "thinking-binding-controls-2026-08-01",
+  ],
+  "contextManagement": {
+    "edits": [
+      {
+        "keep": "all",
+        "type": "clear_thinking_20251015",
+      },
+    ],
+  },
+  "hasSystem": false,
+  "hasTools": true,
+  "maxTokens": 128000,
+  "model": "claude-opus-5-6",
+  "outputConfig": {
+    "effort": "medium",
+  },
+  "runtimeVersion": "v26.12.1",
+  "thinking": {
+    "display": "summarized",
+    "type": "adaptive",
+  },
+  "userAgent": "claude-cli/2.1.354 (external, cli)",
 }
 `;
 
@@ -982,10 +2480,10 @@ exports[`anthropic wire-fact golden (gates model registry #1) claude-opus-5-5 / 
     "claude-code-20250219",
     "oauth-2025-04-20",
     "interleaved-thinking-2025-05-14",
-    "thinking-token-count-2026-05-13",
     "context-management-2025-06-27",
     "prompt-caching-scope-2026-01-05",
-    "mid-conversation-system-2026-04-07",
+    "thinking-token-count-2026-05-13",
+    "claude-code-side-query-2026-09-29",
     "effort-2025-11-24",
     "thinking-binding-controls-2026-08-01",
   ],
@@ -1004,25 +2502,25 @@ exports[`anthropic wire-fact golden (gates model registry #1) claude-opus-5-5 / 
   "outputConfig": {
     "effort": "high",
   },
-  "runtimeVersion": "v26.3.0",
+  "runtimeVersion": "v26.12.1",
   "thinking": {
     "display": "summarized",
     "type": "adaptive",
   },
-  "userAgent": "claude-cli/2.1.296 (external, cli)",
+  "userAgent": "claude-cli/2.1.354 (external, cli)",
 }
 `;
 
-exports[`anthropic wire-fact golden (gates model registry #1) claude-fable-5-1 / non-agentic side query 1`] = `
+exports[`anthropic wire-fact golden (gates model registry #1) claude-opus-4-8 / non-agentic side query 1`] = `
 {
   "betas": [
     "claude-code-20250219",
     "oauth-2025-04-20",
     "interleaved-thinking-2025-05-14",
-    "thinking-token-count-2026-05-13",
     "context-management-2025-06-27",
     "prompt-caching-scope-2026-01-05",
-    "mid-conversation-system-2026-04-07",
+    "thinking-token-count-2026-05-13",
+    "claude-code-side-query-2026-09-29",
     "effort-2025-11-24",
     "thinking-binding-controls-2026-08-01",
   ],
@@ -1037,16 +2535,201 @@ exports[`anthropic wire-fact golden (gates model registry #1) claude-fable-5-1 /
   "hasSystem": false,
   "hasTools": true,
   "maxTokens": 64000,
-  "model": "claude-fable-5-1",
+  "model": "claude-opus-4-8",
   "outputConfig": {
     "effort": "high",
   },
-  "runtimeVersion": "v26.3.0",
+  "runtimeVersion": "v26.12.1",
   "thinking": {
     "display": "summarized",
     "type": "adaptive",
   },
-  "userAgent": "claude-cli/2.1.296 (external, cli)",
+  "userAgent": "claude-cli/2.1.354 (external, cli)",
+}
+`;
+
+exports[`anthropic wire-fact golden (gates model registry #1) claude-opus-4-7 / non-agentic side query 1`] = `
+{
+  "betas": [
+    "claude-code-20250219",
+    "oauth-2025-04-20",
+    "interleaved-thinking-2025-05-14",
+    "context-management-2025-06-27",
+    "prompt-caching-scope-2026-01-05",
+    "thinking-token-count-2026-05-13",
+    "claude-code-side-query-2026-09-29",
+    "effort-2025-11-24",
+    "thinking-binding-controls-2026-08-01",
+  ],
+  "contextManagement": {
+    "edits": [
+      {
+        "keep": "all",
+        "type": "clear_thinking_20251015",
+      },
+    ],
+  },
+  "hasSystem": false,
+  "hasTools": true,
+  "maxTokens": 64000,
+  "model": "claude-opus-4-7",
+  "outputConfig": {
+    "effort": "xhigh",
+  },
+  "runtimeVersion": "v26.12.1",
+  "thinking": {
+    "display": "summarized",
+    "type": "adaptive",
+  },
+  "userAgent": "claude-cli/2.1.354 (external, cli)",
+}
+`;
+
+exports[`anthropic wire-fact golden (gates model registry #1) claude-opus-4-6 / non-agentic side query 1`] = `
+{
+  "betas": [
+    "claude-code-20250219",
+    "oauth-2025-04-20",
+    "interleaved-thinking-2025-05-14",
+    "context-management-2025-06-27",
+    "prompt-caching-scope-2026-01-05",
+    "thinking-token-count-2026-05-13",
+    "claude-code-side-query-2026-09-29",
+    "effort-2025-11-24",
+    "thinking-binding-controls-2026-08-01",
+  ],
+  "contextManagement": {
+    "edits": [
+      {
+        "keep": "all",
+        "type": "clear_thinking_20251015",
+      },
+    ],
+  },
+  "hasSystem": false,
+  "hasTools": true,
+  "maxTokens": 64000,
+  "model": "claude-opus-4-6",
+  "outputConfig": {
+    "effort": "high",
+  },
+  "runtimeVersion": "v26.12.1",
+  "thinking": {
+    "display": "summarized",
+    "type": "adaptive",
+  },
+  "userAgent": "claude-cli/2.1.354 (external, cli)",
+}
+`;
+
+exports[`anthropic wire-fact golden (gates model registry #1) claude-fable-5-2 / non-agentic side query 1`] = `
+{
+  "betas": [
+    "claude-code-20250219",
+    "oauth-2025-04-20",
+    "interleaved-thinking-2025-05-14",
+    "context-management-2025-06-27",
+    "prompt-caching-scope-2026-01-05",
+    "thinking-token-count-2026-05-13",
+    "claude-code-side-query-2026-09-29",
+    "effort-2025-11-24",
+    "thinking-binding-controls-2026-08-01",
+  ],
+  "contextManagement": {
+    "edits": [
+      {
+        "keep": "all",
+        "type": "clear_thinking_20251015",
+      },
+    ],
+  },
+  "hasSystem": false,
+  "hasTools": true,
+  "maxTokens": 128000,
+  "model": "claude-fable-5-2",
+  "outputConfig": {
+    "effort": "medium",
+  },
+  "runtimeVersion": "v26.12.1",
+  "thinking": {
+    "display": "summarized",
+    "type": "adaptive",
+  },
+  "userAgent": "claude-cli/2.1.354 (external, cli)",
+}
+`;
+
+exports[`anthropic wire-fact golden (gates model registry #1) claude-mythos-5-2 / non-agentic side query 1`] = `
+{
+  "betas": [
+    "claude-code-20250219",
+    "oauth-2025-04-20",
+    "interleaved-thinking-2025-05-14",
+    "context-management-2025-06-27",
+    "prompt-caching-scope-2026-01-05",
+    "thinking-token-count-2026-05-13",
+    "claude-code-side-query-2026-09-29",
+    "effort-2025-11-24",
+    "thinking-binding-controls-2026-08-01",
+  ],
+  "contextManagement": {
+    "edits": [
+      {
+        "keep": "all",
+        "type": "clear_thinking_20251015",
+      },
+    ],
+  },
+  "hasSystem": false,
+  "hasTools": true,
+  "maxTokens": 128000,
+  "model": "claude-mythos-5-2",
+  "outputConfig": {
+    "effort": "medium",
+  },
+  "runtimeVersion": "v26.12.1",
+  "thinking": {
+    "display": "summarized",
+    "type": "adaptive",
+  },
+  "userAgent": "claude-cli/2.1.354 (external, cli)",
+}
+`;
+
+exports[`anthropic wire-fact golden (gates model registry #1) claude-sonnet-5-6 / non-agentic side query 1`] = `
+{
+  "betas": [
+    "claude-code-20250219",
+    "oauth-2025-04-20",
+    "interleaved-thinking-2025-05-14",
+    "context-management-2025-06-27",
+    "prompt-caching-scope-2026-01-05",
+    "thinking-token-count-2026-05-13",
+    "claude-code-side-query-2026-09-29",
+    "effort-2025-11-24",
+    "thinking-binding-controls-2026-08-01",
+  ],
+  "contextManagement": {
+    "edits": [
+      {
+        "keep": "all",
+        "type": "clear_thinking_20251015",
+      },
+    ],
+  },
+  "hasSystem": false,
+  "hasTools": true,
+  "maxTokens": 128000,
+  "model": "claude-sonnet-5-6",
+  "outputConfig": {
+    "effort": "high",
+  },
+  "runtimeVersion": "v26.12.1",
+  "thinking": {
+    "display": "summarized",
+    "type": "adaptive",
+  },
+  "userAgent": "claude-cli/2.1.354 (external, cli)",
 }
 `;
 
@@ -1056,10 +2739,10 @@ exports[`anthropic wire-fact golden (gates model registry #1) claude-sonnet-5-5 
     "claude-code-20250219",
     "oauth-2025-04-20",
     "interleaved-thinking-2025-05-14",
-    "thinking-token-count-2026-05-13",
     "context-management-2025-06-27",
     "prompt-caching-scope-2026-01-05",
-    "mid-conversation-system-2026-04-07",
+    "thinking-token-count-2026-05-13",
+    "claude-code-side-query-2026-09-29",
     "effort-2025-11-24",
     "thinking-binding-controls-2026-08-01",
   ],
@@ -1078,12 +2761,12 @@ exports[`anthropic wire-fact golden (gates model registry #1) claude-sonnet-5-5 
   "outputConfig": {
     "effort": "high",
   },
-  "runtimeVersion": "v26.3.0",
+  "runtimeVersion": "v26.12.1",
   "thinking": {
     "display": "summarized",
     "type": "adaptive",
   },
-  "userAgent": "claude-cli/2.1.296 (external, cli)",
+  "userAgent": "claude-cli/2.1.354 (external, cli)",
 }
 `;
 
@@ -1092,10 +2775,10 @@ exports[`anthropic wire-fact golden (gates model registry #1) claude-haiku-5-5 /
   "betas": [
     "oauth-2025-04-20",
     "interleaved-thinking-2025-05-14",
-    "thinking-token-count-2026-05-13",
     "context-management-2025-06-27",
     "prompt-caching-scope-2026-01-05",
-    "mid-conversation-system-2026-04-07",
+    "thinking-token-count-2026-05-13",
+    "claude-code-side-query-2026-09-29",
     "effort-2025-11-24",
     "thinking-binding-controls-2026-08-01",
   ],
@@ -1114,12 +2797,12 @@ exports[`anthropic wire-fact golden (gates model registry #1) claude-haiku-5-5 /
   "outputConfig": {
     "effort": "high",
   },
-  "runtimeVersion": "v26.3.0",
+  "runtimeVersion": "v26.12.1",
   "thinking": {
     "display": "summarized",
     "type": "adaptive",
   },
-  "userAgent": "claude-cli/2.1.296 (external, cli)",
+  "userAgent": "claude-cli/2.1.354 (external, cli)",
 }
 `;
 
@@ -1128,10 +2811,10 @@ exports[`anthropic wire-fact golden (gates model registry #1) haiku / title (non
   "betas": [
     "oauth-2025-04-20",
     "interleaved-thinking-2025-05-14",
-    "thinking-token-count-2026-05-13",
     "context-management-2025-06-27",
     "prompt-caching-scope-2026-01-05",
-    "mid-conversation-system-2026-04-07",
+    "thinking-token-count-2026-05-13",
+    "claude-code-side-query-2026-09-29",
     "effort-2025-11-24",
     "structured-outputs-2025-12-15",
   ],
@@ -1158,9 +2841,9 @@ exports[`anthropic wire-fact golden (gates model registry #1) haiku / title (non
       "type": "json_schema",
     },
   },
-  "runtimeVersion": "v26.3.0",
+  "runtimeVersion": "v26.12.1",
   "thinking": null,
-  "userAgent": "claude-cli/2.1.296 (external, cli)",
+  "userAgent": "claude-cli/2.1.354 (external, cli)",
 }
 `;
 
@@ -1169,10 +2852,9 @@ exports[`anthropic wire-fact golden (gates model registry #1) haiku / memory rec
   "betas": [
     "oauth-2025-04-20",
     "interleaved-thinking-2025-05-14",
-    "thinking-token-count-2026-05-13",
     "context-management-2025-06-27",
     "prompt-caching-scope-2026-01-05",
-    "mid-conversation-system-2026-04-07",
+    "thinking-token-count-2026-05-13",
     "structured-outputs-2025-12-15",
     "extended-cache-ttl-2025-04-11",
   ],
@@ -1201,9 +2883,9 @@ exports[`anthropic wire-fact golden (gates model registry #1) haiku / memory rec
       "type": "json_schema",
     },
   },
-  "runtimeVersion": "v26.3.0",
+  "runtimeVersion": "v26.12.1",
   "thinking": null,
-  "userAgent": "claude-cli/2.1.296 (external, cli)",
+  "userAgent": "claude-cli/2.1.354 (external, cli)",
 }
 `;
 
@@ -1214,10 +2896,9 @@ exports[`anthropic wire-fact golden (gates model registry #1) opus / sub-agent (
     "oauth-2025-04-20",
     "interleaved-thinking-2025-05-14",
     "redact-thinking-2026-02-12",
-    "thinking-token-count-2026-05-13",
     "context-management-2025-06-27",
     "prompt-caching-scope-2026-01-05",
-    "mid-conversation-system-2026-04-07",
+    "thinking-token-count-2026-05-13",
     "advanced-tool-use-2025-11-20",
     "effort-2025-11-24",
     "thinking-binding-controls-2026-08-01",
@@ -1237,11 +2918,11 @@ exports[`anthropic wire-fact golden (gates model registry #1) opus / sub-agent (
   "outputConfig": {
     "effort": "high",
   },
-  "runtimeVersion": "v26.3.0",
+  "runtimeVersion": "v26.12.1",
   "thinking": {
     "type": "adaptive",
   },
-  "userAgent": "claude-cli/2.1.296 (external, cli)",
+  "userAgent": "claude-cli/2.1.354 (external, cli)",
 }
 `;
 
@@ -1250,11 +2931,10 @@ exports[`anthropic wire-fact golden (gates model registry #1) haiku / nested age
   "betas": [
     "oauth-2025-04-20",
     "interleaved-thinking-2025-05-14",
-    "thinking-token-count-2026-05-13",
     "context-management-2025-06-27",
     "prompt-caching-scope-2026-01-05",
-    "mid-conversation-system-2026-04-07",
     "claude-code-20250219",
+    "thinking-token-count-2026-05-13",
     "advanced-tool-use-2025-11-20",
     "effort-2025-11-24",
     "thinking-binding-controls-2026-08-01",
@@ -1274,11 +2954,11 @@ exports[`anthropic wire-fact golden (gates model registry #1) haiku / nested age
   "outputConfig": {
     "effort": "high",
   },
-  "runtimeVersion": "v26.3.0",
+  "runtimeVersion": "v26.12.1",
   "thinking": {
     "display": "summarized",
     "type": "adaptive",
   },
-  "userAgent": "claude-cli/2.1.296 (external, cli)",
+  "userAgent": "claude-cli/2.1.354 (external, cli)",
 }
 `;

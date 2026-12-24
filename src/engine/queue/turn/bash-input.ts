@@ -1,4 +1,4 @@
-// `!` bash input mode: prompt-side prefix encoding, local shell execution, and
+// `!` bash input mode: prompt-side prefix encoding, the detached `!&` start, and
 // the wire shape of the follow-up model turn.
 //
 // A bash-mode submission travels as `!command` (the prefix is also the storage
@@ -10,14 +10,20 @@
 //   <bash-stdout>…</bash-stdout><bash-stderr>…</bash-stderr>
 //
 // stdout/stderr are XML-escaped on the wire; the command itself is not.
+//
+// A `!&` command, and a `!` command moved to the background or stopped by the
+// user, starts no turn: the same wrapped blocks join the conversation as meta
+// messages that the model reads on its next turn.
 
 import { escapeXml } from "@/engine/background/tasks/notification.ts";
+import { spawnUserDetachedShell } from "@/kernel/std/proc/process-groups/spawn.ts";
 import { shellCommand } from "@/kernel/std/proc/shell.ts";
 import { getTrackedCwd } from "@/kernel/std/state/cwd-state.ts";
-import { truncateBytesAnnotated } from "@/kernel/std/text/text.ts";
 import type { ContentBlock, ToolResultMeta } from "@/kernel/std/types/message.ts";
 
 export const BASH_MODE_PREFIX = "!";
+// After the mode prefix: the command keeps running when the session ends.
+export const DETACHED_COMMAND_MARK = "&";
 
 export type PromptInputMode = "prompt" | "bash";
 
@@ -41,41 +47,29 @@ export interface BashInputRun {
   exitCode: number;
 }
 
-const BASH_INPUT_TIMEOUT_MS = 120_000;
-const MAX_BASH_INPUT_OUTPUT_BYTES = 65_536;
+/** A `!&` command: the body of a bash-mode submission with the detach mark removed, or null. */
+export function detachedCommandOf(command: string): string | null {
+  if (!command.startsWith(DETACHED_COMMAND_MARK)) return null;
+  const body = command.slice(DETACHED_COMMAND_MARK.length).trim();
+  return body.length > 0 ? body : null;
+}
 
-// Run a bash-mode command through the user's shell, capturing stdout and
-// stderr separately. Never throws: spawn failures come back as stderr so the
-// wire turn (and the transcript echo) always have something to carry.
-export async function runBashInput(
-  command: string,
-  opts?: { cwd?: string; timeoutMs?: number },
-): Promise<BashInputRun> {
+export function commandFailureText(err: unknown): string {
+  return `Command failed: ${err instanceof Error ? err.message : String(err)}`;
+}
+
+// `!& <command>`: the user's explicit opt-out from session ownership. It is
+// started and left running; the session never waits on it or stops it.
+export function startDetachedCommand(command: string, cwd: string = getTrackedCwd()): BashInputRun {
   try {
-    const proc = Bun.spawn(shellCommand(command), {
-      cwd: opts?.cwd ?? getTrackedCwd(),
-      stdout: "pipe",
-      stderr: "pipe",
-      stdin: "ignore",
-    });
-    const timeoutId = setTimeout(() => proc.kill(), opts?.timeoutMs ?? BASH_INPUT_TIMEOUT_MS);
-    const [stdout, stderr] = await Promise.all([
-      new Response(proc.stdout).text(),
-      new Response(proc.stderr).text(),
-    ]);
-    const exitCode = await proc.exited;
-    clearTimeout(timeoutId);
+    const pid = spawnUserDetachedShell(command, (script) => shellCommand(script), cwd);
     return {
-      stdout: truncateBytesAnnotated(stdout, MAX_BASH_INPUT_OUTPUT_BYTES),
-      stderr: truncateBytesAnnotated(stderr, MAX_BASH_INPUT_OUTPUT_BYTES),
-      exitCode,
+      stdout: `Started in the background (pid ${pid}); it keeps running after this session ends.`,
+      stderr: "",
+      exitCode: 0,
     };
   } catch (err) {
-    return {
-      stdout: "",
-      stderr: `Command failed: ${err instanceof Error ? err.message : String(err)}`,
-      exitCode: 1,
-    };
+    return { stdout: "", stderr: commandFailureText(err), exitCode: 1 };
   }
 }
 

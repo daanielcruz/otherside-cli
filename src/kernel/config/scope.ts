@@ -1,19 +1,13 @@
-import {
-  existsSync,
-  mkdirSync,
-  readFileSync,
-  renameSync,
-  unlinkSync,
-  writeFileSync,
-} from "node:fs";
+import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { markInternalWrite } from "@/kernel/config/internal-writes.ts";
 import type { HookEvent } from "@/kernel/hooks/events.ts";
 import type { SettingsPermissionsBlock } from "@/kernel/permissions/types.ts";
 import { withFileLockSync } from "@/kernel/std/fs/file-lock.ts";
 import { configRoot } from "@/kernel/std/fs/paths.ts";
-import { chmodIfPosix } from "@/kernel/std/fs/secure-fs.ts";
+import { atomicWriteFileSync } from "@/kernel/std/fs/secure-fs.ts";
 import type { HookEntry } from "@/kernel/std/types/hook-entry.ts";
+import { isRecord } from "@/kernel/std/value-guards.ts";
 
 // SoT: scope precedence IS the scope enumeration; SettingScope derives from it.
 export const SCOPE_PRECEDENCE = ["user", "project", "local", "session", "policy"] as const;
@@ -79,7 +73,13 @@ export function writeProjectSettings(
   const path = projectSettingsPath(cwd, kind);
   mkdirSync(dirname(path), { recursive: true });
   withFileLockSync(path, () => {
-    const current = readJsonOrEmpty(path) as ProjectSettingsFile;
+    let current: unknown = {};
+    try {
+      if (existsSync(path)) current = JSON.parse(readFileSync(path, "utf8"));
+    } catch {
+      throw new Error(`Cannot modify invalid or unreadable settings file: ${path}`);
+    }
+    if (!isRecord(current)) throw new Error(`Invalid settings file: ${path} (expected object)`);
     mutator(current);
     atomicWriteProjectSettings(path, `${JSON.stringify(current, null, 2)}\n`);
   });
@@ -87,22 +87,21 @@ export function writeProjectSettings(
 }
 
 function atomicWriteProjectSettings(path: string, data: string): void {
-  const tmp = `${path}.tmp.${process.pid}`;
   markInternalWrite(path);
-  try {
-    writeFileSync(tmp, data, { mode: 0o600 });
-    chmodIfPosix(tmp, 0o600);
-    renameSync(tmp, path);
-  } catch (error) {
-    try {
-      unlinkSync(tmp);
-    } catch {}
-    throw error;
-  }
+  atomicWriteFileSync(path, data);
 }
 
 function ensureLocalGitignore(cwd: string, kind: "local" | "project"): void {
-  if (kind !== "local") return;
+  if (kind === "local") keepLocalSettingsOutOfGit(cwd);
+}
+
+/**
+ * The local settings file is kept out of every repository by a `.gitignore` inside the
+ * settings folder itself: it holds this machine's approvals, which can name the exact
+ * commands that ran, and is never meant to be committed. Written whatever the project's
+ * own ignore files say, and whether or not the folder is in a repository yet.
+ */
+export function keepLocalSettingsOutOfGit(cwd: string): void {
   const gitignorePath = join(cwd, PROJECT_SETTINGS_DIR, ".gitignore");
   const entry = LOCAL_SETTINGS_NAME;
   let content = "";
@@ -115,7 +114,7 @@ function ensureLocalGitignore(cwd: string, kind: "local" | "project"): void {
     content.length === 0 || content.endsWith("\n")
       ? `${content}${entry}\n`
       : `${content}\n${entry}\n`;
-  writeFileSync(gitignorePath, next);
+  atomicWriteFileSync(gitignorePath, next);
 }
 
 export type { SettingDescriptor } from "@/kernel/config/setting-descriptor.ts";

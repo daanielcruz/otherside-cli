@@ -1,19 +1,24 @@
-import { buildDynamicMcpAuthTools } from "@/kernel/mcp/auth/dynamic-tools.ts";
-import { dispatchMcp } from "@/kernel/mcp/client/dispatch.ts";
+import {
+  buildDynamicMcpAuthTools,
+  isMcpAuthToolName,
+  mcpAuthenticationCompleteResult,
+} from "@/kernel/mcp/auth/dynamic-tools.ts";
+import { runMcpToolCall } from "@/kernel/mcp/client/call-runner.ts";
+import { callMcpTool, dispatchMcp } from "@/kernel/mcp/client/dispatch.ts";
 import {
   type McpInstructionBlock,
   setMcpInstructionBlocks,
 } from "@/kernel/mcp/client/instructions.ts";
-import { marshalMcpContent } from "@/kernel/mcp/client/output/handler.ts";
 import {
   clientFor,
   clientForNamespace,
   dropClient,
   dropClientsForNamespace,
+  isSessionClientRedialing,
   keepOnlyClients,
   mcpServerStatuses,
+  openSessionClient,
 } from "@/kernel/mcp/client/registry.ts";
-import { notifyMcpServerUsed } from "@/kernel/mcp/client/use-listener.ts";
 import { loadEnabledMcpConfig, loadFlagMcpServers } from "@/kernel/mcp/config.ts";
 import { formatMcpToolLabel, type McpCallIdentity } from "@/kernel/mcp/protocol/tool-label.ts";
 import {
@@ -24,20 +29,9 @@ import {
   UnauthorizedError,
 } from "@/kernel/mcp/protocol/types.ts";
 import { parseWireToolName, wireToolName } from "@/kernel/mcp/protocol/wire-name.ts";
-import { isAbortError } from "@/kernel/std/stream/abort.ts";
 import type { ToolHandler, ToolRenderHooks } from "@/kernel/std/tool-contract.ts";
 import type { ToolCall, ToolResult } from "@/kernel/std/types/message.ts";
 import type { RequestContext } from "@/kernel/std/types/request.ts";
-
-export {
-  getMcpConnectionErrorCount,
-  isTerminalMcpError,
-  MAX_ERRORS_BEFORE_RECONNECT,
-  RETRY_BACKOFF_MS,
-  recordMcpConnectionError,
-  resetMcpConnectionErrors,
-  scheduleReconnect,
-} from "@/kernel/mcp/runtime/reconnect.ts";
 
 export interface McpRuntime {
   handlers: ToolHandler[];
@@ -55,6 +49,10 @@ export interface McpConnectivityReport {
   needsAuth: { server: string; error: string }[];
 }
 
+/**
+ * Where the MCP tools offered to the model are kept. Registering a name that is
+ * already there replaces it where it stands, so the order the model saw holds.
+ */
 export interface ToolRegistryPort {
   register: (handler: ToolHandler) => void;
   registerWithNamespace: (namespace: `mcp:${string}`, handler: ToolHandler) => void;
@@ -67,6 +65,7 @@ export function setMcpToolRegistry(port: ToolRegistryPort): void {
   toolRegistry = port;
 }
 
+/** The MCP tool names this module has published to the registry. */
 const registeredMcpToolNames = new Set<string>();
 
 export async function loadMcpToolHandlers(cwd: string = process.cwd()): Promise<ToolHandler[]> {
@@ -88,18 +87,84 @@ export async function loadMcpRuntime(cwd: string = process.cwd()): Promise<McpRu
 export async function buildMcpRuntime(
   servers: Record<string, McpServerConfig>,
 ): Promise<McpRuntime> {
+  await connectServers(servers);
+  return (await readOpenServers(servers)).runtime;
+}
+
+async function connectServers(servers: Record<string, McpServerConfig>): Promise<void> {
+  for (const serverName of Object.keys(servers).sort()) {
+    const serverCfg = servers[serverName];
+    // A server being dialed again announces its own outcome. Waiting on it here
+    // would hold back every other change to the catalog until it settles.
+    if (!serverCfg || isSessionClientRedialing(serverName, serverCfg)) continue;
+    try {
+      await clientFor(serverName, serverCfg);
+    } catch {
+      // The registry keeps why it did not connect; the runtime reads it from there.
+    }
+  }
+}
+
+/** What one server offers the model: its tools, and the instructions it gave. */
+interface ServerOffer {
+  handlers: ToolHandler[];
+  instructionText: string | null;
+}
+
+/** The catalog read from the connections, with what each server put into it. */
+interface CatalogReading {
+  runtime: McpRuntime;
+  offers: ReadonlyMap<string, ServerOffer>;
+}
+
+/**
+ * What each server offered at the last publication. A server that cannot be
+ * asked right now — being dialed again after a drop, or failing to list — goes
+ * on offering this, so its tools do not leave and come back with every hiccup.
+ */
+let publishedOffers: ReadonlyMap<string, ServerOffer> = new Map();
+
+/** A sign-in call can arrive after reconnecting replaced it with the server's tools. */
+export function resolveCompletedMcpAuthentication(call: ToolCall): ToolResult | null {
+  if (!isMcpAuthToolName(call.name)) return null;
+  for (const [serverName, offer] of publishedOffers) {
+    const matches =
+      call.name === wireToolName(serverName, "authenticate") ||
+      call.name === wireToolName(serverName, "complete_authentication");
+    if (!matches || mcpServerStatuses([serverName])[0]?.status !== "connected") continue;
+    return mcpAuthenticationCompleteResult(
+      call,
+      serverName,
+      offer.handlers.map((handler) => handler.schema.name),
+    );
+  }
+  return null;
+}
+
+/**
+ * The catalog the session's open connections offer right now. It never
+ * connects: a server with no open connection offers what it last offered while
+ * it is dialed again, and otherwise only its sign-in tools, and only when its
+ * last attempt was refused for want of authentication.
+ */
+async function readOpenServers(servers: Record<string, McpServerConfig>): Promise<CatalogReading> {
   const handlers: ToolHandler[] = [];
   const instructions: McpInstructionBlock[] = [];
   const needsAuth: Record<string, McpServerConfig> = {};
+  const offers = new Map<string, ServerOffer>();
   for (const serverName of Object.keys(servers).sort()) {
     const serverCfg = servers[serverName];
     if (!serverCfg) continue;
-    const collected = await collectServerHandlers(serverName, serverCfg);
-    if (collected.kind === "connected") {
-      if (collected.instructionText) {
-        instructions.push({ server: serverName, text: collected.instructionText });
-      }
-      for (const handler of collected.handlers) handlers.push(handler);
+    const collected = await collectOpenServer(
+      serverName,
+      serverCfg,
+      publishedOffers.get(serverName),
+    );
+    if (collected.kind === "offering") {
+      offers.set(serverName, collected.offer);
+      const { instructionText } = collected.offer;
+      if (instructionText) instructions.push({ server: serverName, text: instructionText });
+      for (const handler of collected.offer.handlers) handlers.push(handler);
       continue;
     }
     if (collected.kind === "needs-auth") needsAuth[serverName] = serverCfg;
@@ -107,7 +172,7 @@ export async function buildMcpRuntime(
   for (const handler of buildDynamicMcpAuthTools(needsAuth, refreshAuthenticatedMcpServer)) {
     handlers.push(handler);
   }
-  return { handlers, instructions };
+  return { runtime: { handlers, instructions }, offers };
 }
 
 export async function loadNamespacedMcpRuntime(options: {
@@ -126,7 +191,10 @@ export async function loadNamespacedMcpRuntime(options: {
       const instructionText = client.serverInstructions();
       const tools = await client.listTools();
       if (instructionText) instructions.push({ server: serverName, text: instructionText });
-      for (const tool of tools) handlers.push(makeClientBoundHandler({ serverName, tool, client }));
+      for (const tool of tools)
+        handlers.push(
+          makeClientBoundHandler({ serverName, tool, client, transportType: serverCfg.type }),
+        );
     } catch (error) {
       failures.push({
         server: serverName,
@@ -164,31 +232,37 @@ async function safeLoadConfig(cwd: string): Promise<McpJsonConfig> {
 }
 
 type CollectedServer =
-  | { kind: "connected"; handlers: ToolHandler[]; instructionText: string | null }
-  | { kind: "needs-auth"; error: string }
-  | { kind: "failed"; error: string };
+  | { kind: "offering"; offer: ServerOffer }
+  | { kind: "needs-auth" }
+  | { kind: "unavailable" };
 
-async function collectServerHandlers(
+async function collectOpenServer(
   serverName: string,
   serverCfg: McpServerConfig,
+  previous: ServerOffer | undefined,
 ): Promise<CollectedServer> {
+  const client = openSessionClient(serverName, serverCfg);
+  if (client === null) {
+    if (previous !== undefined && isSessionClientRedialing(serverName, serverCfg)) {
+      return { kind: "offering", offer: previous };
+    }
+    const status = mcpServerStatuses([serverName])[0]?.status;
+    return { kind: status === "needs-auth" ? "needs-auth" : "unavailable" };
+  }
   try {
-    const client = await clientFor(serverName, serverCfg);
-    const instructionText = client.serverInstructions();
     const tools = await client.listTools();
     return {
-      kind: "connected",
-      instructionText,
-      handlers: tools.map((tool) => makeHandler({ serverName, tool })),
+      kind: "offering",
+      offer: {
+        instructionText: client.serverInstructions(),
+        handlers: tools.map((tool) => makeHandler({ serverName, tool })),
+      },
     };
   } catch (error) {
-    if (error instanceof UnauthorizedError) {
-      return { kind: "needs-auth", error: error.message };
-    }
-    return {
-      kind: "failed",
-      error: error instanceof Error ? error.message : String(error),
-    };
+    // A listing that failed — for want of sign-in or otherwise — says nothing
+    // about what the server offers, so what it offered last still stands.
+    if (previous !== undefined) return { kind: "offering", offer: previous };
+    return { kind: error instanceof UnauthorizedError ? "needs-auth" : "unavailable" };
   }
 }
 
@@ -201,18 +275,67 @@ async function refreshAuthenticatedMcpServer(options: {
   await refreshMcpTools(options.cwd);
 }
 
-export async function refreshMcpTools(cwd: string = process.cwd()): Promise<void> {
-  const runtime = await loadMcpRuntime(cwd);
-  const cfg = await safeLoadConfig(cwd);
-  const activeServers = Object.entries(cfg.mcpServers)
-    .filter(([_, config]) => !!config)
-    .map(([name, config]) => ({ name, config: config! }));
-  await keepOnlyClients(activeServers);
+/**
+ * Reconciles the session's connections with the configuration — closing what
+ * is no longer configured, connecting every configured server — then publishes
+ * the tools they offer.
+ */
+export function refreshMcpTools(cwd: string = process.cwd()): Promise<void> {
+  return inCatalogOrder(async () => {
+    const { mcpServers } = await safeLoadConfig(cwd);
+    const activeServers = Object.entries(mcpServers)
+      .filter(([_, config]) => !!config)
+      .map(([name, config]) => ({ name, config: config! }));
+    await keepOnlyClients(activeServers);
+    await connectServers(mcpServers);
+    publishCatalog(await readOpenServers(mcpServers));
+  });
+}
 
+/**
+ * Publishes the tools the session's open connections offer now, without
+ * connecting anything. This is what a connection opening, ending, or reporting
+ * a changed tool list leads to, whichever path opened or ended it.
+ */
+export function syncMcpTools(cwd: string = process.cwd()): Promise<void> {
+  return inCatalogOrder(async () => {
+    const { mcpServers } = await safeLoadConfig(cwd);
+    publishCatalog(await readOpenServers(mcpServers));
+  });
+}
+
+let lastCatalogChange: Promise<void> = Promise.resolve();
+
+/**
+ * Catalog changes run one at a time in the order they were asked for, each from
+ * the connections as they stand when it runs, so an earlier one never
+ * publishes over a later one.
+ */
+function inCatalogOrder(change: () => Promise<void>): Promise<void> {
+  const run = lastCatalogChange.then(change);
+  lastCatalogChange = run.catch(() => {});
+  return run;
+}
+
+function publishCatalog(reading: CatalogReading): void {
+  publishedOffers = reading.offers;
+  publishMcpRuntime(reading.runtime);
+}
+
+/**
+ * Brings the registry to `runtime`. A tool that stays keeps its place and a new
+ * one joins at the end, so a change never reorders what the model was already
+ * offered; a tool no longer offered leaves.
+ */
+function publishMcpRuntime(runtime: McpRuntime): void {
   const reg = toolRegistry;
   if (!reg) return;
-  for (const name of registeredMcpToolNames) reg.unregister(name);
-  registeredMcpToolNames.clear();
+  const offered = new Set(runtime.handlers.map((handler) => handler.schema.name));
+  for (const name of registeredMcpToolNames) {
+    if (offered.has(name)) continue;
+    reg.unregister(name);
+    registeredMcpToolNames.delete(name);
+  }
   for (const handler of runtime.handlers) {
     const parsed = parseWireToolName(handler.schema.name);
     if (parsed) {
@@ -262,7 +385,9 @@ function makeHandler(options: { serverName: string; tool: McpToolInfo }): ToolHa
         toolName: call.name,
         args: call.input ?? {},
         persistCtx: { cwd: ctx.cwd, sessionId: ctx.sessionId },
+        ownerId: ctx.agentOwnerId,
         ...(ctx.abortSignal ? { signal: ctx.abortSignal } : {}),
+        ...(ctx.progressSink ? { progressSink: ctx.progressSink } : {}),
       });
     },
   };
@@ -272,8 +397,9 @@ function makeClientBoundHandler(options: {
   serverName: string;
   tool: McpToolInfo;
   client: McpClient;
+  transportType: string | undefined;
 }): ToolHandler {
-  const { serverName, tool, client } = options;
+  const { serverName, tool, client, transportType } = options;
   const name = wireToolName(serverName, tool.name);
   return {
     schema: {
@@ -284,35 +410,32 @@ function makeClientBoundHandler(options: {
     render: makeMcpRenderHooks(serverName, tool),
     isConcurrencySafe: tool.readOnlyHint === true,
     async run(call: ToolCall, ctx: RequestContext): Promise<ToolResult> {
-      try {
-        if (ctx.abortSignal?.aborted) {
-          return { tool_use_id: call.id, content: "Interrupted by user", is_error: true };
-        }
-        const result = await client.callTool(
-          tool.name,
-          call.input ?? {},
-          ctx.abortSignal ? { signal: ctx.abortSignal } : undefined,
-        );
-        notifyMcpServerUsed(serverName);
-        const { content, isError } = marshalMcpContent(result, {
-          cwd: ctx.cwd,
-          sessionId: ctx.sessionId,
-          serverName,
-          toolName: tool.name,
-          toolUseId: call.id,
-        });
-        if (isError) return { tool_use_id: call.id, content, is_error: true };
-        return { tool_use_id: call.id, content };
-      } catch (error) {
-        if (isAbortError(error) || ctx.abortSignal?.aborted) {
-          return { tool_use_id: call.id, content: "Interrupted by user", is_error: true };
-        }
-        return {
-          tool_use_id: call.id,
-          content: error instanceof Error ? error.message : String(error),
-          is_error: true,
-        };
+      if (ctx.abortSignal?.aborted) {
+        return { tool_use_id: call.id, content: "Interrupted by user", is_error: true };
       }
+      return runMcpToolCall({
+        serverName,
+        toolName: tool.name,
+        toolUseId: call.id,
+        transportType,
+        ownerId: ctx.agentOwnerId,
+        sessionId: ctx.sessionId,
+        cwd: ctx.cwd,
+        signal: ctx.abortSignal,
+        progressSink: ctx.progressSink,
+        start: (start) =>
+          callMcpTool(
+            {
+              client,
+              serverName,
+              toolName: tool.name,
+              args: call.input ?? {},
+              toolUseId: call.id,
+              persistCtx: { cwd: ctx.cwd, sessionId: ctx.sessionId },
+            },
+            start,
+          ),
+      });
     },
   };
 }

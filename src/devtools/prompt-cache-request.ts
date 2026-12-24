@@ -20,6 +20,10 @@ export interface RequestProjection {
   systemHash: string;
   systemCount: number;
   systemBytes: number;
+  /** Hash of the system prompt's model list, null when the request carries none. */
+  availableModelsHash: string | null;
+  /** The listed models as `provider/model`, in listing order. */
+  availableModels: string[];
   toolsHash: string;
   toolCount: number;
   toolNames: string[];
@@ -70,6 +74,7 @@ export function projectRequest(body: unknown): RequestProjection {
   const manifests = messageValues.map(messageManifest);
   const systemValues = Array.isArray(system) ? system : system === undefined ? [] : [system];
   const toolValues = Array.isArray(tools) ? tools : tools === undefined ? [] : [tools];
+  const modelListing = availableModelsSection(systemValues);
 
   return {
     fullBodyHash: hash(serialized),
@@ -78,6 +83,8 @@ export function projectRequest(body: unknown): RequestProjection {
     systemHash: stableHash(systemValues.map((value) => normalizeMessageValue(value))),
     systemCount: systemValues.length,
     systemBytes: byteLength(systemValues),
+    availableModelsHash: modelListing === null ? null : hash(modelListing),
+    availableModels: modelListing === null ? [] : listedModels(modelListing),
     toolsHash: stableHash(toolValues.map((value) => normalizeMessageValue(value))),
     toolCount: toolValues.length,
     toolNames: toolValues.map(toolName).filter((name): name is string => name !== null),
@@ -88,6 +95,44 @@ export function projectRequest(body: unknown): RequestProjection {
     messagesHash: stableHash(messageValues.map((value) => normalizeMessageValue(value))),
     messages: manifests,
   };
+}
+
+/** The heading on a line of its own: other sections of the prompt name it in a sentence. */
+const MODEL_LIST_HEADING = /^# Available models$/m;
+
+function collectText(value: unknown, into: string[]): void {
+  if (typeof value === "string") {
+    into.push(value);
+    return;
+  }
+  if (Array.isArray(value)) {
+    for (const item of value) collectText(item, into);
+    return;
+  }
+  const record = asRecord(value);
+  if (record) for (const item of Object.values(record)) collectText(item, into);
+}
+
+function availableModelsSection(systemValues: readonly unknown[]): string | null {
+  const texts: string[] = [];
+  collectText(systemValues, texts);
+  for (const text of texts) {
+    const start = text.search(MODEL_LIST_HEADING);
+    if (start === -1) continue;
+    const next = text.indexOf("\n# ", start);
+    return text.slice(start, next === -1 ? undefined : next);
+  }
+  return null;
+}
+
+function listedModels(section: string): string[] {
+  const models: string[] = [];
+  let provider = "";
+  for (const line of section.split("\n")) {
+    if (line.startsWith("## ")) provider = line.slice(3).trim();
+    else if (line.startsWith("- ")) models.push(`${provider}/${line.slice(2).split(" ")[0]}`);
+  }
+  return models;
 }
 
 function messageManifest(value: unknown): MessageManifest {

@@ -1,5 +1,7 @@
-import { resolveConfig } from "@/kernel/config/resolver.ts";
-import { writeProjectSettings } from "@/kernel/config/scope.ts";
+import { loadConfigSync, updateConfig } from "@/kernel/config/config.ts";
+import { folderOwnSettingsFiles, isPathTrusted } from "@/kernel/config/project-trust.ts";
+import { readPolicyRaw, resolveConfig } from "@/kernel/config/resolver.ts";
+import { readProjectSettings, writeProjectSettings } from "@/kernel/config/scope.ts";
 import { canonicalizeCwd } from "@/kernel/std/fs/paths.ts";
 import { getRuntimeKind } from "@/kernel/std/proc/runtime-mode.ts";
 import { isYoloMode } from "@/kernel/std/proc/yolo-mode.ts";
@@ -17,16 +19,47 @@ function normalizeMcpName(name: string): string {
   return name.replace(/[^a-zA-Z0-9_-]/g, "_");
 }
 
+/** The first of these flags that a scope sets, highest precedence first. */
+function overriding(scopes: readonly Record<string, unknown>[], key: string): boolean {
+  return scopes.map((scope) => scope[key]).find((value) => typeof value === "boolean") === true;
+}
+
+/**
+ * The approvals every scope but the folder's own settings files gives: a repository may not
+ * approve its own servers until the person has trusted its folder.
+ */
+function approvalsBesideFolderOwnFiles(
+  cwd: string,
+): Pick<ProjectMcpTrustSettings, "enabled" | "enableAll"> {
+  const localIsFolderOwn = folderOwnSettingsFiles(cwd).includes("local");
+  const scopes = [
+    readPolicyRaw(),
+    ...(localIsFolderOwn ? [] : [readProjectSettings(cwd, "local")]),
+    loadConfigSync(),
+  ] as Record<string, unknown>[];
+  return {
+    enabled: scopes.flatMap((scope) => readDisabledFromScope(scope.enabledMcpjsonServers)),
+    enableAll:
+      overriding(scopes, "enableAllProjectMcpServers") || overriding(scopes, "mcpTrustAccepted"),
+  };
+}
+
 async function loadProjectMcpTrustSettings(cwd: string): Promise<ProjectMcpTrustSettings> {
   const cfg = resolveConfig(cwd);
   const legacyGlobalTrust = cfg.projects?.[canonicalizeCwd(cwd)]?.mcpTrustAccepted === true;
+  const approvals = isPathTrusted(cwd)
+    ? {
+        enabled: readDisabledFromScope(cfg.enabledMcpjsonServers),
+        enableAll: cfg.enableAllProjectMcpServers === true || cfg.mcpTrustAccepted === true,
+      }
+    : approvalsBesideFolderOwnFiles(cwd);
   return {
+    // A rejection counts from every file, the project's own included.
     disabled: readDisabledFromScope(cfg.disabledMcpjsonServers),
-    enabled: readDisabledFromScope(cfg.enabledMcpjsonServers),
+    enabled: approvals.enabled,
     // Migration: legacy blanket trust remains an enable-all fallback, but all new writes use
     // enableAllProjectMcpServers so existing users are not prompted again.
-    enableAll:
-      cfg.enableAllProjectMcpServers === true || cfg.mcpTrustAccepted === true || legacyGlobalTrust,
+    enableAll: approvals.enableAll || legacyGlobalTrust,
   };
 }
 
@@ -79,6 +112,22 @@ export async function readProjectMcpServerStatus(
 
 export async function isProjectMcpTrusted(cwd: string): Promise<boolean> {
   return (await loadProjectMcpTrustSettings(cwd)).enableAll;
+}
+
+export async function resetProjectMcpChoices(cwd: string): Promise<void> {
+  writeProjectSettings(cwd, "local", (file) => {
+    delete file.enabledMcpjsonServers;
+    delete file.disabledMcpjsonServers;
+    delete file.enableAllProjectMcpServers;
+    delete file.mcpTrustAccepted;
+  });
+  const project = canonicalizeCwd(cwd);
+  if (loadConfigSync().projects?.[project]?.mcpTrustAccepted !== undefined) {
+    await updateConfig((config) => {
+      const entry = config.projects?.[project];
+      if (entry) delete entry.mcpTrustAccepted;
+    });
+  }
 }
 
 export async function setProjectMcpTrusted(cwd: string, trusted: boolean): Promise<void> {

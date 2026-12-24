@@ -81,7 +81,7 @@ function handler(onRun: () => void): ScopedToolHandler {
 function context(tool: ScopedToolHandler, name = "Fixture"): RequestContext {
   return {
     provider: "codex",
-    model: "gpt-5.6-luna",
+    model: "gpt-6-luna",
     effort: "medium",
     permissionMode: "yolo",
     sessionId: "raw-stream-replay-test",

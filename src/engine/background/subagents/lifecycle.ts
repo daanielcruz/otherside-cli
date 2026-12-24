@@ -1,5 +1,10 @@
 import { existsSync } from "node:fs";
-import { addressedMessageText, registerAgent } from "@/engine/agents/inbox.ts";
+import { agentMessageAddressing } from "@/engine/agents/agent-message-parties.ts";
+import {
+  addressedMessageText,
+  readAddressedMessageText,
+  registerAgent,
+} from "@/engine/agents/inbox.ts";
 import {
   cancelTaskTree,
   completeTaskForRun,
@@ -12,21 +17,22 @@ import {
   taskRunRef,
 } from "@/engine/background/tasks/background.ts";
 import * as bgControllers from "@/engine/background/tasks/background-controllers.ts";
+import { agentRunRoute } from "@/engine/background/tasks/progress.ts";
+import { decideLaunchOnFreshQuota } from "@/engine/model/facts/launch-quota.ts";
 import { emitQueue } from "@/engine/queue/emit.ts";
+import { restoreForkDiscoveredTools } from "@/engine/session/discovered-tools-restore.ts";
+import { isCompactionBoundary } from "@/engine/session/record/index.ts";
 import { loadSubagentTranscript } from "@/engine/session/transcript/subagent-transcript.ts";
 import { sessionRecordsToMessages } from "@/engine/session/transcript/to-messages.ts";
 import { clearReadStateForScope } from "@/engine/tools/builtins/read/state.ts";
 import { clearSessionHooks } from "@/kernel/hooks/session-registry.ts";
 import { isAbortError } from "@/kernel/std/stream/abort.ts";
+import type { AgentMessageAddressing } from "@/kernel/std/types/agent-message.ts";
 import type { ForkEvent } from "@/kernel/std/types/events.ts";
 import type { Message } from "@/kernel/std/types/message.ts";
 import type { RequestContext } from "@/kernel/std/types/request.ts";
 import { type ForkResumeProfile, profileFromDurableSpec } from "./durable-profile.ts";
-import {
-  isDurableForkStopped,
-  markDurableForkStopped,
-  readDurableForkSpec,
-} from "./fork/durable-spec.ts";
+import { readDurableForkSpec, recordDurableForkRoute } from "./fork/durable-spec.ts";
 import { runForkLoopExternal } from "./fork/loop.ts";
 import {
   askForkRouteApproval,
@@ -49,7 +55,6 @@ import { acquireResumedWorktreeLease } from "./worktree.ts";
 export type ForkMessageFailure =
   | "unknown_agent"
   | "not_resumable"
-  | "stopped_by_user"
   | "already_running"
   | "route_rejected"
   | "route_denied";
@@ -62,7 +67,7 @@ export type ForkMessageResult =
 
 type ForkProfileResolution =
   | { ok: true; profile: ForkResumeProfile }
-  | { ok: false; code: "unknown_agent" | "stopped_by_user"; reason: string };
+  | { ok: false; code: "unknown_agent"; reason: string };
 
 const profiles = new Map<string, ForkResumeProfile>();
 
@@ -126,17 +131,14 @@ export function registerRunningFork(
   profiles.set(forkId, profile);
   announceForkRegistration(forkId);
   const releaseInbox = registerAgent(forkId, (message) => {
-    // A fork whose stop already fired (user cancel) must not swallow the message
-    // on the fast path: reject it so the inbox reports the delivery failed and
-    // SendMessage falls through to the resume path, which returns the truthful
-    // stopped_by_user outcome instead of silently dropping the steer.
-    if (ctx.abortSignal?.aborted === true || getBackgroundTask(forkId)?.stoppedByUser === true) {
+    if (ctx.abortSignal?.aborted === true) {
       throw new Error(`agent ${forkId} is stopping and cannot accept messages`);
     }
     const text = addressedMessageText(message);
     queueAgentSteer(forkId, {
       text,
       blocks: [{ type: "text", text }],
+      agentMessage: agentMessageAddressing(message),
     });
   });
   return () => {
@@ -177,24 +179,10 @@ export async function resolveForkProfileForResume(
   if (resolved.ok) return resolved;
   const forkId = to;
   const task = getBackgroundTask(forkId);
-  if (task?.stoppedByUser === true) {
-    return {
-      ok: false,
-      code: "stopped_by_user",
-      reason: `Agent ${forkId} was halted by the user, so it will not resume. Consider its work cancelled, and start a new agent only when the user explicitly requests one.`,
-    };
-  }
   const cwd = requestCtx?.originalCwd ?? requestCtx?.cwd ?? task?.cwd;
   const sessionId = requestCtx?.sessionId ?? task?.sessionId;
   if (cwd === undefined || sessionId === undefined) return resolved;
   const ref = { cwd, sessionId, forkId };
-  if (isDurableForkStopped(ref)) {
-    return {
-      ok: false,
-      code: "stopped_by_user",
-      reason: `Agent ${to} was halted by the user, so it will not resume. Consider its work cancelled, and start a new agent only when the user explicitly requests one.`,
-    };
-  }
   const durable = await readDurableForkSpec(ref);
   if (durable === null || durable.forkId !== forkId) return resolved;
   const resumeCtx: RequestContext =
@@ -238,7 +226,10 @@ async function resolveResumeRoute(
   if (route === undefined) return { ok: true };
   const current = { provider: profile.ctx.provider, model: profile.ctx.model };
   const gateCtx = requestCtx ?? profile.ctx;
-  const classified = classifyForkRouteSwitch(route, current, gateCtx, profile.forkId);
+  const classified = await decideLaunchOnFreshQuota(
+    () => classifyForkRouteSwitch(route, current, gateCtx, profile.forkId),
+    gateCtx.abortSignal,
+  );
   if (classified.kind === "inherit") return { ok: true };
   if (classified.kind === "noop") return { ok: true, warning: classified.warning };
   if (classified.kind === "rejected") {
@@ -270,7 +261,25 @@ async function resolveResumeRoute(
     };
   }
   profile.ctx = withPinnedForkRoute(profile.ctx, classified.route);
+  await recordDurableForkRoute(
+    {
+      cwd: profile.ctx.originalCwd ?? profile.ctx.cwd,
+      sessionId: profile.ctx.sessionId,
+      forkId: profile.forkId,
+    },
+    { provider: profile.ctx.provider, model: profile.ctx.model, effort: profile.ctx.effort },
+  );
   return { ok: true };
+}
+
+/**
+ * Who sent a resume's prompt. The prompt is a message's addressed text, so its marks
+ * name the sender and what it answers; text with none came from no other conversation.
+ */
+function promptAddressing(prompt: string, forkId: string): AgentMessageAddressing | undefined {
+  const read = readAddressedMessageText(prompt);
+  if (read.from === undefined && read.replyTo === undefined) return undefined;
+  return agentMessageAddressing({ from: read.from, to: forkId, replyTo: read.replyTo });
 }
 
 export async function resumeForkWithMessage(
@@ -290,6 +299,7 @@ export async function resumeForkWithMessage(
     queueAgentSteer(profile.forkId, {
       text: prompt,
       blocks: [{ type: "text", text: prompt }],
+      agentMessage: promptAddressing(prompt, profile.forkId),
     });
     return {
       delivered: true,
@@ -300,13 +310,6 @@ export async function resumeForkWithMessage(
   }
 
   const latestTask = getBackgroundTask(profile.forkId) ?? profile.task;
-  if (latestTask?.stoppedByUser === true) {
-    return {
-      delivered: false,
-      code: "stopped_by_user",
-      reason: `Agent ${profile.forkId} was halted by the user, so it will not resume. Consider its work cancelled, and start a new agent only when the user explicitly requests one.`,
-    };
-  }
   if (!latestTask) {
     return {
       delivered: false,
@@ -328,13 +331,17 @@ export async function resumeForkWithMessage(
   // and is left for the resumed loop's drainer, which records it in that order.
   const steerIdsBeforePrompt = queuedSteerIds(profile.forkId);
   let history: Message[];
+  let compacted = false;
   try {
     const records = await loadSubagentTranscript({
       cwd: profile.ctx.originalCwd ?? profile.ctx.cwd,
       sessionId: profile.ctx.sessionId,
       forkId: profile.forkId,
     });
-    history = sessionRecordsToMessages(records);
+    compacted = records.some((r) => r.type === "compaction_mark" && isCompactionBoundary(r));
+    history = sessionRecordsToMessages(records, { readScope: null, taskOwnerId: null });
+    if (profile.spec.inheritParentTurn === true)
+      restoreForkDiscoveredTools(profile.forkId, records);
   } catch (error) {
     profile.state = "finished";
     return {
@@ -352,9 +359,10 @@ export async function resumeForkWithMessage(
     };
   }
 
+  const resumeRoute = agentRunRoute(profile.ctx);
   const reopened = getBackgroundTask(profile.forkId)
-    ? reopenTask(profile.forkId)
-    : restoreTaskForResume(latestTask);
+    ? reopenTask(profile.forkId, resumeRoute)
+    : restoreTaskForResume(latestTask, resumeRoute);
   if (!reopened) {
     profile.state = "finished";
     return {
@@ -380,6 +388,8 @@ export async function resumeForkWithMessage(
     history,
     steers: undrainedSteers.map((steer) => steer.message),
     prompt,
+    compacted,
+    inheritsParentTurn: profile.spec.inheritParentTurn === true,
   });
   // Record the steers before starting the run so they land ahead of the prompt
   // record the fork loop writes; the queue was just drained, so the resumed
@@ -396,6 +406,7 @@ export async function resumeForkWithMessage(
         text: steer.text,
         blocks: [{ type: "text", text: steer.text }],
         ...(steer.queueId !== undefined ? { queueId: steer.queueId } : {}),
+        agentMessage: steer.agentMessage,
       });
     }
     const reason = error instanceof Error ? error.message : String(error);
@@ -440,13 +451,6 @@ export async function resumeForkWithMessage(
     const stoppedTask = getBackgroundTask(resumedRun.taskId);
     profile.state = "finished";
     if (stoppedTask !== undefined) profile.task = stoppedTask;
-    if (stoppedTask?.stoppedByUser === true) {
-      return {
-        delivered: false,
-        code: "stopped_by_user",
-        reason: `Agent ${profile.forkId} was halted by the user, so it will not resume. Consider its work cancelled, and start a new agent only when the user explicitly requests one.`,
-      };
-    }
     return {
       delivered: false,
       code: "not_resumable",
@@ -472,6 +476,7 @@ export async function resumeForkWithMessage(
         prompt,
         initialMessages: messages,
         promptInlineImages: undefined,
+        promptAgentMessage: promptAddressing(prompt, profile.forkId),
       });
       completeTaskForRun(resumedRun, {
         content: result.output,
@@ -525,20 +530,6 @@ export async function resumeForkWithMessage(
 }
 
 subscribeCompletion((task) => {
-  const stoppedForkId =
-    task.stoppedByUser === true && task.kind === "agent" ? (task.forkId ?? task.id) : undefined;
-  if (stoppedForkId !== undefined && task.cwd !== undefined && task.sessionId !== undefined) {
-    // Best-effort cross-process marker: within this process the live task's
-    // stoppedByUser flag already refuses the resume, so a write failure has no
-    // caller to answer and nothing for the user to act on.
-    try {
-      markDurableForkStopped({
-        cwd: task.cwd,
-        sessionId: task.sessionId,
-        forkId: stoppedForkId,
-      });
-    } catch {}
-  }
   const profile = profiles.get(task.id);
   if (!profile) return;
   profile.task = task;

@@ -1,5 +1,6 @@
 import { open } from "node:fs/promises";
 import { isEnvTruthy } from "@/kernel/std/proc/env.ts";
+import { selectForeignChainLines } from "./conversation-chain.ts";
 import { findSessionPath } from "./paths.ts";
 import {
   hasCompactionSummary,
@@ -157,6 +158,10 @@ function normalizePreservedLines(lines: string[], scope: "boundary" | "full"): s
 }
 
 function plannedChainLinesFromLines(lines: string[]): ResumeChainLines {
+  // A foreign transcript links system rows and parallel results into its tree,
+  // which the foreign walk follows and this plan does not.
+  const foreign = selectForeignChainLines(lines);
+  if (foreign !== null) return resumeChainLinesFromMaterialized(foreign, foreign);
   const entries: PrecompactChainEntry[] = [];
   const metadata: TranscriptMetadataOffsets = { all: new Set() };
   let latestUuid: string | undefined;

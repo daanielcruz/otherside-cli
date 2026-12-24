@@ -13,6 +13,7 @@ import {
 import { appendRecord, nowIso, shrinkToolResultRecord } from "@/engine/session/index.ts";
 import type { AgentEvent } from "@/kernel/std/types/events.ts";
 import {
+  automaticCompactionAllowed,
   type CompactOrchestrationDeps,
   computeUsedContextTokens,
   findLastAssistantTs,
@@ -22,8 +23,7 @@ import {
 export async function* maybeMicroCompact(
   deps: CompactOrchestrationDeps,
 ): AsyncIterable<AgentEvent> {
-  if (deps.agentDeps.config.autoCompact === false) return;
-  if (process.env.DISABLE_COMPACT || process.env.DISABLE_AUTO_COMPACT) return;
+  if (!automaticCompactionAllowed(deps.agentDeps.config)) return;
   const state = deps.agentDeps.broker.read();
   const model = findModel({ provider: state.provider, model: state.model });
   if (!model) return;

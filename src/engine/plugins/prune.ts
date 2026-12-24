@@ -1,5 +1,13 @@
-import { existsSync, readdirSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
-import { dirname, join, resolve, sep } from "node:path";
+import {
+  existsSync,
+  lstatSync,
+  readdirSync,
+  rmSync,
+  statSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { configRoot } from "@/kernel/std/fs/paths.ts";
 import { getTrackedCwd } from "@/kernel/std/state/cwd-state.ts";
 import { canonicalProjectPath } from "./identity.ts";
@@ -29,9 +37,28 @@ import {
 export const ORPHANED_MARKER_FILENAME = ".orphaned_at";
 export const ORPHANED_PAYLOAD_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
 
-export function markPluginPayloadOrphaned(payloadDir: string): void {
-  if (!existsSync(payloadDir)) return;
+function isStrictChild(root: string, candidate: string): boolean {
+  const rel = relative(resolve(root), resolve(candidate));
+  return rel !== "" && rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
+}
+
+function isManagedPayloadPath(payloadDir: string, projectPath?: string): boolean {
+  const roots = [pluginCacheRoot(), join(configRoot(), "plugins", "installed")];
+  const resolvedProject = projectPath ?? canonicalProjectPath(getTrackedCwd());
+  if (resolvedProject !== undefined) {
+    roots.push(
+      join(resolvedProject, ".otherside", "plugins", "installed"),
+      join(resolvedProject, ".otherside", "plugins", "installed-local"),
+    );
+  }
+  return roots.some((root) => isStrictChild(root, payloadDir));
+}
+
+export function markPluginPayloadOrphaned(payloadDir: string, projectPath?: string): void {
+  if (!isManagedPayloadPath(payloadDir, projectPath)) return;
   try {
+    const info = lstatSync(payloadDir);
+    if (info.isSymbolicLink() || !info.isDirectory()) return;
     writeFileSync(join(payloadDir, ORPHANED_MARKER_FILENAME), `${Date.now()}`);
   } catch {
     // Best-effort: a payload we cannot stamp is picked up by a later sweep,
@@ -59,12 +86,12 @@ export function markRemovedInstallationPayloads(removed: PluginInstallation): vo
   const installPath = resolve(removed.installPath);
   const cachePath = resolve(removed.cachePath);
   if (!remaining.some((entry) => resolve(entry.installPath) === installPath)) {
-    markPluginPayloadOrphaned(installPath);
+    markPluginPayloadOrphaned(installPath, removed.projectPath);
   }
   const cacheReferenced = remaining.some(
     (entry) => resolve(entry.cachePath) === cachePath || resolve(entry.installPath) === cachePath,
   );
-  if (!cacheReferenced) markPluginPayloadOrphaned(cachePath);
+  if (!cacheReferenced) markPluginPayloadOrphaned(cachePath, removed.projectPath);
 }
 
 /**
@@ -110,8 +137,10 @@ export function sweepOrphanedPluginPayloads(options?: PluginPayloadSweepOptions)
     return;
   }
   const now = Date.now();
-  for (const root of payloadRoots(options?.cwd ?? getTrackedCwd())) {
-    sweepRoot(root, referenced, now);
+  const sweepCwd = options?.cwd ?? getTrackedCwd();
+  const projectPath = canonicalProjectPath(sweepCwd);
+  for (const root of payloadRoots(sweepCwd)) {
+    sweepRoot(root, referenced, now, projectPath);
   }
 }
 
@@ -138,14 +167,19 @@ function payloadRoots(cwd: string): PayloadRoot[] {
   return roots;
 }
 
-function sweepRoot(root: PayloadRoot, referenced: ReadonlySet<string>, now: number): void {
+function sweepRoot(
+  root: PayloadRoot,
+  referenced: ReadonlySet<string>,
+  now: number,
+  projectPath: string | undefined,
+): void {
   if (!existsSync(root.path)) return;
   for (const versionDir of directoriesAtDepth(root.path, root.versionDepth)) {
     if (referenced.has(versionDir)) {
       removeOrphanMarker(versionDir);
       continue;
     }
-    processUnreferencedPayload(versionDir, now);
+    processUnreferencedPayload(versionDir, now, projectPath);
     removeEmptyParentsUpTo(versionDir, root.path);
   }
 }
@@ -176,13 +210,17 @@ function removeOrphanMarker(payloadDir: string): void {
   } catch {}
 }
 
-function processUnreferencedPayload(payloadDir: string, now: number): void {
+function processUnreferencedPayload(
+  payloadDir: string,
+  now: number,
+  projectPath: string | undefined,
+): void {
   const marker = join(payloadDir, ORPHANED_MARKER_FILENAME);
   let markedAtMs: number;
   try {
     markedAtMs = statSync(marker).mtimeMs;
   } catch {
-    markPluginPayloadOrphaned(payloadDir);
+    markPluginPayloadOrphaned(payloadDir, projectPath);
     return;
   }
   if (now - markedAtMs <= ORPHANED_PAYLOAD_RETENTION_MS) return;

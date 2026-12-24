@@ -12,11 +12,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-14, windows-latest]
+        os: [ubuntu-latest, macos-26, windows-latest]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 20
+    timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Setup Bun
         uses: oven-sh/setup-bun@v2
@@ -24,11 +24,17 @@ jobs:
           bun-version: canary
 
       - name: Cache dependencies
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ~/.bun/install/cache
           key: ${{ runner.os }}-bun-v2-${{ hashFiles('bun.lock') }}
           restore-keys: ${{ runner.os }}-bun-v2-
+
+      - name: Setup Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: native/tls-relay/go.mod
+          cache: false
 
       - name: Install dependencies
         run: bun install --frozen-lockfile
@@ -44,9 +50,22 @@ jobs:
         timeout-minutes: 2
         run: bun run scripts/verify-windows-paths.ts
 
+      # The runner hands out its temporary folder by its 8.3 name, which the step above covers.
+      # The tests compare paths, so they get the same folder by its full name.
+      - name: Name the temporary folder in full
+        if: runner.os == 'Windows'
+        run: |
+          $full = Join-Path $env:USERPROFILE "AppData\Local\Temp"
+          if (-not (Test-Path $full)) { throw "No temporary folder at $full" }
+          "TEMP=$full", "TMP=$full" | Add-Content $env:GITHUB_ENV
+
+      # The tests use the relay; compiled among them, it takes the processors they are timed on.
+      - name: Build TLS relay
+        run: bun run scripts/build-native-tls-relay.ts
+
       - name: Test
-        timeout-minutes: 10
-        run: bun test
+        timeout-minutes: 25
+        run: bun run test --timeout 60000
 
       - name: Install Windows Rust target
         if: runner.os == 'Windows'
@@ -57,10 +76,9 @@ jobs:
         shell: bash
         run: bun run build:win
 
-      - name: Verify Windows audio addon
+      - name: Verify Windows audio addon and audio process
         if: runner.os == 'Windows'
-        run: |
-          bun -e 'const addon = require("./src/engine/voice/native/audio-capture.node"); if (typeof addon.startCapture !== "function" || typeof addon.stopCapture !== "function") process.exit(1);'
+        run: bun run scripts/verify-native-audio.ts
 
       - name: Verify Windows binary boots
         if: runner.os == 'Windows'
@@ -71,9 +89,9 @@ jobs:
           if (($actual -join "`n").Trim() -ne $expected) { throw "Unexpected binary version: $actual" }
 
   build:
-    runs-on: macos-14
+    runs-on: macos-26
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Setup Bun
         uses: oven-sh/setup-bun@v2
@@ -81,11 +99,17 @@ jobs:
           bun-version: canary
 
       - name: Cache dependencies
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ~/.bun/install/cache
           key: ${{ runner.os }}-bun-v2-${{ hashFiles('bun.lock') }}
           restore-keys: ${{ runner.os }}-bun-v2-
+
+      - name: Setup Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: native/tls-relay/go.mod
+          cache: false
 
       - name: Install dependencies
         run: bun install --frozen-lockfile

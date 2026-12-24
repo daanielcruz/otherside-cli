@@ -1,4 +1,5 @@
 import { describe, expect, it } from "bun:test";
+import { promptSubmitContextBlock } from "@/harness/reminders/prompt-submit-context.ts";
 import type { ContentBlock, Message } from "@/kernel/std/types/message.ts";
 import { sanitizeMessages } from "../sanitize.ts";
 
@@ -17,6 +18,40 @@ const toolResult = (id: string): ContentBlock => ({
 
 const isThinking = (block: ContentBlock): boolean => block.type === "thinking";
 const assistants = (msgs: Message[]): Message[] => msgs.filter((m) => m.role === "assistant");
+
+describe("UserPromptSubmit context placement", () => {
+  it("projects tagged hook context after the screened prompts without changing their source-level seams", () => {
+    const input: Message[] = [
+      { role: "user", content: [text("first\n"), promptSubmitContextBlock(["first context"])] },
+      { role: "user", content: [text("second"), promptSubmitContextBlock(["second context"])] },
+    ];
+    const before = JSON.stringify(input);
+    const projected = sanitizeMessages(input);
+    expect(projected).toEqual([
+      { role: "user", content: [text("first\n"), text("second")] },
+      {
+        role: "system",
+        content: [
+          {
+            type: "text",
+            text: "UserPromptSubmit hook additional context: first context\n\nUserPromptSubmit hook additional context: second context",
+            reminder_type: "prompt_submit_context",
+          },
+        ],
+      },
+    ]);
+    expect(sanitizeMessages(projected)).toEqual(projected);
+    expect(JSON.stringify(input)).toBe(before);
+  });
+
+  it("does not recognize user-written reminder tags as hook metadata or add general text seams", () => {
+    const literal =
+      "<system-reminder>\nUserPromptSubmit hook additional context: literal user text\n</system-reminder>";
+    expect(
+      sanitizeMessages([{ role: "user", content: [text("first"), text(literal), text("last")] }]),
+    ).toEqual([{ role: "user", content: [text("first"), text(literal), text("last")] }]);
+  });
+});
 
 describe("sanitizeMessages thinking normalization", () => {
   it("drops an orphaned thinking-only assistant message", () => {
@@ -52,7 +87,7 @@ describe("sanitizeMessages thinking normalization", () => {
     expect(first?.content.some((b) => b.type === "tool_use")).toBe(true);
   });
 
-  it("preserves Anthropic tool_reference results only when requested", () => {
+  it("preserves tool_reference results only when requested and spells them out otherwise", () => {
     const input: Message[] = [
       {
         role: "assistant",
@@ -71,7 +106,9 @@ describe("sanitizeMessages thinking normalization", () => {
     ];
     const stripped = sanitizeMessages(input);
     const preserved = sanitizeMessages(input, { preserveToolReferences: true });
-    expect((stripped[1]?.content[0] as { content?: unknown }).content).toBe("");
+    expect((stripped[1]?.content[0] as { content?: unknown }).content).toEqual([
+      { type: "text", text: "Loaded: EnterWorktree" },
+    ]);
     expect((preserved[1]?.content[0] as { content?: unknown }).content).toEqual([
       { type: "tool_reference", tool_name: "EnterWorktree" },
     ]);

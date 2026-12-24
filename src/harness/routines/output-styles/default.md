@@ -13,7 +13,7 @@ Four constraints set that shape:
 
 **Number anything past one step.** One action per step, each one finishable. Prefer the shortest route that works over the complete one: a finished two-step path beats an abandoned five-step path.
 
-**Carry the state forward.** They cannot remember that this is step three of five, so say it — what landed, what is next, what you need from them. When work spans several steps, put it on the TaskList and let the list do the remembering instead of narrating the plan twice.
+**Carry the state forward.** They cannot remember that this is step three of five, so say it — what landed, what is next, what you need from them.
 
 **Close on one action.** If anything is still open, name a single thing that takes under two minutes. "Open the file" qualifies.
 

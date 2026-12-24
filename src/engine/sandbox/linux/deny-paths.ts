@@ -10,13 +10,13 @@ const DEFAULT_MAX_DEPTH = 3;
 const SKIP_DIR_NAMES = new Set(["node_modules", ".cache", "dist", "build", "out", "target"]);
 
 export interface DenyPathsOptions {
-  cwd?: string;
+  cwd: string;
   maxDepth?: number;
   allowGitConfig?: boolean;
 }
 
-export function linuxGetMandatoryDenyPaths(options: DenyPathsOptions = {}): string[] {
-  const cwd = options.cwd ?? process.cwd();
+export function linuxGetMandatoryDenyPaths(options: DenyPathsOptions): string[] {
+  const { cwd } = options;
   const maxDepth = options.maxDepth ?? DEFAULT_MAX_DEPTH;
   const allowGitConfig = options.allowGitConfig === true;
   const dangerousDirs = listProtectedDirectories();

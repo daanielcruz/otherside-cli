@@ -19,6 +19,7 @@ import {
   type PermissionResolutionDeps,
   resolvePermission,
 } from "@/engine/queue/runtime/permission-resolution.ts";
+import { registerAllBuiltins } from "@/engine/tools/register-builtins.ts";
 import { clear as clearPermissionQueue } from "@/kernel/channels/permission.ts";
 import { saveRules } from "@/kernel/permissions/persist.ts";
 import type { PermissionRule } from "@/kernel/permissions/types.ts";
@@ -28,6 +29,8 @@ import {
   serializeDurableForkSpec,
   writeDurableForkSpec,
 } from "../durable-spec.ts";
+
+registerAllBuiltins();
 
 afterEach(() => {
   clearInboxes();
@@ -242,7 +245,7 @@ describe("durable fork resume", () => {
     }
   });
 
-  test("keeps a user stop across a restart without rebuilding the profile", async () => {
+  test("allows resuming a user-stopped agent after a restart by rebuilding from its durable spec", async () => {
     const cwd = mkdtempSync(join(tmpdir(), "otherside-durable-stopped-resume-"));
     const providerId = "durable-stopped-resume-test" as RequestContext["provider"];
     const sessionId = "durable-stopped-resume-session";
@@ -266,19 +269,19 @@ describe("durable fork resume", () => {
       originalCwd: cwd,
       sessionId,
     };
-    const release = registerRunningFork(
-      forkId,
-      agentName,
-      {
-        ctx,
-        name: agentName,
-        body: "",
-        allowSet: null,
-        prompt: "Original directive.",
-        inheritParentTurn: true,
-      },
+    const spec = {
       ctx,
+      name: agentName,
+      body: "",
+      allowSet: null,
+      prompt: "Original directive.",
+      inheritParentTurn: true,
+    };
+    await writeDurableForkSpec(
+      { cwd, sessionId, forkId },
+      serializeDurableForkSpec(spec, forkId, ctx),
     );
+    const release = registerRunningFork(forkId, agentName, spec, ctx);
     completeTask(task.id, {
       content: "Stopped by user",
       isError: false,
@@ -291,7 +294,9 @@ describe("durable fork resume", () => {
     clearBackgroundTasks();
 
     const resolved = await resolveForkProfileForResume(forkId, ctx);
-    expect(resolved).toMatchObject({ ok: false, code: "stopped_by_user" });
-    expect(resolved).not.toHaveProperty("profile");
+    expect(resolved.ok).toBe(true);
+    if (resolved.ok) {
+      expect(resolved.profile.forkId).toBe(forkId);
+    }
   });
 });

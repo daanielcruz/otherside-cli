@@ -1,16 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
-import {
-  existsSync,
-  mkdirSync,
-  mkdtempSync,
-  readFileSync,
-  rmSync,
-  statSync,
-  writeFileSync,
-} from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { create, get } from "@/engine/background/tasks/index.ts";
 import { readSetContains, readSetInsert } from "@/engine/tools/builtins/read/state.ts";
 import { getAssembledTurn, setAssembledTurn } from "@/engine/translator/assembled.ts";
 import type { ComposedHarness } from "@/harness/composer/injections.ts";
@@ -20,7 +11,8 @@ import {
   setMcpClientSpawnerForTests,
 } from "@/kernel/mcp/client/registry.ts";
 import type { McpClient, McpResourceInfo, McpToolInfo } from "@/kernel/mcp/protocol/types.ts";
-import { finalizeSession, hasSessionTranscript } from "../finalize.ts";
+import { removeScratch } from "@/kernel/std/testing/remove-scratch.ts";
+import { finalizeSession } from "../finalize.ts";
 import { sessionPathForCwd } from "../paths.ts";
 import { Session } from "../record/index.ts";
 
@@ -31,6 +23,7 @@ const EMPTY_HARNESS: ComposedHarness = {
   userPrepend: [],
   midSystemPromotion: "off",
 };
+const FIXTURE_ROUTE = { provider: "anthropic", model: "claude-opus-5-5" } as const;
 
 class FakeMcpClient implements McpClient {
   private closed = false;
@@ -99,20 +92,10 @@ afterEach(async () => {
   } else {
     process.env.OTHERSIDE_CONFIG_DIR = savedConfigDir;
   }
-  rmSync(base, { recursive: true, force: true });
+  removeScratch(base);
 });
 
 describe("finalizeSession", () => {
-  it("recognizes a recorded transcript without in-memory messages", () => {
-    const s = new Session("recorded-session", base);
-    const path = sessionPathForCwd(s.storageCwd, s.id);
-    mkdirSync(dirname(path), { recursive: true });
-    writeFileSync(path, '{"type":"session_meta"}\n', "utf8");
-
-    expect(s.records).toEqual([]);
-    expect(hasSessionTranscript(s)).toBe(true);
-  });
-
   it("flushes pendingMeta if session is non-empty and has message records", async () => {
     const s = new Session("session-1", base);
     s.pushRecord({
@@ -267,45 +250,30 @@ describe("finalizeSession", () => {
     });
 
     readSetInsert("session-5", "test-file.txt", "content");
-    setAssembledTurn("session-5", { harness: EMPTY_HARNESS, tools: [] });
-    create({ subject: "task 1", description: "desc" }, "session-5");
+    setAssembledTurn("session-5", { harness: EMPTY_HARNESS, tools: [], route: FIXTURE_ROUTE });
 
     expect(readSetContains("session-5", "test-file.txt")).toBe(true);
     expect(getAssembledTurn("session-5")).toBeDefined();
-    expect(get("1", "session-5")).toBeDefined();
-    const taskDir = join(base, "config", "tasks", "session-5");
-    expect(existsSync(taskDir)).toBe(true);
 
     await finalizeSession(s);
 
     expect(readSetContains("session-5", "test-file.txt")).toBe(false);
     expect(getAssembledTurn("session-5")).toBeUndefined();
-    // The task list survives session end on disk (age-based retention and the
-    // all-complete reset own its cleanup); a later read re-hydrates it, which
-    // is what lets a resumed session show its tasks again.
-    expect(existsSync(taskDir)).toBe(true);
-    expect(get("1", "session-5")).toBeDefined();
   });
 
   it("cleans up heap maps even for empty session finalization", async () => {
     const s = new Session("session-6", base);
 
     readSetInsert("session-6", "test-file.txt", "content");
-    setAssembledTurn("session-6", { harness: EMPTY_HARNESS, tools: [] });
-    create({ subject: "task 1", description: "desc" }, "session-6");
+    setAssembledTurn("session-6", { harness: EMPTY_HARNESS, tools: [], route: FIXTURE_ROUTE });
 
     expect(readSetContains("session-6", "test-file.txt")).toBe(true);
     expect(getAssembledTurn("session-6")).toBeDefined();
-    expect(get("1", "session-6")).toBeDefined();
-    const taskDir = join(base, "config", "tasks", "session-6");
-    expect(existsSync(taskDir)).toBe(true);
 
     await finalizeSession(s);
 
     expect(readSetContains("session-6", "test-file.txt")).toBe(false);
     expect(getAssembledTurn("session-6")).toBeUndefined();
-    expect(existsSync(taskDir)).toBe(true);
-    expect(get("1", "session-6")).toBeDefined();
   });
 
   it("closes cached MCP clients on session finalization", async () => {

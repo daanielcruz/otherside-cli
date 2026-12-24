@@ -35,7 +35,7 @@ afterAll(() => {
 });
 
 import type { TranscriptEntry } from "@/engine/session/record/types.ts";
-import { makeMacrotaskBatch } from "@/kernel/std/perf/macrotask-batch.ts";
+import { makeTuiObserverDeps } from "../turn/__tests__/tui-observer-deps.ts";
 import type { TurnEvent } from "../turn/observer.ts";
 import { createStreamCommitter, type StreamCommitterDeps } from "../turn/stream-committer.ts";
 import { makeTuiTurnObserver, type TuiTurnObserverDeps } from "../turn/tui-observer.ts";
@@ -44,7 +44,7 @@ function makeCommitter(overrides: Partial<StreamCommitterDeps> = {}) {
   const deps = {
     startId: "m1",
     session: { messages: [] } as never,
-    turnState: { provider: "anthropic", model: "test-model" } as never,
+    producingRoute: () => ({ provider: "anthropic", model: "test-model" }),
     setStreamingText: () => {},
     setStreamingThinking: () => {},
     setStreamingCommittedLen: () => {},
@@ -61,48 +61,12 @@ function makeObserver(overrides: Partial<TuiTurnObserverDeps> = {}) {
   // The broker is the LIVE provider source (mid-turn switches update it); the
   // default follows whatever turnState the test supplies, and a test may pass
   // its own `broker` override to diverge the two on purpose.
-  const deps = {
-    startId: "m1",
+  const identity = {
     session: { id: "s1", cwd: "/tmp", eventSeq: 1, messages: [] } as never,
     broker: { read: () => (overrides.turnState ?? turnState) as never } as never,
     turnState,
-    recordProviderUsage: () => {},
-    mergeContextUsageSnapshot: (previous) => previous,
-    setStreamingText: () => {},
-    setStreamingThinking: () => {},
-    setStreamingCommittedLen: () => {},
-    setStreamingId: () => {},
-    setTranscript: () => {},
-    transcriptBatch: makeMacrotaskBatch(),
-    setProgressInputTokens: () => {},
-    setProgressStartedAt: () => {},
-    setTasksExpanded: () => {},
-    setCodexUsage: () => {},
-    setMainTokenTotals: () => {},
-    setMainLastContext: () => {},
-    setContextWarningSuppressed: () => {},
-    setAgentNested: () => {},
-    setAgentBackgrounded: () => {},
-    agentModelByCallIdRef: { current: new Map() },
-    activeToolsRef: { current: 0 },
-    forkActionRef: { current: new Map() },
-    currentAgentCallIdRef: { current: null },
-    forkToCallIdRef: { current: new Map() },
-    turnHadVisibleOutputRef: { current: false },
-    turnSeedRef: { current: 1 },
-    endThinkingStatus: () => {},
-    beginThinkingStatus: () => {},
-    handleQuotaExhausted: () => {},
-    showErrorPanel: () => {},
-    agentBlockText: () => "",
-    askAnswerEntry: () => null,
-    silentToolNames: new Set<string>(),
-    dispatch: () => {},
-    setLiveOutputTokens: () => {},
-    emitPushEvent: () => {},
-    ...overrides,
-  } satisfies TuiTurnObserverDeps;
-  return makeTuiTurnObserver(deps);
+  };
+  return makeTuiTurnObserver(makeTuiObserverDeps(identity, overrides));
 }
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -408,13 +372,47 @@ describe("tui observer headline dispatch", () => {
     const handle = makeObserver({
       dispatch: (action) => dispatched.push(action as { type: string; verb?: string }),
       // headline promotion is provider-gated (featureFlags.reasoningHeadlines)
-      turnState: { provider: "codex", model: "gpt-5.6-terra" } as never,
+      turnState: { provider: "codex", model: "gpt-6.1-terra" } as never,
     });
 
     handle.observer.thinking_delta?.({ kind: "thinking_delta", text: "**Reading the code**" });
     handle.observer.thinking_delta?.({ kind: "thinking_delta", text: "\n\nlooking closer" });
 
     expect(dispatched).toContainEqual({ type: "view/setTurnVerb", verb: "Reading the code" });
+  });
+});
+
+describe("tui observer record routes", () => {
+  it("labels each round's records with the route that produced it after a model switch mid-turn", async () => {
+    appendedRecords.length = 0;
+    const handle = makeObserver({
+      turnState: { provider: "xai", model: "grok-4.7" } as never,
+    });
+    const { observer } = handle;
+    await observer.message_start?.({ kind: "message_start", provider: "xai", model: "grok-4.7" });
+    observer.text_delta?.({ kind: "text_delta", text: "before the switch" });
+    await observer.turn_end?.({ kind: "turn_end", turn: 0, stopReason: "stop" });
+    await observer.message_start?.({
+      kind: "message_start",
+      provider: "codex",
+      model: "gpt-6.2-sol",
+    });
+    observer.text_delta?.({ kind: "text_delta", text: "after the switch" });
+    await observer.tool_dispatch_start?.({
+      kind: "tool_dispatch_start",
+      id: "call_1",
+      name: "Read",
+      input: {},
+    });
+    const routes = appendedRecords.map((record) => {
+      const { type, provider, model } = record as { type: string; provider: string; model: string };
+      return { type, provider, model };
+    });
+    expect(routes).toEqual([
+      { type: "assistant_message", provider: "xai", model: "grok-4.7" },
+      { type: "assistant_message", provider: "codex", model: "gpt-6.2-sol" },
+      { type: "tool_call", provider: "codex", model: "gpt-6.2-sol" },
+    ]);
   });
 });
 
@@ -643,5 +641,54 @@ describe("compact outcome and the context readings", () => {
     expect(totals.length).toBe(1);
     expect(totals[0]).toMatchObject({ inputTokens: 0, outputTokens: 0 });
     expect(contexts.length).toBe(1);
+  });
+
+  it("does not assign a phase to text with an unrelated or unknown item identity", async () => {
+    const handle = makeObserver();
+    await handle.observer.text_delta?.({ kind: "text_delta", text: "Uncorrelated text." });
+    await handle.observer.text_phase?.({
+      kind: "text_phase",
+      itemId: "other-item",
+      phase: "final_answer",
+    });
+    expect(handle.freeze().textRuns).toEqual([{ text: "Uncorrelated text." }]);
+  });
+
+  it("accumulates item-scoped text runs and applies late text_phase before persisting", async () => {
+    appendedRecords.length = 0;
+    const handle = makeObserver();
+    await handle.observer.text_delta?.({
+      kind: "text_delta",
+      text: "Checking first. ",
+      itemId: "msg_1",
+    });
+    await handle.observer.text_phase?.({
+      kind: "text_phase",
+      itemId: "msg_1",
+      phase: "commentary",
+    });
+    await handle.observer.text_delta?.({
+      kind: "text_delta",
+      text: "Final result.",
+      itemId: "msg_2",
+      phase: "final_answer",
+    });
+
+    const frozenRuns = handle.freeze().textRuns;
+    expect(frozenRuns).toEqual([
+      { text: "Checking first. ", phase: "commentary" },
+      { text: "Final result.", phase: "final_answer" },
+    ]);
+
+    await handle.flushAssistant();
+    expect(appendedRecords).toHaveLength(1);
+    expect(appendedRecords[0]).toMatchObject({
+      type: "assistant_message",
+      content: "Checking first. Final result.",
+      textRuns: [
+        { text: "Checking first. ", phase: "commentary" },
+        { text: "Final result.", phase: "final_answer" },
+      ],
+    });
   });
 });

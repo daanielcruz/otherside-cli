@@ -1,21 +1,8 @@
 import type { PermissionResolver } from "@/engine/agents/agent-context.ts";
-import { runWithPermissionResolver } from "@/engine/agents/agent-context.ts";
-import {
-  completeTask,
-  setForkId,
-  startTask,
-  taskRunRef,
-} from "@/engine/background/tasks/background.ts";
-import * as backgroundControllers from "@/engine/background/tasks/background-controllers.ts";
-import {
-  ensureChildTaskIdMap,
-  resolveTaskIdForForkEvent,
-  routeForkEventToTask,
-} from "@/engine/background/tasks/progress.ts";
-import type { BackgroundController, ForkEvent } from "@/kernel/std/types/events.ts";
-import type { Message } from "@/kernel/std/types/message.ts";
 import type { RequestContext } from "@/kernel/std/types/request.ts";
+import { hasConversationTurn } from "./builder.ts";
 import { deriveForkName, forkDescriptionFromDirective } from "./derive-name.ts";
+import { launchDetachedFork } from "./detached.ts";
 import { dispatchFork } from "./spawn.ts";
 import { isRootAgentRun } from "./spawn-depth.ts";
 
@@ -25,10 +12,6 @@ export interface SpawnForkFromDirectiveResult {
 }
 
 export const FORK_GLYPH = "⑂";
-
-export function hasConversationTurn(messages: readonly Message[]): boolean {
-  return messages.some((message) => message.role === "user");
-}
 
 /**
  * Spawn a detached background fork that inherits the parent conversation.
@@ -46,81 +29,28 @@ export function launchForkFromDirective(
 
   const name = deriveForkName(directive);
   const description = forkDescriptionFromDirective(directive);
-  const task = startTask({
-    parentToolCallId: `slash-fork:${name}`,
-    agentName: name,
+  return launchDetachedFork({
+    name,
     agentId: "fork",
     description,
     prompt: directive,
-    route: { provider: ctx.provider, model: ctx.model },
-    cwd: ctx.originalCwd ?? ctx.cwd,
-    sessionId: ctx.sessionId,
-    isBackgrounded: true,
-    lifecycleMode: "detached",
+    parentToolCallId: `slash-fork:${name}`,
+    ctx,
+    ...(permissionResolver !== undefined ? { permissionResolver } : {}),
+    run: (runCtx, forkId) =>
+      dispatchFork(
+        {
+          directive,
+          description,
+          name,
+          runInBackground: true,
+          forkId,
+          parentToolCallId: `slash-fork:${name}`,
+          permissionMode: ctx.permissionMode,
+        },
+        { ...runCtx, parentMessages: parent },
+      ),
   });
-  const agentId = task.id;
-  setForkId(agentId, agentId);
-  const runRef = taskRunRef(task);
-  const abortController = new AbortController();
-  const taskController: BackgroundController = {
-    taskId: agentId,
-    signal: () => {},
-    isBackgrounded: () => true,
-    abort: () => abortController.abort(),
-  };
-  const releaseController = backgroundControllers.register(task.parentToolCallId, taskController);
-  // Nested Agent spawns under this fork register into the same map so their
-  // tool/token events land on the grandchild row instead of the depth-1 parent.
-  const childTaskIdMap = ensureChildTaskIdMap(ctx);
-
-  const eventSink = (event: ForkEvent): void => {
-    const taskId = resolveTaskIdForForkEvent(event, agentId, childTaskIdMap);
-    routeForkEventToTask(taskId, event);
-    ctx.eventSink?.(event);
-  };
-
-  const launch = (): Promise<void> =>
-    dispatchFork(
-      {
-        directive,
-        description,
-        name,
-        runInBackground: true,
-        forkId: agentId,
-        parentToolCallId: task.parentToolCallId,
-        permissionMode: ctx.permissionMode,
-      },
-      {
-        ...ctx,
-        parentMessages: parent,
-        bgTaskId: agentId,
-        childTaskIdMap,
-        abortSignal: abortController.signal,
-        eventSink,
-      },
-    )
-      .then((result) => {
-        completeTask(runRef.taskId, {
-          content: result.output,
-          isError: result.isError,
-        });
-      })
-      .catch((error: unknown) => {
-        const message = error instanceof Error ? error.message : String(error);
-        completeTask(runRef.taskId, {
-          content: message,
-          isError: true,
-        });
-      })
-      .finally(releaseController);
-
-  if (permissionResolver) {
-    void runWithPermissionResolver(permissionResolver, launch);
-  } else {
-    void launch();
-  }
-
-  return { agentId, name };
 }
 
 export function formatForkSuccessFeedback(result: SpawnForkFromDirectiveResult): string {

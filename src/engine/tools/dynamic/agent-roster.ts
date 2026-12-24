@@ -17,7 +17,7 @@ function agentToolsLabel(def: SubagentDef): string {
 }
 
 export function agentRowsFromRegistry(): AgentRow[] {
-  const defs = listSubagents();
+  const defs = listSubagents().filter((def) => !def.overriddenBy);
   if (defs.length === 0) return [];
   return defs.map((def) => ({
     agentType: def.id,

@@ -14,10 +14,12 @@ import { StringViewAgentDocument } from "@/ui/app/string-view-agent-document.ts"
 import { StringViewRoot } from "@/ui/app/string-view-root.ts";
 import { StringViewPrompt } from "@/ui/input/string-view-prompt.ts";
 import { StringViewOverlayHost } from "@/ui/panels/string-view-overlay-host.ts";
+import type { SettledEntry } from "@/ui/transcript/settled-entry.ts";
 import {
   detailedTranscriptFooterText,
   StringViewDetailedTranscript,
 } from "@/ui/transcript/string-view-detailed-transcript.ts";
+import type { ToolEntryData } from "@/ui/transcript/string-view-tool.ts";
 import { StringViewTranscript } from "@/ui/transcript/string-view-transcript.ts";
 import { transcriptInputAction } from "@/ui/transcript/string-view-transcript-input.ts";
 
@@ -32,7 +34,7 @@ afterEach(() => {
 });
 
 describe("StringViewDetailedTranscript", () => {
-  it("pushes focus, windows to the latest 30, and toggles all", () => {
+  it("hands its document to scrollback and keeps only the footer live", () => {
     const transcript = transcriptFixture(35);
     const reader = new StringViewDetailedTranscript(transcript);
     const { context, focus } = focusContext();
@@ -43,22 +45,129 @@ describe("StringViewDetailedTranscript", () => {
     expect(reader.isActive()).toBe(true);
     expect(focus.current()).toBe(reader);
 
-    // The window opens on the newest rows of the latest-30 selection.
-    const latest = plain(reader.render(80)).join("\n");
-    expect(latest).not.toContain("entry-4");
-    expect(latest).toContain("entry-34");
-    expect(latest).toContain(detailedTranscriptFooterText(false));
+    const document = plain(reader.snapshotScrollback(80));
+    expect(document[0]).toMatch(/^─+ ctrl\+e to show 5 previous messages ─+$/);
+    expect(document.join("\n")).not.toContain("entry-4\n");
+    expect(document.join("\n")).toContain("entry-5");
+    expect(document.join("\n")).toContain("entry-34");
 
-    reader.handleKey(key("g"));
-    const top = plain(reader.render(80)).join("\n");
-    expect(top).toContain("entry-5");
-    expect(top).not.toContain("entry-4");
+    const live = plain(reader.render(80));
+    expect(live).toHaveLength(4);
+    expect(live[0]).toBe("");
+    expect(live[1]).toBe("─".repeat(80));
+    expect(live[2]).toBe(
+      `  ${detailedTranscriptFooterText(false)}`.padEnd(80 - "verbose ".length) + "verbose ",
+    );
+    expect(live[3]).toBe("");
 
     expect(reader.handleKey(key("e", true))).toBe(true);
-    reader.handleKey(key("g"));
-    const all = plain(reader.render(80)).join("\n");
-    expect(all).toContain("entry-0");
-    expect(all).toContain(detailedTranscriptFooterText(true));
+    expect(reader.takeScrollbackBatch(80).mode).toBe("reflow");
+    const all = plain(reader.snapshotScrollback(80));
+    expect(all[0]).toMatch(/^─+ ctrl\+e to hide 5 previous messages ─+$/);
+    expect(all.join("\n")).toContain("entry-0");
+    expect(plain(reader.render(80))[2]).toContain(detailedTranscriptFooterText(true));
+  });
+
+  it("holds the entries that existed when it opened", () => {
+    const transcript = transcriptFixture(3);
+    const reader = mountedReaderOver(transcript);
+    reader.snapshotScrollback(80);
+
+    transcript.append({ kind: "system", text: "arrived-later", isError: false });
+
+    expect(reader.takeScrollbackBatch(80)).toEqual({ mode: "idle" });
+    expect(plain(reader.render(80)).join("\n")).not.toContain("arrived-later");
+  });
+
+  it("keeps a running tool live and commits it once it settles", () => {
+    const transcript = new StringViewTranscript();
+    const running = toolEntry({ status: "running", elapsedMs: 1_000 });
+    transcript.setEntries([{ kind: "system", text: "before-tool", isError: false }, running]);
+    const reader = mountedReaderOver(transcript);
+
+    expect(plain(reader.snapshotScrollback(80)).join("\n")).not.toContain("tool-probe");
+    expect(plain(reader.render(80)).join("\n")).toContain("tool-probe");
+
+    transcript.setEntries([
+      { kind: "system", text: "before-tool", isError: false },
+      toolEntry({ status: "ok" }),
+    ]);
+    const live = plain(reader.render(80));
+    const batch = reader.takeScrollbackBatch(80);
+
+    expect(live.join("\n")).not.toContain("tool-probe");
+    expect(batch.mode).toBe("add");
+    expect(plain(batch.mode === "add" ? batch.rows : []).join("\n")).toContain("tool-probe");
+  });
+
+  it("details whichever document its source hands it", () => {
+    const agentEntries: SettledEntry[] = [
+      { kind: "system", text: "agent-entry-0", isError: false },
+      { kind: "system", text: "agent-entry-1", isError: false },
+    ];
+    const reader = new StringViewDetailedTranscript({
+      currentEntries: () => agentEntries,
+      isGrowing: () => true,
+    });
+    reader.mount(focusContext().context);
+    cleanup = () => reader.unmount();
+    dispatch({ type: "view/toggleTranscriptScreen" });
+
+    const document = plain(reader.snapshotScrollback(80)).join("\n");
+    expect(document).toContain("agent-entry-0");
+    expect(document).toContain("agent-entry-1");
+  });
+
+  it.each([
+    { growing: true, outcome: "keeps live the closing MCP calls of a growing conversation" },
+    { growing: false, outcome: "archives the closing MCP calls of an ended conversation" },
+  ])("$outcome", ({ growing }) => {
+    const mcpCall = (id: string): SettledEntry => ({
+      kind: "tool",
+      data: {
+        name: "mcp__probe__fetch",
+        args: { id },
+        status: "ok",
+        payload: { kind: "preview", text: `${id} body` },
+      },
+    });
+    const entries = [
+      { kind: "system", text: "agent-entry-0", isError: false } as const,
+      mcpCall("closing-0"),
+      mcpCall("closing-1"),
+    ];
+    const reader = new StringViewDetailedTranscript({
+      currentEntries: () => entries,
+      isGrowing: () => growing,
+    });
+    reader.mount(focusContext().context);
+    cleanup = () => reader.unmount();
+    dispatch({ type: "view/toggleTranscriptScreen" });
+
+    const live = plain(reader.render(80)).join("\n");
+    const document = plain(reader.snapshotScrollback(80)).join("\n");
+    expect(live.includes("closing-1 body")).toBe(growing);
+    expect(document.includes("closing-1 body")).toBe(!growing);
+  });
+
+  it("shrinks the hints and the verbose label together on a narrow row", () => {
+    const reader = mountedReader();
+
+    expect(plain(reader.render(80))[2]).toBe(
+      "  Showing detailed transcript · ctrl+o to toggle · ctrl+e to show all   verbose ",
+    );
+    expect(plain(reader.render(60))[2]).toBe(
+      "  Showing detailed transcript · ctrl+o to toggle · c…verbose",
+    );
+  });
+
+  it("takes every key while open so none reaches the prompt", () => {
+    const reader = mountedReader();
+
+    for (const name of ["j", "up", "space", "/", "a"]) {
+      expect(reader.handleKey(key(name))).toBe(true);
+    }
+    expect(appStore.getState().view.transcriptScreen).toBe("detailed");
   });
 
   it("resets show-all on Ctrl+O and every dedicated exit", () => {
@@ -82,30 +191,6 @@ describe("StringViewDetailedTranscript", () => {
       expect(focus.current()).toBeUndefined();
       reader.unmount();
     }
-  });
-
-  it("pages the window with Ctrl+U and returns to the tail with G", () => {
-    const reader = mountedReader();
-
-    expect(plain(reader.render(80)).join("\n")).toContain("entry-34");
-
-    expect(reader.handleKey(key("u", true))).toBe(true);
-    expect(plain(reader.render(80)).join("\n")).not.toContain("entry-34");
-
-    reader.handleKey(key("G"));
-    expect(plain(reader.render(80)).join("\n")).toContain("entry-34");
-  });
-
-  it("opens an inline search row and parks the match on the first row", () => {
-    const reader = mountedReader();
-    reader.render(80);
-
-    expect(reader.handleKey(key("/"))).toBe(true);
-    for (const character of "entry-7") reader.handleKey(key(character));
-
-    const rows = plain(reader.render(80));
-    expect(rows.at(-2)).toContain("/entry-7");
-    expect(rows[0]).toContain("entry-7");
   });
 
   it("uses the literal footer text for both states", () => {
@@ -188,11 +273,28 @@ describe("string-view transcript input ownership", () => {
 });
 
 function mountedReader(): StringViewDetailedTranscript {
-  const reader = new StringViewDetailedTranscript(transcriptFixture(35));
+  return mountedReaderOver(transcriptFixture(35));
+}
+
+function mountedReaderOver(transcript: StringViewTranscript): StringViewDetailedTranscript {
+  const reader = new StringViewDetailedTranscript(transcript);
   reader.mount(focusContext().context);
   cleanup = () => reader.unmount();
   dispatch({ type: "view/toggleTranscriptScreen" });
   return reader;
+}
+
+function toolEntry(data: Partial<ToolEntryData>): SettledEntry {
+  return {
+    kind: "tool",
+    data: {
+      name: "Bash",
+      args: { command: "echo tool-probe" },
+      status: "ok",
+      payload: null,
+      ...data,
+    },
+  };
 }
 
 function transcriptFixture(count: number): StringViewTranscript {

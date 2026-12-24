@@ -1,6 +1,8 @@
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
-import { join } from "node:path";
+import { join, sep } from "node:path";
 import chalk from "chalk";
+import { removeTask, startShellTask } from "@/engine/background/tasks/background.ts";
+import { taskArtifactDirectory } from "@/engine/background/tasks/output-files.ts";
 import type { WorkflowTaskLifecycle } from "@/engine/background/workflows/runtime/store/types.ts";
 import { INTERRUPTED_FEEDBACK } from "@/engine/queue/runtime/interruption-text.ts";
 import { registerAllBuiltins } from "@/engine/tools/register-builtins.ts";
@@ -12,6 +14,7 @@ import { renderTextWithStyles } from "@/terminal-runtime/text/color-codes.js";
 import { stripAnsi } from "@/terminal-runtime/text/presentation-sequences.js";
 import { Color, Glyph, GUTTER_CONT, GUTTER_HEAD } from "@/ui/theme/theme.ts";
 import { formatToolLines, type ToolEntryData } from "@/ui/transcript/string-view-tool.ts";
+import { payloadFromResult } from "@/ui/transcript/tool-render/payload.ts";
 
 const originalColorLevel = chalk.level;
 const FG_24BIT = /\x1b\[38;2;\d+;\d+;\d+m/;
@@ -349,6 +352,85 @@ describe("Bash payload fidelity", () => {
     expect(exitOnly.some((line) => line.includes("Error: Exit code 1"))).toBe(true);
   });
 
+  it("folds Bash stdout past four rows in compact mode and expands in verbose/detailed", () => {
+    const fourRows = plain(
+      formatToolLines(
+        {
+          name: "Bash",
+          args: { command: "seq 1 4" },
+          status: "ok",
+          payload: { kind: "bash", stdout: "1\n2\n3\n4\n", stderr: "", exitCode: 0 },
+        },
+        80,
+        "compact",
+      ),
+    );
+    expect(fourRows.slice(1)).toEqual([
+      `${GUTTER_HEAD}1`,
+      `${GUTTER_CONT}2`,
+      `${GUTTER_CONT}3`,
+      `${GUTTER_CONT}4`,
+    ]);
+
+    const data: ToolEntryData = {
+      name: "Bash",
+      args: { command: "seq 1 15" },
+      status: "ok",
+      payload: {
+        kind: "bash",
+        stdout: Array.from({ length: 15 }, (_, i) => String(i + 1)).join("\n"),
+        stderr: "",
+        exitCode: 0,
+      },
+    };
+    const compact = plain(formatToolLines(data, 80, "compact"));
+    expect(compact.slice(1)).toEqual([
+      `${GUTTER_HEAD}1`,
+      `${GUTTER_CONT}2`,
+      `${GUTTER_CONT}3`,
+      `${GUTTER_CONT}… +12 lines (ctrl+o to expand)`,
+    ]);
+
+    const detailed = plain(formatToolLines(data, 80, "detailed"));
+    expect(detailed.slice(1)).toHaveLength(15);
+    expect(detailed.at(-1)).toBe(`${GUTTER_CONT}15`);
+    expect(detailed.join("\n")).not.toContain("(ctrl+o to expand)");
+  });
+
+  it("prefixes non-zero Bash errors with Exit code, caps at 10 rows in compact mode, and expands on Ctrl+O", () => {
+    const data: ToolEntryData = {
+      name: "Bash",
+      args: { command: "failing" },
+      status: "error",
+      payload: {
+        kind: "bash",
+        stdout: "",
+        stderr: Array.from({ length: 12 }, (_, i) => `err_${i + 1}`).join("\n"),
+        exitCode: 1,
+      },
+    };
+    const compact = plain(formatToolLines(data, 80, "compact"));
+    expect(compact.slice(1)).toEqual([
+      `${GUTTER_HEAD}Error: Exit code 1`,
+      `${GUTTER_CONT}err_1`,
+      `${GUTTER_CONT}err_2`,
+      `${GUTTER_CONT}err_3`,
+      `${GUTTER_CONT}err_4`,
+      `${GUTTER_CONT}err_5`,
+      `${GUTTER_CONT}err_6`,
+      `${GUTTER_CONT}err_7`,
+      `${GUTTER_CONT}err_8`,
+      `${GUTTER_CONT}err_9`,
+      `${GUTTER_CONT}… +3 lines (ctrl+o to expand)`,
+    ]);
+
+    const detailed = plain(formatToolLines(data, 80, "detailed"));
+    expect(detailed.slice(1)).toHaveLength(13);
+    expect(detailed[1]).toBe(`${GUTTER_HEAD}Error: Exit code 1`);
+    expect(detailed.at(-1)).toBe(`${GUTTER_CONT}err_12`);
+    expect(detailed.join("\n")).not.toContain("(ctrl+o to expand)");
+  });
+
   it("shows Running… and the background hint while Bash is live", () => {
     const lines = plain(
       formatToolLines(
@@ -472,6 +554,7 @@ describe("nested subagent rows", () => {
           args: { subagent_type: "general-purpose", description: "scan files" },
           status: "running",
           payload: null,
+          elapsedMs: 2_400,
           nested: [
             {
               toolName: "Bash",
@@ -522,8 +605,8 @@ describe("nested subagent rows", () => {
               argumentLabel: "ls -la",
             },
             {
-              toolName: "TaskUpdate",
-              args: { task_id: "1" },
+              toolName: "ToolSearch",
+              args: { query: "select:WebFetch" },
               running: false,
             },
           ],
@@ -533,7 +616,7 @@ describe("nested subagent rows", () => {
     );
 
     expect(lines.some((line) => line.includes("Bash(ls -la)"))).toBe(true);
-    expect(lines.some((line) => line.includes("TaskUpdate"))).toBe(false);
+    expect(lines.some((line) => line.includes("ToolSearch"))).toBe(false);
     expect(lines.some((line) => line.trim().length === 0)).toBe(false);
   });
 
@@ -641,14 +724,14 @@ describe("MCP tool header", () => {
     return { name: WIRE_NAME, args, status: "ok", payload: null };
   }
 
-  it("holds a long argument to one row and marks the clip", () => {
+  it("holds a long argument to one row and marks the clip before the closing bracket", () => {
     const script = `async () => { ${"const value = 1; ".repeat(200)} }`;
     const lines = plain(formatToolLines(mcpEntry({ script }), 100));
 
     expect(lines).toHaveLength(1);
     expect(lines[0]).toStartWith(`${Glyph.bullet} plugin:sample:sample - Run Script (MCP)(script:`);
-    expect(lines[0]).toEndWith("…");
-    expect(stringWidth(lines[0] ?? "")).toBeLessThanOrEqual(100);
+    expect(lines[0]).toEndWith("…)");
+    expect(stringWidth(lines[0] ?? "")).toBe(100);
   });
 
   it("clips against the columns left beside the name, so a narrower frame shows less", () => {
@@ -712,5 +795,285 @@ describe("file tool headers", () => {
       expect(plain(lines)[0]).toEndWith(`(${join("<dir>", "<file>.txt")})`);
       expect(lines).toHaveLength(1);
     }
+  });
+
+  it("renders a newly created Write file with numbered lines capped at 10 in compact mode and full in Ctrl+O", () => {
+    const filePath = `${process.cwd()}/fresh.txt`;
+    const content =
+      Array.from({ length: 15 }, (_, i) => `w${String(i + 1).padStart(2, "0")}`).join("\n") + "\n";
+    const payload = payloadFromResult({
+      name: "Write",
+      args: { file_path: filePath, content },
+      content: JSON.stringify({
+        status: "ok",
+        file_path: filePath,
+        created: true,
+        bytes_written: content.length,
+        numLines: 16,
+        diff: "--- fresh.txt\n+++ fresh.txt\n@@ -0,0 +1,15 @@\n+w01\n",
+      }),
+    });
+    const data: ToolEntryData = {
+      name: "Write",
+      args: { file_path: filePath, content },
+      status: "ok",
+      payload,
+    };
+
+    const compact = plain(formatToolLines(data, 120, "compact"));
+    expect(compact[1]).toBe(`${GUTTER_HEAD}Wrote 15 lines to fresh.txt`);
+    expect(compact[2]).toBe(`${GUTTER_CONT}  1 w01`);
+    expect(compact[11]).toBe(`${GUTTER_CONT} 10 w10`);
+    expect(compact[12]).toBe(`${GUTTER_CONT}… +5 lines (ctrl+o to expand)`);
+    expect(compact).toHaveLength(13);
+
+    const detailed = plain(formatToolLines(data, 200, "detailed"));
+    expect(detailed[1]).toBe(`${GUTTER_HEAD}Wrote 15 lines to ${filePath}`);
+    expect(detailed[16]).toBe(`${GUTTER_CONT} 15 w15`);
+    expect(detailed.join("\n")).not.toContain("(ctrl+o to expand)");
+    expect(detailed).toHaveLength(17);
+  });
+
+  it.each([
+    [{ offset: 101, limit: 8 }, " · lines 101-108"],
+    [{ offset: 101 }, " · from line 101"],
+    [{ limit: 8 }, " · lines 1-8"],
+    [{ offset: 101, limit: 1 }, " · lines 101-101"],
+    [{ pages: "2-4", offset: 101, limit: 8 }, " · pages 2-4"],
+    [{}, ""],
+  ])("shows the requested Read range in every presentation: %j", (range, suffix) => {
+    const filePath = `${process.cwd()}/sample.ts`;
+    for (const presentation of ["compact", "detailed"] as const) {
+      const rows = plain(
+        formatToolLines(
+          {
+            name: "Read",
+            args: { file_path: filePath, ...range },
+            status: "ok",
+            payload: { kind: "preview", text: "Read 8 lines" },
+          },
+          Math.max(120, stringWidth(filePath) + 60),
+          presentation,
+        ),
+      );
+      const displayPath = presentation === "compact" ? "sample.ts" : filePath;
+      expect(rows[0]).toBe(`${Glyph.bullet} Read(${displayPath}${suffix})`);
+      expect(rows[1]).toBe(`${GUTTER_HEAD}Read 8 lines`);
+      expect(rows).toHaveLength(2);
+    }
+  });
+
+  it("middle-truncates long file paths while preserving Read line ranges in compact mode and Ctrl+O", () => {
+    const deepRel = "src/deeply/nested/directory/structure/for/testing/path/shortening/sample.txt";
+    const deepAbs = join(process.cwd(), deepRel);
+    const compact = plain(
+      formatToolLines(
+        {
+          name: "Read",
+          args: { file_path: deepAbs, offset: 2, limit: 3 },
+          status: "ok",
+          payload: null,
+        },
+        60,
+        "compact",
+      ),
+    );
+    expect(compact).toHaveLength(1);
+    expect(compact[0]).toStartWith(`${Glyph.bullet} Read(${join("src", "deeply")}${sep}`);
+    expect(compact[0]).toEndWith(`${join("…", "sample.txt")} · lines 2-4)`);
+    expect(stringWidth(compact[0] ?? "")).toBeLessThanOrEqual(60);
+
+    const detailed = plain(
+      formatToolLines(
+        {
+          name: "Read",
+          args: { file_path: deepAbs, offset: 2, limit: 3 },
+          status: "ok",
+          payload: null,
+        },
+        Math.max(200, stringWidth(deepAbs) + 40),
+        "detailed",
+      ),
+    );
+    expect(detailed.join("")).toContain(`Read(${deepAbs} · lines 2-4)`);
+  });
+
+  it("formats Bash sed -i edits as Update(displayPath) in compact and full path in Ctrl+O", () => {
+    const targetAbs = `${process.cwd()}/src/sample.ts`;
+    const sedCompact = plain(
+      formatToolLines(
+        {
+          name: "Bash",
+          args: { command: `sed -i '' 's/a/b/g' ${targetAbs}` },
+          status: "ok",
+          payload: null,
+        },
+        100,
+        "compact",
+      ),
+    );
+    expect(sedCompact[0]).toBe(`${Glyph.bullet} Update(${join("src", "sample.ts")})`);
+
+    const sedDetailed = plain(
+      formatToolLines(
+        {
+          name: "Bash",
+          args: { command: `sed -i '' 's/a/b/g' ${targetAbs}` },
+          status: "ok",
+          payload: null,
+        },
+        200,
+        "detailed",
+      ),
+    );
+    expect(sedDetailed[0]).toBe(`${Glyph.bullet} Update(${targetAbs})`);
+  });
+
+  describe("Read task logs", () => {
+    function readEntry(path: string): ToolEntryData {
+      return { name: "Read", args: { file_path: path }, status: "ok", payload: null };
+    }
+
+    function expectLogHeader(id: string, label: string): void {
+      const row = readEntry(join(taskArtifactDirectory(), `${id}.log`));
+      for (const mode of ["compact", "verbose", "detailed"] as const) {
+        expect(plain(formatToolLines(row, 100, mode))[0]).toBe(`${Glyph.bullet} ${label} ${id}`);
+      }
+    }
+
+    it.each([
+      ["a1b2c3d4", "Read agent output"],
+      ["b12345678", "Read Bash output"],
+      ["m12345678", "Read task output"],
+      ["unknown", "Read task output"],
+    ])("labels %s by prefix when the task is absent", expectLogHeader);
+
+    it("keeps a matching filename outside the task directory as a file read", () => {
+      const row = readEntry(join(process.cwd(), "b12345678.log"));
+      const [header] = plain(formatToolLines(row, 100, "compact"));
+      expect(header).toBe(`${Glyph.bullet} Read(b12345678.log)`);
+    });
+
+    it("prefers the registered kind over the prefix", () => {
+      const task = startShellTask({
+        shellId: "a12345678",
+        command: "pwd",
+        parentToolCallId: "shell-call",
+      });
+      try {
+        expectLogHeader(task.id, "Read Bash output");
+      } finally {
+        removeTask(task.id);
+      }
+    });
+  });
+
+  it("shows a nonzero WebFetch offset only in the detailed header", () => {
+    const row = {
+      name: "WebFetch",
+      args: { url: "https://example.test/page", offset: 49999 },
+      status: "ok" as const,
+      payload: null,
+    };
+    expect(plain(formatToolLines(row, 140, "compact"))[0]).toBe(
+      `${Glyph.bullet} Fetch(https://example.test/page)`,
+    );
+    expect(plain(formatToolLines(row, 140, "detailed"))[0]).toBe(
+      `${Glyph.bullet} Fetch(url: "https://example.test/page", offset: 49999)`,
+    );
+    expect(
+      plain(formatToolLines({ ...row, args: { ...row.args, offset: 0 } }, 140, "detailed"))[0],
+    ).toBe(`${Glyph.bullet} Fetch(url: "https://example.test/page")`);
+  });
+
+  it("expands WebFetch and WebSearch headers in Ctrl+O and strips leading slash on Skill", () => {
+    const fetchCompact = plain(
+      formatToolLines(
+        {
+          name: "WebFetch",
+          args: { url: "https://example.test/page" },
+          status: "ok",
+          payload: null,
+        },
+        120,
+        "compact",
+      ),
+    );
+    const fetchDetailed = plain(
+      formatToolLines(
+        {
+          name: "WebFetch",
+          args: { url: "https://example.test/page" },
+          status: "ok",
+          payload: null,
+        },
+        120,
+        "detailed",
+      ),
+    );
+    expect(fetchCompact[0]).toBe(`${Glyph.bullet} Fetch(https://example.test/page)`);
+    expect(fetchDetailed[0]).toBe(`${Glyph.bullet} Fetch(url: "https://example.test/page")`);
+
+    const searchDetailed = plain(
+      formatToolLines(
+        {
+          name: "WebSearch",
+          args: {
+            query: "bun test",
+            allowed_domains: ["bun.sh"],
+            blocked_domains: ["example.com"],
+          },
+          status: "ok",
+          payload: null,
+        },
+        140,
+        "detailed",
+      ),
+    );
+    expect(searchDetailed[0]).toBe(
+      `${Glyph.bullet} Web Search("bun test", only allowing domains: bun.sh, blocking domains: example.com)`,
+    );
+
+    const skillRow = plain(
+      formatToolLines(
+        {
+          name: "Skill",
+          args: { skill: "/loop" },
+          status: "ok",
+          payload: null,
+        },
+        80,
+        "compact",
+      ),
+    );
+    expect(skillRow[0]).toBe(`${Glyph.bullet} Skill(loop)`);
+  });
+});
+
+it("shows the Computer Use goal, receipt and reason instead of a field count", () => {
+  const args = { action: "run", goal: "Find orders" };
+  const content = JSON.stringify({
+    state: "blocked",
+    taskId: "cu_1",
+    reason: "Screen access denied",
+  });
+  expect(payloadFromResult({ name: "ComputerUse", args, content })).toEqual({
+    kind: "preview",
+    text: "Find orders · Task cu_1 · blocked · Screen access denied",
+  });
+});
+
+it("shows the safety review and counters for a screen task status", () => {
+  const content = JSON.stringify({
+    state: "running",
+    notice: "Checking this action…",
+    checked: 2,
+    approved: 1,
+    declined: 0,
+    blocked: 0,
+  });
+  expect(payloadFromResult({ name: "ComputerUse", args: { action: "status" }, content })).toEqual({
+    kind: "preview",
+    text: "Computer Use · running · Checking this action… · 2 checked · 0 blocked · 1 approved · 0 declined",
   });
 });

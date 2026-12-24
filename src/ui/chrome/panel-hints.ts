@@ -28,6 +28,7 @@ export interface PanelHint {
  */
 export const HINT_ACTION_SPECS = {
   close: { keys: ["Esc"], label: "to close" },
+  dismiss: { keys: ["Esc"], label: "to dismiss" },
   back: { keys: ["Esc"], label: "to go back" },
   cancel: { keys: ["Esc"], label: "to cancel" },
   select: { keys: ["Enter", Glyph.arrowDown], label: "to select" },
@@ -58,6 +59,7 @@ export const HINT_ACTION_SPECS = {
   pageScroll: { keys: ["PgUp", "PgDn"], label: "to page" },
   refresh: { keys: ["r"], label: "to refresh" },
   enterView: { keys: ["Enter"], label: "to view" },
+  authenticate: { keys: ["Enter"], label: "to auth" },
   xStop: { keys: ["x"], label: "to stop" },
   xClear: { keys: ["x"], label: "to clear" },
   stopAllAgents: { keys: ["ctrl+x ctrl+k"], label: "to stop all agents" },

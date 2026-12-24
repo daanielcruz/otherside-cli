@@ -6,22 +6,23 @@ import { isEnvDefinedFalsy } from "@/kernel/std/proc/env.ts";
 
 const SILENCE_NOTICE_MARKS_MS = [15_000, 30_000, 60_000, 120_000] as const;
 const DELAY_REPORT_LAG_MS = 1_000;
-const DEFAULT_BYTE_SILENCE_LIMIT_MS = 300_000;
+export const DEFAULT_BYTE_SILENCE_LIMIT_MS = 300_000;
 
 // Keepalive streams carry a ping frame about every 25 seconds. Ninety seconds
 // therefore tolerates three missed pings while still recovering a dead socket.
 export const KEEPALIVE_BYTE_SILENCE_LIMIT_MS = 90_000;
 
-// Observation starts before the request body is sent, so the wait for the first
-// response byte also covers the upload. A large body (many images) earns one extra
-// second per 32 KiB, so a slow link is not mistaken for a dead socket and re-sent.
+// Both stream watchdogs start observing before the request body is sent, so the
+// wait for the first response byte or parsed frame also covers the upload. A
+// large body (many images, audio) earns one extra second per 32 KiB, so a slow
+// link is not mistaken for a dead or stalled stream and re-sent.
 const UPLOAD_BYTES_PER_SECOND = 32_768;
-const FIRST_BYTE_WINDOW_CAP_MS = 599_000;
+const FIRST_RESPONSE_WINDOW_CAP_MS = 599_000;
 
-/** How long to wait for the first response byte after sending `uploadBytes`. */
-export function firstByteWindowMs(limitMs: number, uploadBytes: number): number {
+/** How long a `limitMs` deadline waits for the first response after sending `uploadBytes`. */
+export function firstResponseWindowMs(limitMs: number, uploadBytes: number): number {
   const allowanceMs = Math.ceil(Math.max(0, uploadBytes) / UPLOAD_BYTES_PER_SECOND) * 1_000;
-  return Math.max(limitMs, Math.min(limitMs + allowanceMs, FIRST_BYTE_WINDOW_CAP_MS));
+  return Math.max(limitMs, Math.min(limitMs + allowanceMs, FIRST_RESPONSE_WINDOW_CAP_MS));
 }
 
 export type StreamSilenceScope = "byte" | "content";
@@ -29,8 +30,10 @@ export type StreamSilenceScope = "byte" | "content";
 export class StreamSilenceError extends Error {
   readonly silenceMs: number;
   readonly scope: StreamSilenceScope;
+  /** The request's transport sends keepalives, so the connection was proven alive. */
+  readonly keepaliveProven: boolean;
 
-  constructor(silenceMs: number, scope: StreamSilenceScope = "byte") {
+  constructor(silenceMs: number, scope: StreamSilenceScope = "byte", keepaliveProven = false) {
     super(
       scope === "content"
         ? `stream idle: no parsed content events for ${silenceMs}ms (byte traffic may still be flowing, e.g. keepalive pings)`
@@ -39,6 +42,7 @@ export class StreamSilenceError extends Error {
     this.name = "StreamIdleTimeoutError";
     this.silenceMs = silenceMs;
     this.scope = scope;
+    this.keepaliveProven = keepaliveProven;
   }
 }
 
@@ -319,7 +323,11 @@ export function guardReadableByteSilence(
   onSilence?: (error: StreamSilenceError) => void,
   uploadBytes = 0,
 ): ReadableStream<Uint8Array> {
-  const guard = new ByteSilenceGuard(limitMs, onSilence, firstByteWindowMs(limitMs, uploadBytes));
+  const guard = new ByteSilenceGuard(
+    limitMs,
+    onSilence,
+    firstResponseWindowMs(limitMs, uploadBytes),
+  );
   const monitored = source.pipeThrough(new TransformStream(bytePassThrough(guard)), {
     signal: guard.signal,
   });

@@ -1,10 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it, setSystemTime } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import * as cron from "@/engine/background/cron/index.ts";
 import { resetLoopRuntimeForTests } from "@/engine/background/loop/dynamic.ts";
 import { ScheduleWakeup } from "@/engine/tools/builtins/schedule-wakeup.ts";
+import { removeScratch } from "@/kernel/std/testing/remove-scratch.ts";
 import type { ToolCall } from "@/kernel/std/types/message.ts";
 import type { RequestContext } from "@/kernel/std/types/request.ts";
 
@@ -34,7 +35,7 @@ describe("ScheduleWakeup", () => {
     setSystemTime();
     resetLoopRuntimeForTests();
     cron.useProjectRootForTests(null);
-    rmSync(project, { recursive: true, force: true });
+    removeScratch(project);
   });
 
   it("arms the next wakeup, tells the model to report before ending the turn", async () => {

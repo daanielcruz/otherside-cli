@@ -1,6 +1,6 @@
 import { afterAll, afterEach, beforeEach, describe, expect, it, mock } from "bun:test";
 import * as toolRegistry from "@/engine/tools/registry.ts";
-import type { ToolCall } from "@/kernel/std/types/message.ts";
+import type { ToolCall, ToolResultMeta } from "@/kernel/std/types/message.ts";
 import type { RequestContext } from "@/kernel/std/types/request.ts";
 import { list as listBackgroundTasks } from "../../../tasks/background.ts";
 import { dispatchForkToolCalls } from "../tool-dispatch.ts";
@@ -29,7 +29,7 @@ function tick(): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, 0));
 }
 
-type PipelineResult = { content: string; is_error?: boolean };
+type PipelineResult = { content: string; is_error?: boolean; meta?: ToolResultMeta };
 const deferredByCallId = new Map<string, Deferred<PipelineResult>>();
 
 // The module registry keeps this mock for the rest of the run, so it spreads
@@ -114,12 +114,13 @@ function agentCall(id: string): ToolCall {
   return {
     id,
     name: "Agent",
-    input: { subagent_type: "samurai", prompt: `prompt for ${id}`, description: `desc ${id}` },
+    input: { subagent_type: "worker", prompt: `prompt for ${id}`, description: `desc ${id}` },
   };
 }
 
+// A command that writes is never concurrency-safe, so it holds a group of its own.
 function bashCall(id: string): ToolCall {
-  return { id, name: "Bash", input: { command: `echo ${id}` } };
+  return { id, name: "Bash", input: { command: `touch ${id}` } };
 }
 
 describe("dispatchForkToolCalls concurrency", () => {
@@ -157,6 +158,34 @@ describe("dispatchForkToolCalls concurrency", () => {
       call_id: "task-call",
       result: "tool TaskCreate not allowed for test-fork",
       is_error: true,
+    });
+  });
+
+  it("keeps a dispatched result's display metadata in its sidechain record", async () => {
+    const meta: ToolResultMeta = {
+      kind: "web_search",
+      query: "fixture query",
+      provider: "zai",
+      searchCount: 1,
+      durationSeconds: 2,
+      sources: [],
+    };
+    const settled = createDeferred<PipelineResult>();
+    deferredByCallId.set("call-meta", settled);
+    const { args, appendSidechainRecord } = makeArgs([bashCall("call-meta")]);
+
+    const outcomePromise = dispatchForkToolCalls(args);
+    await tick();
+    settled.resolve({ content: "model-facing text", meta });
+    await outcomePromise;
+
+    expect(appendSidechainRecord).toHaveBeenCalledWith({
+      type: "tool_result",
+      ts: expect.any(String),
+      call_id: "call-meta",
+      result: "model-facing text",
+      is_error: false,
+      meta,
     });
   });
 
@@ -215,8 +244,7 @@ describe("dispatchForkToolCalls concurrency", () => {
     const { args } = makeArgs([bashCall("call-x"), bashCall("call-y")]);
     const outcomePromise = dispatchForkToolCalls(args);
 
-    // Bash is not concurrency-safe by default (unregistered here), so
-    // partitionForConcurrency puts each call in its own group.
+    // A writing Bash command is not concurrency-safe, so each call gets its own group.
     expect(mockDispatch).toHaveBeenCalledTimes(1);
     expect(mockDispatch.mock.calls[0]?.[0]).toMatchObject({ id: "call-x" });
 

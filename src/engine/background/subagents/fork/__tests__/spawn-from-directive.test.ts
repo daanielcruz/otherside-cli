@@ -9,6 +9,7 @@ import {
 import * as backgroundControllers from "@/engine/background/tasks/background-controllers.ts";
 import type { Message } from "@/kernel/std/types/message.ts";
 import type { RequestContext } from "@/kernel/std/types/request.ts";
+import { hasConversationTurn } from "../builder.ts";
 import * as realSpawn from "../spawn.ts";
 import type { ForkInvocation } from "../types.ts";
 
@@ -21,7 +22,7 @@ mock.module("@/engine/background/subagents/fork/spawn.ts", () => ({
   dispatchFork,
 }));
 
-const { formatForkSuccessFeedback, hasConversationTurn, launchForkFromDirective } = await import(
+const { formatForkSuccessFeedback, launchForkFromDirective } = await import(
   "../spawn-from-directive.ts"
 );
 

@@ -4,8 +4,14 @@ import { askGroup } from "@/kernel/channels/ask.ts";
 import { resolveConfig } from "@/kernel/config/resolver.ts";
 import type { EventCtx } from "@/kernel/hooks/events.ts";
 import { fireConfiguredHooks } from "@/kernel/hooks/handler.ts";
-import { type InboundRequest, registerInboundResponder } from "@/kernel/mcp/protocol/inbound.ts";
+import { readHookSessionContext } from "@/kernel/hooks/session-context.ts";
+import {
+  type InboundRequest,
+  registerInboundResponder,
+  watchInboundNotice,
+} from "@/kernel/mcp/protocol/inbound.ts";
 import { openBrowser } from "@/kernel/std/browser.ts";
+import { armDialogNotification, fireNotificationHooks } from "@/terminal-runtime";
 
 /**
  * A server asking the reader something, and the answer that goes back.
@@ -34,8 +40,52 @@ interface ElicitParams {
 }
 
 /** Starts answering `elicitation/create`. Returns a teardown. */
+const pendingByServer = new Map<string, number>();
+
+/** Whether a server is waiting on an answer to one of its questions right now. */
+export function hasPendingElicitation(serverName: string): boolean {
+  return (pendingByServer.get(serverName) ?? 0) > 0;
+}
+
+async function answerWhilePending(request: InboundRequest): Promise<ElicitResult> {
+  pendingByServer.set(request.server, (pendingByServer.get(request.server) ?? 0) + 1);
+  try {
+    return await answerElicitation(request);
+  } finally {
+    const left = (pendingByServer.get(request.server) ?? 1) - 1;
+    if (left > 0) pendingByServer.set(request.server, left);
+    else pendingByServer.delete(request.server);
+  }
+}
+
 export function serveElicitation(): () => void {
-  return registerInboundResponder(ELICITATION_METHOD, answerElicitation);
+  const stopAnswering = registerInboundResponder(ELICITATION_METHOD, answerWhilePending);
+  const stopWatching = watchInboundNotice(
+    "notifications/elicitation/complete",
+    ({ server, params }) => {
+      if (
+        typeof params !== "object" ||
+        params === null ||
+        !("elicitationId" in params) ||
+        typeof params.elicitationId !== "string"
+      )
+        return;
+      const ambient = readHookSessionContext();
+      void fireConfiguredHooks(resolveConfig(ambient.cwd ?? process.cwd()), "Notification", {
+        kind: "Notification",
+        ctx: {
+          ...ambient,
+          hook_event_name: "Notification",
+          message: `MCP server "${server}" confirmed elicitation ${params.elicitationId} complete`,
+          notification_type: "elicitation_complete",
+        },
+      }).catch(() => {});
+    },
+  );
+  return () => {
+    stopAnswering();
+    stopWatching();
+  };
 }
 
 async function answerElicitation(request: InboundRequest): Promise<ElicitResult> {
@@ -43,7 +93,7 @@ async function answerElicitation(request: InboundRequest): Promise<ElicitResult>
   if (params === null) return { action: "cancel" };
 
   const fromHook = await hookAnswer(request.server, params);
-  if (fromHook !== undefined) return ruledAnswer(request.server, params, fromHook);
+  if (fromHook !== undefined) return fromHook;
   if (request.signal.aborted) return { action: "cancel" };
 
   const fromReader = await readerAnswer(params, request.signal);
@@ -56,8 +106,18 @@ async function answerElicitation(request: InboundRequest): Promise<ElicitResult>
  * schema says what those may be.
  */
 async function readerAnswer(params: ElicitParams, signal: AbortSignal): Promise<ElicitResult> {
-  if (params.mode === "url") return urlAnswer(params, signal);
-  return formAnswer(params, signal);
+  const cancel = armDialogNotification({
+    hook_event_name: "Notification",
+    message: "Otherside needs your input",
+    notification_type: params.mode === "url" ? "elicitation_url_dialog" : "elicitation_dialog",
+  });
+  signal.addEventListener("abort", cancel, { once: true });
+  try {
+    return await (params.mode === "url" ? urlAnswer(params, signal) : formAnswer(params, signal));
+  } finally {
+    cancel();
+    signal.removeEventListener("abort", cancel);
+  }
 }
 
 /**
@@ -175,18 +235,29 @@ async function ruledAnswer(
   params: ElicitParams,
   answer: ElicitResult,
 ): Promise<ElicitResult> {
-  const outcomes = await fireElicitationHooks({
-    kind: "elicitationResult",
-    ctx: {
-      mcpServerName: server,
-      action: answer.action,
-      ...(params.mode === undefined ? {} : { mode: params.mode }),
-      ...(params.elicitationId === undefined ? {} : { elicitationId: params.elicitationId }),
-      ...(answer.content === undefined ? {} : { content: answer.content }),
-      ...sessionAmbient(),
-    },
-  });
-  return answerFromOutcomes(outcomes) ?? answer;
+  let result = answer;
+  try {
+    const outcomes = await fireElicitationHooks({
+      kind: "elicitationResult",
+      ctx: {
+        mcpServerName: server,
+        action: answer.action,
+        ...(params.mode === undefined ? {} : { mode: params.mode }),
+        ...(params.elicitationId === undefined ? {} : { elicitationId: params.elicitationId }),
+        ...(answer.content === undefined ? {} : { content: answer.content }),
+        ...sessionAmbient(),
+      },
+    });
+    result = answerFromOutcomes(outcomes) ?? answer;
+  } catch {
+    result = answer;
+  }
+  void fireNotificationHooks({
+    hook_event_name: "Notification",
+    message: `Elicitation response for server "${server}": ${result.action}`,
+    notification_type: "elicitation_response",
+  }).catch(() => {});
+  return result;
 }
 
 async function fireElicitationHooks(event: EventCtx): Promise<{ stdout: string }[]> {

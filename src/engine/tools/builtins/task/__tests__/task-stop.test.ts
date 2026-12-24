@@ -1,10 +1,9 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import * as bgTasks from "@/engine/background/tasks/background.ts";
 import * as bgControllers from "@/engine/background/tasks/background-controllers.ts";
-import { clearAll as clearPlanningTasks, create } from "@/engine/background/tasks/index.ts";
 import {
   enrollWorkflowTask,
   getWorkflowTask,
@@ -17,8 +16,9 @@ import {
   newShellStreams,
   SHELLS,
 } from "@/engine/tools/builtins/background.ts";
+import { removeScratch } from "@/kernel/std/testing/remove-scratch.ts";
 import type { RequestContext } from "@/kernel/std/types/request.ts";
-import { TaskOutput, TaskStop } from "../task-control.ts";
+import { coerceTaskStopInput, TaskStop } from "../task-control.ts";
 
 function makeCtx(overrides: Partial<RequestContext> = {}): RequestContext {
   return {
@@ -62,7 +62,6 @@ describe("runtime task control tools", () => {
     tempCwd = mkdtempSync(join(tmpdir(), "otherside-taskstop-test-"));
     savedConfigDir = process.env.OTHERSIDE_CONFIG_DIR;
     process.env.OTHERSIDE_CONFIG_DIR = join(tempCwd, "config");
-    clearPlanningTasks();
     bgTasks.clear();
     bgControllers._resetForTests();
     SHELLS.clear();
@@ -71,13 +70,12 @@ describe("runtime task control tools", () => {
   afterEach(() => {
     resetWorkflowTasksForTests();
     emitQueue._resetForTests();
-    clearPlanningTasks();
     bgTasks.clear();
     bgControllers._resetForTests();
     SHELLS.clear();
     if (savedConfigDir === undefined) delete process.env.OTHERSIDE_CONFIG_DIR;
     else process.env.OTHERSIDE_CONFIG_DIR = savedConfigDir;
-    rmSync(tempCwd, { recursive: true, force: true });
+    removeScratch(tempCwd);
   });
 
   test("a model-invoked TaskStop does not mark the workflow stoppedByUser, and the notification still wakes an idle turn", async () => {
@@ -104,9 +102,7 @@ describe("runtime task control tools", () => {
     expect(emitQueue.hasPendingAutoTurn()).toBe(true);
   });
 
-  test("TaskStop invokes the explicit background shell terminator", async () => {
-    const shellId = "b-test-shell";
-    let terminateCalls = 0;
+  function startRunningShell(shellId: string, onTerminate: () => void = () => {}): void {
     const shell: BackgroundShell = {
       id: shellId,
       command: "sleep 60",
@@ -115,15 +111,25 @@ describe("runtime task control tools", () => {
       status: "running",
       exitCode: null,
       child: {} as BackgroundShell["child"],
-      terminate: () => {
-        terminateCalls++;
-      },
+      terminate: onTerminate,
     };
     SHELLS.set(shellId, shell);
     bgTasks.startShellTask({
       shellId,
       command: shell.command,
       parentToolCallId: "bash-call",
+    });
+  }
+
+  function hasQueuedShellNotification(shellId: string): boolean {
+    return emitQueue.peek().some((item) => item.replayKey?.startsWith(`bg:${shellId}:`));
+  }
+
+  test("TaskStop invokes the explicit background shell terminator", async () => {
+    const shellId = "b-test-shell";
+    let terminateCalls = 0;
+    startRunningShell(shellId, () => {
+      terminateCalls++;
     });
 
     const result = await TaskStop.run(
@@ -135,6 +141,49 @@ describe("runtime task control tools", () => {
     expect(terminateCalls).toBe(1);
     expect(bgTasks.get(shellId)?.status).toBe("killed");
     expect(SHELLS.has(shellId)).toBe(false);
+  });
+
+  test("a background shell stopped by TaskStop queues no stopped notification", async () => {
+    const shellId = "b-model-stopped";
+    startRunningShell(shellId);
+
+    await TaskStop.run(
+      { id: "stop-call", name: "TaskStop", input: { task_id: shellId } },
+      makeCtx(),
+    );
+
+    expect(bgTasks.get(shellId)?.terminalNotification).toBe("discarded");
+    expect(hasQueuedShellNotification(shellId)).toBe(false);
+  });
+
+  test("an agent stopping its own shell receives only the tool result", async () => {
+    const shellId = "b-self-stopped";
+    const owner = "fixture-owner";
+    const release = emitQueue.registerOwner(owner);
+    try {
+      startRunningShell(shellId);
+      bgTasks.setTaskOwner(shellId, owner);
+      const result = await TaskStop.run(
+        { id: "stop-own", name: "TaskStop", input: { task_id: shellId } },
+        makeCtx({ agentOwnerId: owner }),
+      );
+      expect(result.is_error).not.toBe(true);
+      expect(bgTasks.get(shellId)?.terminalNotification).toBe("discarded");
+      expect(hasQueuedShellNotification(shellId)).toBe(false);
+    } finally {
+      release();
+    }
+  });
+
+  test("a background shell stopped by the user keeps its stopped notification", () => {
+    const shellId = "b-user-stopped";
+    startRunningShell(shellId);
+    const task = bgTasks.get(shellId);
+    if (!task) throw new Error("shell task was not started");
+
+    bgTasks.stopTaskForUser(task);
+
+    expect(hasQueuedShellNotification(shellId)).toBe(true);
   });
 
   test("TaskStop rejects an already completed runtime task", async () => {
@@ -197,35 +246,9 @@ describe("runtime task control tools", () => {
     );
   });
 
-  test("TaskOutput rejects planning-task IDs as runtime tasks", async () => {
-    const planningTask = create({ subject: "plan", description: "not runtime" });
-
-    const result = await TaskOutput.run(
-      { id: "output-call", name: "TaskOutput", input: { task_id: planningTask.id } },
-      makeCtx(),
-    );
-
-    expect(result.is_error).toBe(true);
-    expect(String(result.content)).toBe(`No task found with ID: ${planningTask.id}`);
-  });
-
-  test("TaskOutput polling aborts with the request signal", async () => {
-    const task = bgTasks.startTask({
-      parentToolCallId: "agent-call",
-      agentName: "running-agent",
-    });
-    const controller = new AbortController();
-    const pending = TaskOutput.run(
-      {
-        id: "output-call",
-        name: "TaskOutput",
-        input: { task_id: task.id, block: true, timeout: 600_000 },
-      },
-      makeCtx({ abortSignal: controller.signal }),
-    );
-
-    controller.abort();
-
-    await expect(pending).rejects.toThrow();
+  test("normalizes taskId and id aliases to task_id without clobbering canonical input", () => {
+    expect(coerceTaskStopInput({ taskId: "7" })).toEqual({ task_id: "7" });
+    expect(coerceTaskStopInput({ id: "7" })).toEqual({ task_id: "7" });
+    expect(coerceTaskStopInput({ task_id: "real", taskId: "dupe" })).toEqual({ task_id: "real" });
   });
 });

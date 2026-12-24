@@ -1,4 +1,6 @@
 import { providerEndpoint } from "@/devtools/config.ts";
+import { type SessionSignIn, STANDARD_SIGN_IN } from "@/engine/accounts/session-sign-in.ts";
+import { signInConnectionInit } from "@/engine/providers/_shared/connection.ts";
 import { usageFetchSignal } from "@/engine/providers/_shared/usage-fetch.ts";
 import { truncateEllipsis } from "@/kernel/std/text/text.ts";
 import { currentApiKey } from "./auth.ts";
@@ -21,9 +23,12 @@ export interface DeepseekBalance {
   rows: DeepseekBalanceRow[];
 }
 
-export async function fetchDeepseekBalance(): Promise<DeepseekBalance | null> {
-  const apiKey = await currentApiKey();
+export async function fetchDeepseekBalance(
+  signIn: SessionSignIn = STANDARD_SIGN_IN,
+): Promise<DeepseekBalance | null> {
+  const apiKey = await currentApiKey(signIn);
   const resp = await fetch(API_BALANCE_URL, {
+    ...signInConnectionInit("deepseek", signIn),
     method: "GET",
     headers: {
       Accept: "application/json",

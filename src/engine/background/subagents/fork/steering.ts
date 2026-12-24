@@ -1,12 +1,19 @@
+import type { AgentMessageAddressing } from "@/kernel/std/types/agent-message.ts";
 import type { DrainedQueuedMessage } from "@/kernel/std/types/events.ts";
+
+/** Input waiting for a running agent: typed into its view, or a message another conversation sent it. */
+export interface AgentSteer extends DrainedQueuedMessage {
+  /** Who sent it, when another conversation did; `text` is then its addressed text. */
+  agentMessage?: AgentMessageAddressing | undefined;
+}
 
 // Per-fork user-steering queues: text submitted from the agent view while the
 // agent runs. Drained by the fork loop at its existing queued-input boundaries
 // (turn start, between iterations, after tool batches) — the same delivery
 // semantics as the main loop's queued messages.
-const EMPTY_STEERS: readonly DrainedQueuedMessage[] = [];
+const EMPTY_STEERS: readonly AgentSteer[] = [];
 const EMIT_THROTTLE_MS = 250;
-const queues = new Map<string, DrainedQueuedMessage[]>();
+const queues = new Map<string, AgentSteer[]>();
 const listeners = new Set<() => void>();
 let emitTimer: ReturnType<typeof setTimeout> | null = null;
 let emitPending = false;
@@ -40,7 +47,7 @@ export function resetSteerEmitThrottleForTests(): void {
   emitPending = false;
 }
 
-export function queueAgentSteer(forkId: string, message: DrainedQueuedMessage): void {
+export function queueAgentSteer(forkId: string, message: AgentSteer): void {
   const queued = { ...message, queueId: message.queueId ?? crypto.randomUUID() };
   queues.set(forkId, [...(queues.get(forkId) ?? []), queued]);
   emit();
@@ -70,11 +77,11 @@ export function waitForAgentSteer(forkId: string, signal?: AbortSignal): Promise
   });
 }
 
-export function pendingAgentSteers(forkId: string): readonly DrainedQueuedMessage[] {
+export function pendingAgentSteers(forkId: string): readonly AgentSteer[] {
   return queues.get(forkId) ?? EMPTY_STEERS;
 }
 
-export function drainAgentSteers(forkId: string): DrainedQueuedMessage[] {
+export function drainAgentSteers(forkId: string): AgentSteer[] {
   const queue = queues.get(forkId);
   if (!queue || queue.length === 0) return [];
   queues.delete(forkId);
@@ -92,11 +99,11 @@ export function pendingAgentSteerCount(forkId: string): number {
  * that arrives while the resume is being prepared belongs after its prompt, so it
  * stays here for the resumed loop's own drainer.
  */
-export function takeAgentSteers(forkId: string, ids: ReadonlySet<string>): DrainedQueuedMessage[] {
+export function takeAgentSteers(forkId: string, ids: ReadonlySet<string>): AgentSteer[] {
   const queue = queues.get(forkId);
   if (!queue || queue.length === 0) return [];
-  const taken: DrainedQueuedMessage[] = [];
-  const kept: DrainedQueuedMessage[] = [];
+  const taken: AgentSteer[] = [];
+  const kept: AgentSteer[] = [];
   for (const message of queue) {
     const claimed = message.queueId !== undefined && ids.has(message.queueId);
     (claimed ? taken : kept).push(message);

@@ -1,10 +1,11 @@
-import { userFacingToolName } from "@/engine/tools/tool-label.ts";
+import { peek as peekQuestion } from "@/kernel/channels/ask.ts";
 import {
-  answer,
+  mountPermissionPrompt,
   type PendingPermission,
   PermissionResults,
-  subscribe,
+  peek,
 } from "@/kernel/channels/permission.ts";
+import { voiceConversationStore } from "@/store/voice-conversation/index.ts";
 import type { KeyEventData } from "@/terminal-runtime/input/key-decoder.js";
 import type {
   StringComponent,
@@ -15,13 +16,20 @@ import { renderTextWithStyles } from "@/terminal-runtime/text/color-codes.js";
 import { fieldWithCaret } from "@/ui/chrome/field-caret.ts";
 import { typedText } from "@/ui/chrome/key-input.ts";
 import { hintFor, hintPair } from "@/ui/chrome/panel-hints.ts";
-import { panelKey } from "@/ui/chrome/panel-keys.ts";
+import { isCtrlC, panelKey } from "@/ui/chrome/panel-keys.ts";
 import { cycleStringViewPermissionMode } from "@/ui/chrome/status/string-view-state.ts";
+import { FRAME_BOTTOM_MARGIN } from "@/ui/chrome/string-view-chrome-region.ts";
 import {
+  FALLBACK_TERMINAL_ROWS,
+  type FooterPanelSpec,
+  footerPanelBodyBudget,
+  listOverflowLine,
   panelDashedRuleLine,
   renderFooterPanel,
   renderPanelChoiceRowLines,
 } from "@/ui/chrome/string-view-panel.ts";
+import { voiceStatusRows } from "@/ui/chrome/string-view-voice-conversation.ts";
+import { isTypingInPrompt, mayTakeKeyboard, subscribeTypingHold } from "@/ui/input/typing-hold.ts";
 import { armPermissionPromptNotification } from "@/ui/panels/permission/notification.ts";
 import {
   bashRuleContentOf,
@@ -33,21 +41,21 @@ import {
 } from "@/ui/panels/permission/options.ts";
 import {
   answeredByChoicesAlone,
+  isComputerUseReview,
   mcpDisplayFor,
   permissionTitle,
   styledProseLines,
-  styledRawLines,
+  type ToolPresentation,
   toolPresentation,
-  toolSignature,
 } from "@/ui/panels/permission/tool-presentation.ts";
 import { Color, Glyph } from "@/ui/theme/theme.ts";
 
 /** Columns the prompt's rows sit in from the frame's edge. */
 const PANEL_PAD_X = 1;
-/** Columns a call's own lines may take beyond the rows around them. */
-const CALL_INSET_WIDTH = 2;
 /** The frame assumed before the first render has measured one. */
 const DEFAULT_FRAME_WIDTH = 80;
+/** Leave room for both numbered choices and the cancel hint. */
+const MIN_REVIEW_COLUMNS = 16;
 /** Cells kept clear beside a grant that names the working directory on its one row. */
 const GRANT_LABEL_MARGIN = 16;
 
@@ -60,7 +68,9 @@ const PREFIX_PLACEHOLDER = "command prefix (e.g., npm run *)";
 /** Footer surface for the head of the permission queue. */
 export class StringViewPermissionPrompt implements StringComponent {
   private ctx: StringViewContext | undefined;
-  private unsubscribe: (() => void) | undefined;
+  private terminal: ReturnType<typeof mountPermissionPrompt> | undefined;
+  private localReview: { id: string; columns: number | undefined; rows: number } | undefined;
+  private unsubscribeTyping: (() => void) | undefined;
   private pending: PendingPermission | null = null;
   private cursor = 0;
   private amendMode = false;
@@ -74,7 +84,9 @@ export class StringViewPermissionPrompt implements StringComponent {
     this.unmount();
     this.ctx = ctx;
     const generation = ++this.mountGeneration;
-    this.unsubscribe = subscribe((queue) => this.updatePending(queue[0] ?? null));
+    const refresh = () => this.updatePending(this.shownOf(peek()));
+    this.terminal = mountPermissionPrompt(refresh);
+    this.unsubscribeTyping = subscribeTypingHold(refresh);
 
     // A request may predate the root mount. Reassert its focus after sibling
     // components finish mounting so the permission surface still owns input.
@@ -87,8 +99,11 @@ export class StringViewPermissionPrompt implements StringComponent {
 
   unmount(): void {
     this.mountGeneration += 1;
-    this.unsubscribe?.();
-    this.unsubscribe = undefined;
+    this.terminal?.unmount();
+    this.terminal = undefined;
+    this.localReview = undefined;
+    this.unsubscribeTyping?.();
+    this.unsubscribeTyping = undefined;
     this.notification?.cancel();
     this.notification = null;
     this.ctx?.popFocus(this);
@@ -102,12 +117,63 @@ export class StringViewPermissionPrompt implements StringComponent {
     if (pending === null) return [];
     // Keys read the choices this frame drew, and a grant's label is fitted to it.
     this.frameWidth = Math.max(1, Math.floor(width));
-    return this.renderGenericPanel(pending, width);
+    this.localReview = undefined;
+    const contentWidth = Math.max(1, this.frameWidth - PANEL_PAD_X * 2);
+    const presentation = toolPresentation(pending, contentWidth);
+    if (presentation.blocked) return presentation.body;
+    const rows = this.renderGenericPanel(pending, presentation, contentWidth);
+    if (!pending.localOnly) return rows;
+    if (!this.fitsLocalReview(rows.length)) {
+      return [
+        ...styledProseLines(
+          "Approval blocked: the full action does not fit.",
+          this.frameWidth,
+          Color.warning,
+        ),
+        ...styledProseLines(
+          "Enlarge the terminal or press Esc to decline and send less text.",
+          this.frameWidth,
+          Color.text,
+        ),
+      ];
+    }
+    this.localReview = { id: pending.id, columns: process.stdout.columns, rows: rows.length };
+    return rows;
+  }
+
+  /** The root keeps the footer's tail. Only rows below this panel count against it. */
+  private fitsLocalReview(rows: number): boolean {
+    if (peekQuestion() || isTypingInPrompt()) return false;
+    const height = this.ctx?.terminalRows?.() ?? 0;
+    const voice = voiceConversationStore.getState();
+    const voiceRows = voice.active ? voiceStatusRows(voice, this.frameWidth).length : 0;
+    return (
+      this.frameWidth >= MIN_REVIEW_COLUMNS &&
+      rows + voiceRows + FRAME_BOTTOM_MARGIN.length <= height
+    );
   }
 
   handleKey(key: KeyEventData): boolean {
     const pending = this.pending;
     if (pending === null) return false;
+    if (isCtrlC(key)) {
+      this.dismiss(pending);
+      return true;
+    }
+    if (pending.localOnly) {
+      if (key.name === "escape") {
+        this.dismiss(pending);
+        return true;
+      }
+      const review = this.localReview;
+      if (
+        key.isPasted ||
+        review?.id !== pending.id ||
+        review.columns !== process.stdout.columns ||
+        !this.fitsLocalReview(review.rows)
+      )
+        return true;
+    }
     this.notification?.markInteraction();
 
     const options = this.optionsFor(pending);
@@ -183,6 +249,11 @@ export class StringViewPermissionPrompt implements StringComponent {
     return true;
   }
 
+  /** The request to show: the queue's head, unless it would land on someone typing. */
+  private shownOf(head: PendingPermission | null): PendingPermission | null {
+    return mayTakeKeyboard(this.pending !== null) ? head : null;
+  }
+
   private updatePending(next: PendingPermission | null): void {
     const previous = this.pending;
     if (previous?.id === next?.id) {
@@ -220,17 +291,14 @@ export class StringViewPermissionPrompt implements StringComponent {
     return [hintFor("cancel"), ...(offersAmend ? [hintFor("amend")] : [])].map(hintPair);
   }
 
-  /** A yes or no may carry a note (Tab), except on a design prompt or a fetch. */
   private takesNote(pending: PendingPermission): boolean {
-    return pending.source?.name !== "design" && !answeredByChoicesAlone(pending);
+    return !isComputerUseReview(pending) && !answeredByChoicesAlone(pending);
   }
 
   private optionsFor(pending: PendingPermission): PermissionOptionRow[] {
-    const isDesign = pending.source?.name === "design";
-    const mcp = isDesign ? null : mcpDisplayFor(pending);
+    const mcp = mcpDisplayFor(pending);
     return buildGenericOptions({
       pending,
-      isDesign,
       mcp: mcp === null ? null : { label: mcp.label, cwd: process.cwd() },
       grantLabelWidth: grantLabelWidthFor(this.frameWidth),
     });
@@ -244,7 +312,7 @@ export class StringViewPermissionPrompt implements StringComponent {
 
   /** Esc refuses the call outright, a note being written or not. */
   private dismiss(pending: PendingPermission): void {
-    answer(pending.id, PermissionResults.deny());
+    this.terminal?.answer(pending.id, PermissionResults.deny());
   }
 
   private activate(pending: PendingPermission, options: PermissionOptionRow[]): void {
@@ -253,7 +321,7 @@ export class StringViewPermissionPrompt implements StringComponent {
   }
 
   private answerWith(pending: PendingPermission, kind: PermissionOptionKind): void {
-    answer(
+    this.terminal?.answer(
       pending.id,
       resultFor(
         kind,
@@ -268,9 +336,7 @@ export class StringViewPermissionPrompt implements StringComponent {
   }
 
   private isPrefixEditable(pending: PendingPermission): boolean {
-    return (
-      pending.source?.name !== "design" && pending.toolName === "Bash" && pending.rule !== null
-    );
+    return pending.toolName === "Bash" && pending.rule !== null;
   }
 
   private prefixValue(pending: PendingPermission): string {
@@ -283,71 +349,100 @@ export class StringViewPermissionPrompt implements StringComponent {
     return draft ? `Bash(${draft})` : pending.rule;
   }
 
-  private renderGenericPanel(pending: PendingPermission, width: number): string[] {
-    const frameWidth = Math.max(1, Math.floor(width));
-    const contentWidth = Math.max(1, frameWidth - PANEL_PAD_X * 2);
+  private renderGenericPanel(
+    pending: PendingPermission,
+    presentation: ToolPresentation,
+    contentWidth: number,
+  ): string[] {
+    const frameWidth = this.frameWidth;
     const options = this.optionsFor(pending);
-    const isDesign = pending.source?.name === "design";
-    const presentation = toolPresentation(pending, contentWidth - CALL_INSET_WIDTH);
-    const display = userFacingToolName(pending.toolName);
-    const title = isDesign
-      ? `Allow ${display} for this design session?`
-      : permissionTitle(presentation.title, pending.source);
-    // Rows sit at the panel inset; a file preview's frame alone runs edge to edge.
-    const rows: string[] = [];
-    const place = (lines: readonly string[], inset = 0): void => {
+    const compact = isComputerUseReview(pending);
+    const title = permissionTitle(presentation.title, pending.source);
+    // Rows sit at the panel inset; the dashed frame around a call's content alone runs edge to edge.
+    const previewRows: string[] = [];
+    const actionRows: string[] = [];
+    const placeInto = (target: string[], lines: readonly string[], inset = 0): void => {
       const lead = " ".repeat(PANEL_PAD_X + inset);
-      for (const line of lines) rows.push(line.length > 0 ? lead + line : line);
+      for (const line of lines) target.push(line.length > 0 ? lead + line : line);
     };
 
-    if (isDesign) {
-      place(styledRawLines(toolSignature(pending), contentWidth, Color.text), CALL_INSET_WIDTH);
-      rows.push("");
+    placeInto(previewRows, presentation.body, presentation.bodyInset);
+    if (presentation.framed !== null) {
+      const rule = panelDashedRuleLine(frameWidth);
+      previewRows.push(rule);
+      placeInto(previewRows, presentation.framed);
+      previewRows.push(rule);
     } else {
-      place(presentation.body, presentation.bodyInset);
-      if (presentation.preview !== null) {
-        const rule = panelDashedRuleLine(frameWidth);
-        rows.push(rule);
-        place(presentation.preview);
-        rows.push(rule);
-      } else {
-        rows.push("");
-      }
-      if (presentation.warning !== null) {
-        place(
-          styledProseLines(`${Glyph.warning} ${presentation.warning}`, contentWidth, Color.warning),
-        );
-        rows.push("");
-      }
-      if (presentation.reason !== null) {
-        place(styledProseLines(presentation.reason, contentWidth, Color.text));
-        rows.push("");
-      }
-      place(wrapProse(styledSegments(presentation.question, Color.text), contentWidth));
+      previewRows.push("");
     }
+    if (presentation.warning !== null) {
+      placeInto(
+        previewRows,
+        styledProseLines(`${Glyph.warning} ${presentation.warning}`, contentWidth, Color.warning),
+      );
+      previewRows.push("");
+    }
+    if (presentation.reason !== null) {
+      placeInto(previewRows, styledProseLines(presentation.reason, contentWidth, Color.text));
+      if (!compact) previewRows.push("");
+    }
+    placeInto(
+      actionRows,
+      wrapProse(styledSegments(presentation.question, Color.text), contentWidth),
+    );
 
     // A choice's label runs on to the frame's right edge before it wraps.
     const choiceWidth = frameWidth - PANEL_PAD_X;
     options.forEach((option, index) => {
-      place(this.renderOptionRow(pending, option, index === this.cursor, choiceWidth));
+      placeInto(
+        actionRows,
+        this.renderOptionRow(pending, option, index === this.cursor, choiceWidth),
+      );
     });
 
     const hints = answeredByChoicesAlone(pending)
       ? undefined
       : this.footerHints(pending, options[this.cursor]);
-    return renderFooterPanel(
-      {
-        title,
-        paddingX: PANEL_PAD_X,
-        bodyPaddingX: 0,
-        // A file prompt's path sits right under its title; any other call follows a blank row.
-        flushTop: !isDesign && presentation.preview !== null,
-        footerHints: hints,
-        footerItalic: false,
-        body: rows,
-      },
-      width,
-    );
+    // Local-only approvals measure the unclipped height and block approval if the full action
+    // does not fit; all other prompts trim only the preview so choices stay on screen.
+    const terminalRows = this.ctx?.terminalRows?.() ?? FALLBACK_TERMINAL_ROWS;
+    const maxRows = pending.localOnly
+      ? Number.MAX_SAFE_INTEGER
+      : Math.max(1, terminalRows - FRAME_BOTTOM_MARGIN.length);
+    const spec: FooterPanelSpec = {
+      title,
+      paddingX: PANEL_PAD_X,
+      bodyPaddingX: 0,
+      flushTop: compact || presentation.framed !== null,
+      footerMarginTop: compact ? 0 : undefined,
+      footerHints: hints,
+      footerItalic: false,
+      fullscreen: true,
+      maxRows,
+      body: [],
+    };
+    const budget = footerPanelBodyBudget(spec, maxRows, frameWidth);
+    if (previewRows.length + actionRows.length <= budget) {
+      spec.body = [...previewRows, ...actionRows];
+    } else {
+      const previewBudget = Math.max(0, budget - actionRows.length);
+      const trimmedPreview =
+        previewBudget === 0
+          ? []
+          : previewBudget === 1
+            ? [listOverflowLine("down", previewRows.length, undefined, PANEL_PAD_X)]
+            : [
+                ...previewRows.slice(0, previewBudget - 1),
+                listOverflowLine(
+                  "down",
+                  previewRows.length - (previewBudget - 1),
+                  undefined,
+                  PANEL_PAD_X,
+                ),
+              ];
+      spec.body = [...trimmedPreview, ...actionRows];
+    }
+    return renderFooterPanel(spec, frameWidth);
   }
 
   private renderOptionRow(

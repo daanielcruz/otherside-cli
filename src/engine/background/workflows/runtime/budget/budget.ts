@@ -1,7 +1,10 @@
+import { WorkflowBudgetExceededError } from "./errors.ts";
+
 export interface WorkflowBudgetState {
   total: number | null;
   spent: () => number;
   remaining: () => number;
+  reserve?: () => () => void;
 }
 
 export interface WorkflowTokenMeter {
@@ -29,8 +32,21 @@ export function createWorkflowBudget(input: {
   meter: WorkflowTokenMeter;
 }): WorkflowBudgetState {
   const total = typeof input.total === "number" && input.total > 0 ? input.total : null;
+  let reserved = 0;
   return {
     total,
+    reserve: () => {
+      if (total !== null && input.meter.spent() + reserved >= total)
+        throw new WorkflowBudgetExceededError(input.meter.spent(), total);
+      reserved++;
+      let released = false;
+      return () => {
+        if (!released) {
+          reserved--;
+          released = true;
+        }
+      };
+    },
     spent: () => input.meter.spent(),
     remaining: () =>
       total === null ? Number.POSITIVE_INFINITY : Math.max(0, total - input.meter.spent()),

@@ -1,8 +1,13 @@
 import { WebSocket as WsClient } from "ws";
 import { providerEndpoint } from "@/devtools/config.ts";
-import type { VoiceTranscriber, VoiceTranscriberCallbacks } from "@/engine/voice/index.ts";
+import type {
+  VoiceConnectOptions,
+  VoiceTranscriber,
+  VoiceTranscriberCallbacks,
+} from "@/engine/voice/index.ts";
 import { uaCli } from "./_infra/fingerprint.ts";
 import { authorizationHeader } from "./auth.ts";
+import { anthropicSignInFor } from "./request-sign-in.ts";
 
 const VOICE_URL = providerEndpoint(
   "anthropic",
@@ -19,8 +24,9 @@ function platformName(): string {
 export async function connectVoice(
   callbacks: VoiceTranscriberCallbacks,
   signal?: AbortSignal,
-  options?: { language?: string | null },
+  options?: VoiceConnectOptions,
 ): Promise<VoiceTranscriber> {
+  const signIn = anthropicSignInFor(options?.session);
   // language is a query param on voice_stream (server rejects unknown codes with 1008).
   const requestedLanguage = options?.language?.trim();
   const language =
@@ -37,8 +43,8 @@ export async function connectVoice(
   });
   const ws = new WsClient(`${VOICE_URL}?${params}`, {
     headers: {
-      Authorization: await authorizationHeader(),
-      "User-Agent": uaCli(),
+      Authorization: await authorizationHeader(signIn),
+      "User-Agent": uaCli(signIn),
       "x-app": "cli",
       "anthropic-client-platform": platformName(),
     },

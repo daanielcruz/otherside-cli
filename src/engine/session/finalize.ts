@@ -1,9 +1,10 @@
-import { existsSync, mkdirSync, unlinkSync } from "node:fs";
-import { appendFile, type FileHandle, open } from "node:fs/promises";
+import { closeSync, existsSync, mkdirSync, openSync, readSync, unlinkSync } from "node:fs";
+import { appendFile } from "node:fs/promises";
 import { dirname } from "node:path";
-import { clearScope, MAIN_TASK_SCOPE } from "@/engine/background/tasks/index.ts";
 import { clearSessionState as clearCodexSessionState } from "@/engine/providers/codex/transport/state.ts";
 import { closeAllSockets as closeCodexSockets } from "@/engine/providers/codex/transport/ws-socket-pool.ts";
+import { discardMetaMessages } from "@/engine/queue/meta-messages.ts";
+import { restampSessionArchive } from "@/engine/session/archive.ts";
 import {
   enqueueWrite,
   invalidateOffsetIndex,
@@ -11,18 +12,20 @@ import {
   recordAppendedLine,
   releaseSessionForkChains,
 } from "@/engine/session/infra.ts";
-import { restampSessionTitles } from "@/engine/session/title/store.ts";
+import { restampLastClient } from "@/engine/session/last-client.ts";
+import { forgetPromptPositions } from "@/engine/session/prompt-position.ts";
+import { customSessionTitleAtExit, restampSessionTitles } from "@/engine/session/title/store.ts";
 import { clearReadStateForScope, MAIN_SCOPE } from "@/engine/tools/builtins/read/state.ts";
-import { forgetDedicatedToolSteer } from "@/engine/tools/dynamic/Bash.ts";
 import { clearAssembledTurn } from "@/engine/translator/assembled.ts";
+import { clearSessionOpening } from "@/engine/translator/opening.ts";
 import { shutdownAll as shutdownAllLspServers } from "@/kernel/lsp/client.ts";
 import { closeAllClients } from "@/kernel/mcp/client/registry.ts";
 import { evictFileHistoryCache } from "@/kernel/storage/file-history.ts";
 import { sessionPathForCwd } from "./paths.ts";
 import { appendRecord, recordsFromLines } from "./persist.ts";
-import type { Session, SessionMetaRecord } from "./record/index.ts";
-import { hasMessageRecords, isMessageRecord } from "./resume.ts";
-import { detachSessionWorktreeHost } from "./worktree.ts";
+import { isMessageRecord, type Session, type SessionMetaRecord } from "./record/index.ts";
+import { hasMessageRecords, resumeExitText } from "./resume.ts";
+import { detachSessionWorktreeHost, latchedWorktreeName } from "./worktree.ts";
 
 const OBVIOUSLY_NONEMPTY_BYTES = 64 * 1024;
 
@@ -30,24 +33,31 @@ export function cleanupSessionHeapState(sessionId: string, cwd: string): void {
   clearReadStateForScope(MAIN_SCOPE);
   clearReadStateForScope(sessionId);
   clearAssembledTurn(sessionId);
-  clearScope(MAIN_TASK_SCOPE);
-  clearScope(sessionId);
+  clearSessionOpening(sessionId);
   releaseSessionForkChains(sessionId);
   evictFileHistoryCache(sessionId);
   clearCodexSessionState(sessionId);
-  forgetDedicatedToolSteer(sessionId);
+  discardMetaMessages(sessionId);
+  forgetPromptPositions(sessionId);
   invalidateOffsetIndex(sessionPathForCwd(cwd, sessionId));
 }
 
-export function hasSessionTranscript(s: Session): boolean {
-  return existsSync(sessionPathForCwd(s.storageCwd, s.id));
+/**
+ * How to come back to a session that is ending, or null when it leaves nothing to come
+ * back to. Never yields: it is written before the teardown starts.
+ */
+export function sessionFarewell(s: Session): string | null {
+  const path = sessionPathForCwd(s.storageCwd, s.id);
+  if (!existsSync(path)) return null;
+  if (!hasMessageRecords(s) && !fileHasMessageRecords(path)) return null;
+  return resumeExitText(s.id, "otherside", latchedWorktreeName(), customSessionTitleAtExit(path));
 }
 
 export async function finalizeSession(s: Session): Promise<void> {
   try {
     const path = sessionPathForCwd(s.storageCwd, s.id);
     if (!hasMessageRecords(s)) {
-      if (!(await fileHasMessageRecords(path))) {
+      if (!fileHasMessageRecords(path)) {
         try {
           unlinkSync(path);
         } catch {}
@@ -89,6 +99,8 @@ export async function finalizeSession(s: Session): Promise<void> {
     } catch {}
     try {
       await restampSessionTitles(path);
+      await restampSessionArchive(path);
+      await restampLastClient(path);
     } catch {}
   } finally {
     cleanupSessionHeapState(s.id, s.storageCwd);
@@ -104,26 +116,25 @@ export async function finalizeSession(s: Session): Promise<void> {
  * the head bytes are read, so a multi-hundred-MB transcript never lands in the
  * heap just to answer "is this file worth keeping".
  */
-async function fileHasMessageRecords(path: string): Promise<boolean> {
-  let handle: FileHandle | null = null;
+function fileHasMessageRecords(path: string): boolean {
   try {
-    handle = await open(path, "r");
-    const buffer = Buffer.allocUnsafe(OBVIOUSLY_NONEMPTY_BYTES + 1);
-    let filled = 0;
-    while (filled < buffer.length) {
-      const { bytesRead } = await handle.read(buffer, filled, buffer.length - filled, filled);
-      if (bytesRead === 0) break;
-      filled += bytesRead;
+    const file = openSync(path, "r");
+    try {
+      const buffer = Buffer.allocUnsafe(OBVIOUSLY_NONEMPTY_BYTES + 1);
+      let filled = 0;
+      while (filled < buffer.length) {
+        const bytesRead = readSync(file, buffer, filled, buffer.length - filled, filled);
+        if (bytesRead === 0) break;
+        filled += bytesRead;
+      }
+      if (filled > OBVIOUSLY_NONEMPTY_BYTES) return true;
+      const raw = buffer.subarray(0, filled).toString("utf8");
+      return recordsFromLines(raw.split("\n")).some(isMessageRecord);
+    } finally {
+      closeSync(file);
     }
-    if (filled > OBVIOUSLY_NONEMPTY_BYTES) return true;
-    const raw = buffer.subarray(0, filled).toString("utf8");
-    return recordsFromLines(raw.split("\n")).some(isMessageRecord);
   } catch {
     return false;
-  } finally {
-    try {
-      await handle?.close();
-    } catch {}
   }
 }
 

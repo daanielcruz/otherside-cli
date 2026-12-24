@@ -41,6 +41,7 @@ const skillEntry: Extract<SettledEntry, { kind: "skill" }> = {
   skillName: "fixture",
   text: "",
   isError: false,
+  isActive: true,
 };
 const userEntry: Extract<SettledEntry, { kind: "user" }> = {
   kind: "user",

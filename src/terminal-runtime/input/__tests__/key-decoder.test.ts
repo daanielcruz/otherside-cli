@@ -59,6 +59,44 @@ describe("terminal input decoding", () => {
     ]);
   });
 
+  it("separates a version report split at any byte from keys on both sides", () => {
+    const reply = "\x1bP>|tmux 3.6a\x1b\\";
+    for (let split = 1; split < reply.length; split++) {
+      const versions: string[] = [];
+      const listen = (version: string) => versions.push(version);
+      const [first, state] = decodeTerminalInput(
+        FRESH_INPUT_DECODE_STATE,
+        Buffer.from("x" + reply.slice(0, split)),
+        listen,
+      );
+      expect(versions).toEqual([]);
+      expect(first).toEqual([expect.objectContaining({ kind: "key", sequence: "x" })]);
+      const [last, final] = decodeTerminalInput(state, reply.slice(split) + "\x1b[Ay", listen);
+      expect(versions).toEqual(["tmux 3.6a"]);
+      expect(last).toEqual([
+        expect.objectContaining({ kind: "key", name: "up" }),
+        expect.objectContaining({ kind: "key", sequence: "y" }),
+      ]);
+      expect(final.pending).toBe("");
+    }
+  });
+
+  it("never claims pasted, unterminated or BEL-terminated input as a version", () => {
+    const versions: string[] = [];
+    const listen = (version: string) => versions.push(version);
+    const body = "\x1bP>|tmux 3.6a";
+    const [, paste] = decodeTerminalInput(FRESH_INPUT_DECODE_STATE, PASTE_START + body, listen);
+    const [pasted] = decodeTerminalInput(paste, "\x1b\\" + PASTE_END, listen);
+    expect(pasted).toEqual([
+      expect.objectContaining({ isPasted: true, sequence: body + "\x1b\\" }),
+    ]);
+    const [ignored] = decodeTerminalInput(FRESH_INPUT_DECODE_STATE, body + "\x07", listen);
+    expect(ignored).toEqual([]);
+    const [, partial] = decodeTerminalInput(FRESH_INPUT_DECODE_STATE, body, listen);
+    decodeTerminalInput(partial, null, listen);
+    expect(versions).toEqual([]);
+  });
+
   it("swallows terminal query replies that have no active request owner", () => {
     const replies = [
       "\x1b[?2026;1$y",

@@ -4,13 +4,13 @@ import {
   mkdtempSync,
   readdirSync,
   readFileSync,
-  rmSync,
   statSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+  DEFAULT_CONFIG,
   loadConfigSync,
   normalizeConfig,
   normalizeWorkflowSizeClass,
@@ -22,28 +22,64 @@ import {
   writeProjectSettings,
 } from "@/kernel/config/scope.ts";
 import { updateSetting } from "@/kernel/config/update-setting.ts";
+import {
+  type IsolatedTestEnv,
+  isolateTestEnv,
+  restoreEnvVar,
+} from "@/kernel/std/testing/isolate-env.ts";
+import { removeScratch } from "@/kernel/std/testing/remove-scratch.ts";
+import { PROVIDER_ID_VALUES } from "@/kernel/std/types/provider-ids.ts";
+import { isWebSearchFallbackSelection } from "@/kernel/std/types/search.ts";
 
 const TMP = mkdtempSync(join(tmpdir(), "resolver-"));
 const USER_DIR = join(TMP, "user");
 const CWD = join(TMP, "cwd");
+let isolatedEnv: IsolatedTestEnv | undefined;
+let previousPolicyDir: string | undefined;
 
 function writeJson(path: string, value: unknown): void {
   writeFileSync(path, JSON.stringify(value));
 }
 
 beforeEach(() => {
-  rmSync(TMP, { recursive: true, force: true });
+  removeScratch(TMP);
   mkdirSync(USER_DIR, { recursive: true });
   mkdirSync(join(CWD, ".otherside"), { recursive: true });
   mkdirSync(join(TMP, "policy"), { recursive: true });
-  process.env.OTHERSIDE_CONFIG_DIR = USER_DIR;
+  previousPolicyDir = process.env.OTHERSIDE_POLICY_DIR;
+  isolatedEnv = isolateTestEnv({
+    root: TMP,
+    homeDir: join(TMP, "home"),
+    configDir: USER_DIR,
+    remoteHomeDir: USER_DIR,
+  });
   process.env.OTHERSIDE_POLICY_DIR = join(TMP, "policy");
 });
 
 afterEach(() => {
-  delete process.env.OTHERSIDE_CONFIG_DIR;
-  delete process.env.OTHERSIDE_POLICY_DIR;
-  rmSync(TMP, { recursive: true, force: true });
+  isolatedEnv?.restore();
+  isolatedEnv = undefined;
+  restoreEnvVar("OTHERSIDE_POLICY_DIR", previousPolicyDir);
+  removeScratch(TMP);
+});
+
+test("reads the glm provider key as zai without changing model IDs or job order", () => {
+  const saved = {
+    defaultProvider: "glm",
+    defaultModel: "glm-5.3",
+    webSearchFallbackProvider: "glm",
+    imageGenProvider: "glm",
+    fastModeByProvider: { glm: true, zai: false },
+    jobs: { imageParsing: ["glm/glm-5.3", "session", "zai/glm-5.3"], imageGeneration: ["glm"] },
+  };
+  expect(normalizeConfig(JSON.parse(JSON.stringify(saved)))).toMatchObject({
+    defaultProvider: "zai",
+    defaultModel: "glm-5.3",
+    webSearchFallbackProvider: "zai",
+    imageGenProvider: "zai",
+    fastModeByProvider: { zai: false },
+    jobs: { imageParsing: ["zai/glm-5.3", "session"], imageGeneration: ["zai"] },
+  });
 });
 
 describe("workflow size guideline normalization", () => {
@@ -53,6 +89,52 @@ describe("workflow size guideline normalization", () => {
     }
     expect(normalizeConfig({}).workflowSizeGuideline).toBeUndefined();
     expect(normalizeWorkflowSizeClass("invalid")).toBeUndefined();
+  });
+});
+
+describe("WebSearch fallback configuration", () => {
+  test("keeps absent defaults and explicit DuckDuckGo or provider identities", () => {
+    expect(normalizeConfig({}).webSearchFallbackProvider).toBeUndefined();
+    expect(loadConfigSync().webSearchFallbackProvider).toBeUndefined();
+    for (const selection of ["duckduckgo", ...PROVIDER_ID_VALUES] as const) {
+      expect(isWebSearchFallbackSelection(selection)).toBe(true);
+      expect(
+        normalizeConfig({ webSearchFallbackProvider: selection }).webSearchFallbackProvider,
+      ).toBe(selection);
+    }
+  });
+
+  test.each([
+    "gemini",
+    "vertex",
+    "gemini-3.5-flash-lite",
+    "invalid",
+    "",
+    null,
+    42,
+    {},
+  ])("rejects invalid selections rather than persisting a model: %j", async (selection) => {
+    expect(isWebSearchFallbackSelection(selection)).toBe(false);
+    writeJson(join(USER_DIR, "settings.json"), { webSearchFallbackProvider: selection });
+    expect(loadConfigSync().webSearchFallbackProvider).toBeUndefined();
+    await expect(updateSetting("webSearchFallbackProvider", selection as never)).rejects.toThrow();
+  });
+
+  test("persists by provider id and round-trips the explicit DuckDuckGo choice", async () => {
+    await updateSetting("webSearchFallbackProvider", "antigravity");
+    expect(loadConfigSync().webSearchFallbackProvider).toBe("antigravity");
+    expect(resolveConfig(CWD).webSearchFallbackProvider).toBe("antigravity");
+    await updateSetting("webSearchFallbackProvider", "duckduckgo");
+    expect(loadConfigSync().webSearchFallbackProvider).toBe("duckduckgo");
+  });
+
+  test("is user-scoped like the other tool provider selections", async () => {
+    await updateSetting("webSearchFallbackProvider", "antigravity");
+    writeJson(join(CWD, ".otherside", "settings.json"), { webSearchFallbackProvider: "codex" });
+    expect(resolveConfig(CWD).webSearchFallbackProvider).toBe("antigravity");
+    await expect(
+      updateSetting("webSearchFallbackProvider", "codex", { scope: "project", cwd: CWD }),
+    ).rejects.toThrow();
   });
 });
 
@@ -81,6 +163,20 @@ describe("resolveConfig", () => {
     expect(new Set(resolved.disabledMcpServers)).toEqual(new Set(["a", "b", "c"]));
     // scalar only present at user scope is untouched
     expect(resolved.defaultProvider).toBe("anthropic");
+  });
+
+  test("a saved route on a provider the product does not offer loads as the default route", () => {
+    writeJson(join(USER_DIR, "settings.json"), {
+      defaultProvider: "retired-provider",
+      defaultModel: "retired-model",
+    });
+    const defaultRoute = {
+      defaultProvider: DEFAULT_CONFIG.defaultProvider,
+      defaultModel: DEFAULT_CONFIG.defaultModel,
+    };
+
+    expect(loadConfigSync()).toMatchObject(defaultRoute);
+    expect(resolveConfig(CWD)).toMatchObject(defaultRoute);
   });
 
   test("garbage value at project scope is skipped, user base wins", () => {

@@ -63,7 +63,7 @@ function toolCallsFromBlocks(blocks: ContentBlock[]): ChatToolCall[] {
     }));
 }
 
-function messagesToChat(messages: Message[]): ChatMessage[] {
+export function messagesToChat(messages: Message[]): ChatMessage[] {
   const out: ChatMessage[] = [];
   for (const m of messages) {
     if (m.role === "system") {
@@ -124,7 +124,7 @@ function messagesToChat(messages: Message[]): ChatMessage[] {
   return out;
 }
 
-function toolsToChat(tools: unknown[]): unknown[] {
+export function toolsToChat(tools: unknown[]): unknown[] {
   return tools
     .map((t) => {
       const fields = readRawToolDecl(t);

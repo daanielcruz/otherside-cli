@@ -2,6 +2,7 @@ import {
   type BtwTurn,
   type BtwTurnRetry,
   clearBtwTurns,
+  isRealBtwAnswer,
   listBtwTurns,
   subscribeBtwTurns,
 } from "@/store/btw-store/index.ts";
@@ -18,6 +19,7 @@ import { FALLBACK_TERMINAL_ROWS } from "@/ui/chrome/string-view-panel.ts";
 import { writeTextToClipboard } from "@/ui/input/paste/clipboard.ts";
 import type { StringViewPanel } from "@/ui/panels/string-view-types.ts";
 import { Color } from "@/ui/theme/theme.ts";
+import { renderMarkdownLines } from "@/ui/transcript/markdown/string-view-markdown.ts";
 
 /** Rows the surface spends above the response window (history renders on top of these). */
 const HEADER_ROWS = 5;
@@ -27,6 +29,7 @@ const MIN_RESPONSE_ROWS = 5;
 const SCROLL_STEP = 3;
 const VISIBLE_HISTORY_LIMIT = 5;
 const SPINNER_TICK_MS = 80;
+const COPIED_FEEDBACK_MS = 2_000;
 const CONTENT_PAD = "  ";
 const RESPONSE_INDENT = "    ";
 
@@ -35,6 +38,18 @@ export interface BtwPanelProps {
   forkAnswer: (question: string, response: string) => string | null;
   /** Aborts the in-flight answer when the surface closes mid-question. */
   abortPending: () => void;
+}
+
+interface RenderedResponse {
+  lines: string[];
+  overflow: boolean;
+}
+
+interface HintState {
+  turn: BtwTurn;
+  isLive: boolean;
+  hasEarlierHistory: boolean;
+  overflow: boolean;
 }
 
 function summarize(text: string, maxWidth: number): string {
@@ -53,20 +68,26 @@ function retryLabel(retry: BtwTurnRetry): string {
 }
 
 /**
- * The side-question surface: the answer streams into a scrollable window beneath
- * the question line while the main conversation keeps running untouched. Prior
- * answered questions stack above as dim one-liners (capped, with an elision
- * counter); `f` forks the conversation carrying the answered turn, `x` clears
- * the history keeping only a real answer, and any dismiss key closes — history
- * survives the close for the process lifetime.
+ * The side-question surface: shows a spinner while the one-shot answer resolves,
+ * then renders the completed Markdown response in a scrollable window beneath the
+ * question line while the main conversation keeps running untouched. Prior real
+ * answered exchanges stack above as dim one-liners (capped, with an elision
+ * counter) and can be browsed up to 5 back with Shift+←/→, [/], or Tab/Shift+Tab;
+ * `c` copies the viewed answer, `f` forks the conversation carrying the live real
+ * answer, `x` clears earlier history, and any dismiss key closes — history stays
+ * scoped to the active session.
  */
 class BtwPanel implements StringViewPanel {
   private ctx: StringViewContext | undefined;
   private unsubscribe: (() => void) | undefined;
   private spinnerTimer: ReturnType<typeof setInterval> | undefined;
+  private copyTimer: ReturnType<typeof setTimeout> | undefined;
+  private copied = false;
+  private unmounted = false;
   private scrollOffset = 0;
   private forking = false;
-  /** Offset back from the latest turn while ←/→ walks the history; 0 views the latest. */
+  private lastCurrentId: string | undefined;
+  /** Offset back from the latest turn while Shift+←/→, [/], or Tab walks history; 0 views the latest. */
   private viewBack = 0;
 
   constructor(
@@ -76,7 +97,19 @@ class BtwPanel implements StringViewPanel {
 
   mount(ctx: StringViewContext): void {
     this.ctx = ctx;
+    this.unmounted = false;
+    this.lastCurrentId = this.currentTurn()?.id;
     this.unsubscribe = subscribeBtwTurns(() => {
+      const currentId = this.currentTurn()?.id;
+      if (currentId !== this.lastCurrentId) {
+        this.lastCurrentId = currentId;
+        this.viewBack = 0;
+        this.scrollOffset = 0;
+        this.clearCopiedFeedback();
+      } else {
+        const maxBack = this.maxViewBack(this.browsableTurns());
+        if (this.viewBack > maxBack) this.viewBack = maxBack;
+      }
       this.syncSpinner();
       this.ctx?.requestRender();
     });
@@ -85,7 +118,9 @@ class BtwPanel implements StringViewPanel {
   }
 
   unmount(): void {
+    this.unmounted = true;
     this.stopSpinner();
+    this.clearCopiedFeedback();
     this.unsubscribe?.();
     this.unsubscribe = undefined;
     this.ctx = undefined;
@@ -95,13 +130,25 @@ class BtwPanel implements StringViewPanel {
     return listBtwTurns().at(-1);
   }
 
-  private viewedTurn(): BtwTurn | undefined {
+  private browsableTurns(): BtwTurn[] {
     const turns = listBtwTurns();
-    return turns[turns.length - 1 - this.viewBack];
+    const current = turns.at(-1);
+    if (current === undefined) return [];
+    const earlier = turns.slice(0, -1).filter(isRealBtwAnswer).slice(-VISIBLE_HISTORY_LIMIT);
+    return [...earlier, current];
   }
 
-  private settled(turn: BtwTurn | undefined): boolean {
-    return turn !== undefined && turn.status !== "pending";
+  private maxViewBack(browsable: readonly BtwTurn[]): number {
+    return Math.max(0, browsable.length - 1);
+  }
+
+  private clampedViewBack(browsable: readonly BtwTurn[]): number {
+    return Math.min(this.viewBack, this.maxViewBack(browsable));
+  }
+
+  private viewedTurn(browsable: readonly BtwTurn[]): BtwTurn | undefined {
+    const back = this.clampedViewBack(browsable);
+    return browsable[browsable.length - 1 - back];
   }
 
   private syncSpinner(): void {
@@ -120,6 +167,34 @@ class BtwPanel implements StringViewPanel {
     }
   }
 
+  private showCopiedFeedback(): void {
+    this.clearCopiedFeedback();
+    this.copied = true;
+    this.ctx?.requestRender();
+    this.copyTimer = setTimeout(() => {
+      this.copyTimer = undefined;
+      if (this.unmounted) return;
+      this.copied = false;
+      this.ctx?.requestRender();
+    }, COPIED_FEEDBACK_MS);
+  }
+
+  private clearCopiedFeedback(): void {
+    if (this.copyTimer !== undefined) {
+      clearTimeout(this.copyTimer);
+      this.copyTimer = undefined;
+    }
+    this.copied = false;
+  }
+
+  private moveViewBack(nextBack: number): void {
+    if (nextBack === this.viewBack) return;
+    this.viewBack = nextBack;
+    this.scrollOffset = 0;
+    this.clearCopiedFeedback();
+    this.ctx?.requestRender();
+  }
+
   private responseBudget(historyRows: number): number {
     const rows = this.ctx?.terminalRows?.() ?? FALLBACK_TERMINAL_ROWS;
     return Math.max(MIN_RESPONSE_ROWS, rows - HEADER_ROWS - FOOTER_ROWS - historyRows);
@@ -128,9 +203,13 @@ class BtwPanel implements StringViewPanel {
   handleKey(key: KeyEventData): void {
     if (this.forking) return;
     const current = this.currentTurn();
-    const viewed = this.viewedTurn();
-    // Nothing here to take or toggle, so every panel key but the level ones leaves.
-    // The session-exit chords leave too: this overlay must never hold them.
+    const browsable = this.browsableTurns();
+    const maxBack = this.maxViewBack(browsable);
+    const effectiveBack = this.clampedViewBack(browsable);
+    const viewed = this.viewedTurn(browsable);
+
+    // Close keys always dismiss the overlay (and abort any in-flight question).
+    // Session-exit chords leave too: this overlay must never hold them.
     const panelAction = panelKey(key);
     const dismiss =
       panelAction === "close" ||
@@ -142,19 +221,30 @@ class BtwPanel implements StringViewPanel {
       this.close();
       return;
     }
-    if (key.sequence === "x" && listBtwTurns().length > 0) {
-      clearBtwTurns(current?.status === "answered" && !current.synthetic);
+
+    const plainKey = !key.ctrl && !key.meta;
+    if (plainKey && key.sequence === "x" && maxBack > 0) {
+      clearBtwTurns(true);
       this.viewBack = 0;
       this.scrollOffset = 0;
+      this.clearCopiedFeedback();
       this.ctx?.requestRender();
       return;
     }
-    const answered = viewed?.status === "answered" && viewed.response !== null && !viewed.synthetic;
-    if (key.sequence === "c" && answered && viewed.response !== null) {
-      void writeTextToClipboard(viewed.response);
+
+    const realAnswer = viewed !== undefined && isRealBtwAnswer(viewed);
+    if (plainKey && key.sequence === "c" && realAnswer && viewed.response !== null) {
+      const turnId = viewed.id;
+      const text = viewed.response;
+      void writeTextToClipboard(text).then((ok) => {
+        if (!ok || this.unmounted || this.viewedTurn(this.browsableTurns())?.id !== turnId) return;
+        this.showCopiedFeedback();
+      });
       return;
     }
-    if (key.sequence === "f" && answered && viewed.response !== null) {
+
+    const isLiveRealAnswer = effectiveBack === 0 && realAnswer;
+    if (plainKey && key.sequence === "f" && isLiveRealAnswer && viewed.response !== null) {
       const feedback = this.props?.forkAnswer(viewed.question, viewed.response);
       if (feedback !== null && feedback !== undefined) {
         this.forking = true;
@@ -163,18 +253,28 @@ class BtwPanel implements StringViewPanel {
       }
       return;
     }
-    if (panelAction === "back" && this.viewBack < listBtwTurns().length - 1) {
-      this.viewBack += 1;
-      this.scrollOffset = 0;
-      this.ctx?.requestRender();
-      return;
+
+    if (maxBack > 0) {
+      const stepOlder = (key.shift && key.name === "left") || (plainKey && key.sequence === "[");
+      if (stepOlder) {
+        this.moveViewBack(Math.min(maxBack, effectiveBack + 1));
+        return;
+      }
+      const stepNewer = (key.shift && key.name === "right") || (plainKey && key.sequence === "]");
+      if (stepNewer) {
+        this.moveViewBack(Math.max(0, effectiveBack - 1));
+        return;
+      }
+      if (plainKey && key.name === "tab") {
+        const count = maxBack + 1;
+        const nextBack = key.shift
+          ? (effectiveBack - 1 + count) % count
+          : (effectiveBack + 1) % count;
+        this.moveViewBack(nextBack);
+        return;
+      }
     }
-    if (panelAction === "forward" && this.viewBack > 0) {
-      this.viewBack -= 1;
-      this.scrollOffset = 0;
-      this.ctx?.requestRender();
-      return;
-    }
+
     if (key.name === "up" || (key.ctrl && key.name === "p")) {
       this.scrollOffset = Math.max(0, this.scrollOffset - SCROLL_STEP);
       this.ctx?.requestRender();
@@ -188,10 +288,12 @@ class BtwPanel implements StringViewPanel {
 
   render(width: number): string[] {
     const turns = listBtwTurns();
-    const turn = this.viewedTurn();
+    const browsable = this.browsableTurns();
+    const effectiveBack = this.clampedViewBack(browsable);
+    const turn = this.viewedTurn(browsable);
     if (turn === undefined) return [];
     const summaryWidth = Math.max(20, width - 7);
-    const history = turns.filter((t) => t !== turn && t.status === "answered");
+    const history = turns.filter((t) => t !== turn && isRealBtwAnswer(t));
     const visibleHistory = history.slice(-VISIBLE_HISTORY_LIMIT);
     const elided = history.length - visibleHistory.length;
 
@@ -214,29 +316,50 @@ class BtwPanel implements StringViewPanel {
 
     const historyRows = visibleHistory.length + (elided > 0 ? 1 : 0);
     const budget = this.responseBudget(historyRows);
-    for (const line of this.responseLines(turn, width, budget)) lines.push(line);
+    const rendered = this.renderResponse(turn, width, budget);
+    for (const line of rendered.lines) lines.push(line);
 
     lines.push("");
-    lines.push(CONTENT_PAD + this.hintLine(turn));
+    lines.push(
+      CONTENT_PAD +
+        this.hintLine({
+          turn,
+          isLive: effectiveBack === 0,
+          hasEarlierHistory: this.maxViewBack(browsable) > 0,
+          overflow: rendered.overflow,
+        }),
+    );
     return lines.map((line) => cellClip(line, width));
   }
 
-  private responseLines(turn: BtwTurn, width: number, budget: number): string[] {
+  private renderResponse(turn: BtwTurn, width: number, budget: number): RenderedResponse {
     const contentWidth = Math.max(10, width - RESPONSE_INDENT.length - 2);
     if (turn.status === "error" || turn.status === "cancelled") {
       const message = turn.error ?? "(cancelled)";
-      return wrapText(message, contentWidth)
-        .slice(0, budget)
-        .map((l) => RESPONSE_INDENT + renderTextWithStyles(l, { color: Color.error }));
+      const wrapped = wrapText(message, contentWidth).map(
+        (l) => RESPONSE_INDENT + renderTextWithStyles(l, { color: Color.error }),
+      );
+      return this.sliceResponse(wrapped, budget);
     }
     if (turn.response !== null) {
-      const wrapped = wrapText(turn.response, contentWidth);
-      const maxOffset = Math.max(0, wrapped.length - budget);
-      if (this.scrollOffset > maxOffset) this.scrollOffset = maxOffset;
-      const view = wrapped.slice(this.scrollOffset, this.scrollOffset + budget);
-      return view.map((l) => RESPONSE_INDENT + renderTextWithStyles(l, { color: Color.text }));
+      const markdownRows = renderMarkdownLines(turn.response, contentWidth);
+      const formatted =
+        markdownRows.length > 0
+          ? markdownRows.map((l) => (l.length > 0 ? RESPONSE_INDENT + l : ""))
+          : [RESPONSE_INDENT + renderTextWithStyles(turn.response, { color: Color.text })];
+      return this.sliceResponse(formatted, budget);
     }
-    return [RESPONSE_INDENT + this.pendingLine(turn)];
+    return { lines: [RESPONSE_INDENT + this.pendingLine(turn)], overflow: false };
+  }
+
+  private sliceResponse(rows: string[], budget: number): RenderedResponse {
+    const overflow = rows.length > budget;
+    const maxOffset = Math.max(0, rows.length - budget);
+    if (this.scrollOffset > maxOffset) this.scrollOffset = maxOffset;
+    return {
+      lines: rows.slice(this.scrollOffset, this.scrollOffset + budget),
+      overflow,
+    };
   }
 
   private pendingLine(turn: BtwTurn): string {
@@ -255,17 +378,16 @@ class BtwPanel implements StringViewPanel {
     );
   }
 
-  private hintLine(turn: BtwTurn): string {
+  private hintLine({ turn, isLive, hasEarlierHistory, overflow }: HintState): string {
     if (this.forking) return renderTextWithStyles("Forking…", { dim: true });
-    const several = listBtwTurns().length > 1;
+    if (this.copied) return renderTextWithStyles("Copied to clipboard", { color: Color.success });
     const hints: string[] = [];
-    if (several) hints.push("←/→ to switch");
-    else if (this.settled(turn)) hints.push("↑/↓ to scroll");
-    if (turn.status === "answered" && turn.response !== null && !turn.synthetic) {
-      hints.push("c to copy");
-      hints.push("f to fork");
-    }
-    if (several) hints.push("x to clear history");
+    if (overflow) hints.push("↑/↓ to scroll");
+    if (hasEarlierHistory) hints.push("Shift+←/→ or [/] to switch");
+    const realAnswer = isRealBtwAnswer(turn);
+    if (realAnswer) hints.push("c to copy");
+    if (isLive && realAnswer) hints.push("f to fork");
+    if (hasEarlierHistory) hints.push("x to clear history");
     hints.push("Esc to close");
     return renderTextWithStyles(hints.join(" · "), { dim: true });
   }

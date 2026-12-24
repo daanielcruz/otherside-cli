@@ -1,11 +1,13 @@
 import { forgetDeliveredLoopInstructions } from "@/engine/background/loop/autonomous.ts";
 import { findModel } from "@/engine/model/catalog.ts";
+import { invalidateGitStatus } from "@/engine/queue/runtime/git-status.ts";
 import type { AgentDeps } from "@/engine/queue/runtime/turn/types.ts";
 import { groupByApiRound } from "@/engine/session/compact/grouping.ts";
 import { estimateHarnessTokens } from "@/engine/session/compact/harness-baseline.ts";
 import {
   configuredCompactWindow,
   modelAutoCompactTrigger,
+  providerCompactOutputLimit,
 } from "@/engine/session/compact/index.ts";
 import {
   countTokensWithEstimates,
@@ -13,7 +15,9 @@ import {
   type UsageSnapshot,
 } from "@/engine/session/compact/token-count.ts";
 import { restampSessionTitles, sessionPathForCwd } from "@/engine/session/index.ts";
+import { clearSessionOpening } from "@/engine/translator/opening.ts";
 import type { InjectionQueue } from "@/harness/composer/injections.ts";
+import { isEnvTruthy } from "@/kernel/std/proc/env.ts";
 import type { Message } from "@/kernel/std/types/message.ts";
 import type { ProviderId } from "@/kernel/std/types/provider-ids.ts";
 import type { ContextRoom, RequestContext } from "@/kernel/std/types/request.ts";
@@ -23,8 +27,21 @@ import type { ContextRoom, RequestContext } from "@/kernel/std/types/request.ts"
  * and anything delivered only into the discarded history is delivered again.
  */
 export function afterCompactionBoundary(session: AgentDeps["session"]): void {
+  clearSessionOpening(session.id);
+  invalidateGitStatus();
   void restampSessionTitles(sessionPathForCwd(session.storageCwd, session.id)).catch(() => {});
   forgetDeliveredLoopInstructions();
+}
+
+/** Whether the session may compact on its own: the setting and both disable knobs allow it. */
+export function automaticCompactionAllowed(
+  config: Pick<AgentDeps["config"], "autoCompact">,
+): boolean {
+  return (
+    config.autoCompact !== false &&
+    !isEnvTruthy(process.env.OTHERSIDE_DISABLE_COMPACT) &&
+    !isEnvTruthy(process.env.OTHERSIDE_DISABLE_AUTO_COMPACT)
+  );
 }
 
 // Consecutive summarization failures that pause auto-compaction until the
@@ -48,7 +65,6 @@ export interface CompactOrchestrationDeps {
   setActiveAbortController(ctrl: AbortController | null): void;
   injections: InjectionQueue;
   makeCtx(): RequestContext;
-  clearNestedMemory?: () => void;
 }
 
 export function computeUsedContextTokens(
@@ -81,6 +97,7 @@ export function contextRoomFor(
   const threshold = modelAutoCompactTrigger({
     model,
     window: resolveCompactWindow(model),
+    maxOutputTokens: providerCompactOutputLimit({ provider: ctx.provider, model: ctx.model }),
     provider: ctx.provider,
   });
   let claimed = 0;

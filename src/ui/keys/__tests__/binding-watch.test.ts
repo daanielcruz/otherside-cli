@@ -1,7 +1,8 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { removeScratch } from "@/kernel/std/testing/remove-scratch.ts";
 import { appStore } from "@/store/index.ts";
 import { bindingFilePath, reloadBindings, resetBindingsForTests } from "@/ui/keys/binding-file.ts";
 import {
@@ -29,7 +30,7 @@ afterEach(() => {
   publishBindingNotice(0);
   if (priorConfigDir === undefined) delete process.env.OTHERSIDE_CONFIG_DIR;
   else process.env.OTHERSIDE_CONFIG_DIR = priorConfigDir;
-  rmSync(scratch, { recursive: true, force: true });
+  removeScratch(scratch);
   resetBindingsForTests();
 });
 

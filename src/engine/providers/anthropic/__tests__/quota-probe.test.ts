@@ -1,13 +1,13 @@
 import { afterAll, afterEach, beforeEach, describe, expect, it, mock } from "bun:test";
 import { buildResumedSession } from "@/boot/startup-session.ts";
 import * as authModule from "@/engine/providers/anthropic/auth.ts";
+import { STANDARD_SIGN_IN } from "@/engine/providers/anthropic/request-sign-in.ts";
 import { DEFAULT_CONFIG } from "@/kernel/config/config.ts";
-import type { AnthropicTokens } from "@/kernel/storage/credentials.ts";
+import type { AnthropicApiKeyCreds, AnthropicTokens } from "@/kernel/storage/credentials.ts";
 import * as credentialsModule from "@/kernel/storage/credentials.ts";
 import { anthropicUserIdMetadata } from "../metadata.ts";
 import { probeQuotaStatus } from "../quota-probe.ts";
 
-type AnthropicApiKeyCreds = { apiKey: string };
 type ResumedSessionBroker = Parameters<typeof buildResumedSession>[0]["broker"];
 
 function makeAnthropicBroker(): ResumedSessionBroker {
@@ -22,75 +22,41 @@ function makeAnthropicBroker(): ResumedSessionBroker {
   } as ResumedSessionBroker;
 }
 
-// Capture original credentials exports
-const realCredentialsPath = credentialsModule.credentialsPath;
-const realHasCredential = credentialsModule.hasCredential;
-const realHasConfiguredCredential = credentialsModule.hasConfiguredCredential;
-const realHasCodexCredentialSync = credentialsModule.hasCodexCredentialSync;
-const realPROVIDER_FALLBACK_ORDER = credentialsModule.PROVIDER_FALLBACK_ORDER;
-const realFirstLoggedProvider = credentialsModule.firstLoggedProvider;
-const realLoadAll = credentialsModule.loadAll;
-const realLoadFor = credentialsModule.loadFor;
-const realSaveFor = credentialsModule.saveFor;
-const realDeleteFor = credentialsModule.deleteFor;
+function makeOAuthTokens(): AnthropicTokens {
+  return {
+    accessToken: "token-123",
+    refreshToken: "refresh-123",
+    expiresAt: Date.now() + 3_600_000,
+  };
+}
 
-// Capture original auth exports
-const realLogin = authModule.login;
-const realBeginLogin = authModule.beginLogin;
-const realLoginManual = authModule.loginManual;
-const realAuth = authModule.Auth;
-const realAuthorizationHeader = authModule.authorizationHeader;
+const realCredentials = { ...credentialsModule };
+const realAuthModule = { ...authModule };
 
 let mockCreds: AnthropicTokens | AnthropicApiKeyCreds | null = null;
 mock.module("@/kernel/storage/credentials.ts", () => ({
-  credentialsPath: realCredentialsPath,
-  hasCredential: realHasCredential,
-  hasConfiguredCredential: realHasConfiguredCredential,
-  hasCodexCredentialSync: realHasCodexCredentialSync,
-  PROVIDER_FALLBACK_ORDER: realPROVIDER_FALLBACK_ORDER,
-  firstLoggedProvider: realFirstLoggedProvider,
-  loadAll: realLoadAll,
-  loadFor: async (slug: Parameters<typeof realLoadFor>[0]) => {
-    if (slug === "anthropic") {
-      return mockCreds;
-    }
-    return realLoadFor(slug);
+  ...realCredentials,
+  loadFor: async (slug: Parameters<typeof realCredentials.loadFor>[0]) => {
+    if (slug === "anthropic") return mockCreds;
+    return realCredentials.loadFor(slug);
   },
-  saveFor: realSaveFor,
-  deleteFor: realDeleteFor,
+  loadAll: async () => {
+    const { anthropic: _stored, ...others } = await realCredentials.loadAll();
+    return mockCreds ? { ...others, anthropic: mockCreds } : others;
+  },
 }));
 
 const mockAuthHeader = "Bearer token-123";
 mock.module("@/engine/providers/anthropic/auth.ts", () => ({
-  login: realLogin,
-  beginLogin: realBeginLogin,
-  loginManual: realLoginManual,
-  Auth: realAuth,
+  ...realAuthModule,
   authorizationHeader: async () => {
     return mockAuthHeader;
   },
 }));
 
 afterAll(() => {
-  mock.module("@/kernel/storage/credentials.ts", () => ({
-    credentialsPath: realCredentialsPath,
-    hasCredential: realHasCredential,
-    hasConfiguredCredential: realHasConfiguredCredential,
-    hasCodexCredentialSync: realHasCodexCredentialSync,
-    PROVIDER_FALLBACK_ORDER: realPROVIDER_FALLBACK_ORDER,
-    firstLoggedProvider: realFirstLoggedProvider,
-    loadAll: realLoadAll,
-    loadFor: realLoadFor,
-    saveFor: realSaveFor,
-    deleteFor: realDeleteFor,
-  }));
-  mock.module("@/engine/providers/anthropic/auth.ts", () => ({
-    login: realLogin,
-    beginLogin: realBeginLogin,
-    loginManual: realLoginManual,
-    Auth: realAuth,
-    authorizationHeader: realAuthorizationHeader,
-  }));
+  mock.module("@/kernel/storage/credentials.ts", () => realCredentials);
+  mock.module("@/engine/providers/anthropic/auth.ts", () => realAuthModule);
 });
 
 describe("quota-probe", () => {
@@ -119,15 +85,11 @@ describe("quota-probe", () => {
   });
 
   it("should serialize the request body correctly", async () => {
-    mockCreds = {
-      accessToken: "token-123",
-      refreshToken: "refresh-123",
-      expiresAt: Date.now() + 60000,
-    };
+    mockCreds = makeOAuthTokens();
 
     const broker = makeAnthropicBroker();
 
-    await probeQuotaStatus(broker);
+    await probeQuotaStatus(null, broker);
 
     expect(fetchCalls.length).toBe(1);
     const call = fetchCalls[0]!;
@@ -144,20 +106,32 @@ describe("quota-probe", () => {
     expect(parsedBody.messages).toEqual([{ role: "user", content: "quota" }]);
 
     const keys = Object.keys(parsedBody);
-    expect(keys).toEqual(["max_tokens", "messages", "metadata", "model"]);
+    expect(keys).toEqual(["model", "max_tokens", "messages", "metadata"]);
 
     const userIdObj = JSON.parse(parsedBody.metadata.user_id);
     const sessionId = userIdObj.session_id;
 
     const expected = JSON.stringify({
+      model: "claude-haiku-4-5-20251001",
       max_tokens: 1,
       messages: [{ role: "user", content: "quota" }],
       metadata: {
-        user_id: anthropicUserIdMetadata(sessionId),
+        user_id: anthropicUserIdMetadata(sessionId, STANDARD_SIGN_IN),
       },
-      model: "claude-haiku-4-5-20251001",
     });
     expect(requestBody).toBe(expected);
+  });
+
+  it("sends the quota request beta list in order", async () => {
+    mockCreds = makeOAuthTokens();
+
+    await probeQuotaStatus(null, makeAnthropicBroker());
+
+    expect(fetchCalls.length).toBe(1);
+    const headers = new Headers(fetchCalls[0]!.init?.headers);
+    expect(headers.get("anthropic-beta")).toBe(
+      "oauth-2025-04-20,interleaved-thinking-2025-05-14,redact-thinking-2026-02-12,context-management-2025-06-27,prompt-caching-scope-2026-01-05",
+    );
   });
 
   it("should block request if api-key account", async () => {
@@ -167,17 +141,13 @@ describe("quota-probe", () => {
 
     const broker = makeAnthropicBroker();
 
-    await probeQuotaStatus(broker);
+    await probeQuotaStatus(null, broker);
 
     expect(fetchCalls.length).toBe(0);
   });
 
   it("should not trigger probe in print mode", async () => {
-    mockCreds = {
-      accessToken: "token-123",
-      refreshToken: "refresh-123",
-      expiresAt: Date.now() + 60000,
-    };
+    mockCreds = makeOAuthTokens();
 
     const broker = makeAnthropicBroker();
 
@@ -197,11 +167,7 @@ describe("quota-probe", () => {
   });
 
   it("should trigger probe in non-print mode", async () => {
-    mockCreds = {
-      accessToken: "token-123",
-      refreshToken: "refresh-123",
-      expiresAt: Date.now() + 60000,
-    };
+    mockCreds = makeOAuthTokens();
 
     const broker = makeAnthropicBroker();
 

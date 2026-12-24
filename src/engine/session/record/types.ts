@@ -1,6 +1,9 @@
+import type { NestedToolCall, VoiceChatAttachment } from "@/engine/session/record/schema.ts";
 import type { ContextUsageData } from "@/engine/session/usage/context.ts";
 import type { McpCallIdentity } from "@/kernel/mcp/protocol/tool-label.ts";
-import type { TurnNoticeLevel } from "@/kernel/std/types/events.ts";
+import type { AgentMessageAddressing } from "@/kernel/std/types/agent-message.ts";
+import type { ToolProgressMeter, TurnNoticeLevel } from "@/kernel/std/types/events.ts";
+import type { GoalVerdict } from "@/kernel/std/types/goal-verdict.ts";
 import type { ToolResultMeta } from "@/kernel/std/types/message.ts";
 import type { ProviderId, ProviderModelRoute } from "@/kernel/std/types/provider-ids.ts";
 
@@ -30,16 +33,18 @@ export type TranscriptKind =
   | "quota_gutter"
   | "api_error"
   | "ask_answer"
-  | "task_notice";
+  | "task_notice"
+  | "agent_message"
+  | "goal_status"
+  | "instructions_loaded"
+  | "voice_chat"
+  | "voice_line";
 
-export interface NestedToolEntry {
-  toolName: string;
-  args: unknown;
+/** A call an agent made, as its caller's row lists it. */
+export interface NestedToolEntry extends NestedToolCall {
   running: boolean;
   content?: string;
   isError?: boolean;
-  /** Resolved as the row is built, so a folded row names its server as well. */
-  mcpIdentity?: McpCallIdentity;
 }
 
 export type SkillProgressItem =
@@ -87,6 +92,7 @@ export interface TranscriptEntry {
   agentRoute?: ProviderModelRoute;
   agentModel?: string;
   agentProvider?: ProviderId;
+  agentSignInId?: string | null | undefined;
   /** Atomic producer identity when known. Prefer over bare producedBy/producedModel. */
   producedRoute?: ProviderModelRoute;
   producedBy?: string;
@@ -94,6 +100,7 @@ export interface TranscriptEntry {
   isBackgrounded?: boolean;
   streaming?: boolean;
   liveOutput?: string;
+  liveMeter?: ToolProgressMeter;
   skillName?: string;
   progress?: SkillProgressItem[];
   isActive?: boolean;
@@ -105,4 +112,17 @@ export interface TranscriptEntry {
   contextUsage?: ContextUsageData;
   filesRead?: { path: string; numLines: number }[];
   askPayload?: AskAnswerPayload;
+  /** Who wrote an `agent_message` row's text and whom it reached. */
+  agentMessage?: AgentMessageAddressing;
+  /** What a goal check concluded, on a `goal_status` row. */
+  goalVerdict?: GoalVerdict;
+  /** The spoken conversation a `voice_chat` row holds. */
+  voiceChat?: VoiceChatAttachment;
+  /**
+   * Words said aloud in a spoken conversation, and who said them: a request the voice
+   * handed over, or a line the voice exchanged with the user by itself.
+   */
+  spokenBy?: "user" | "model";
+  /** The line that closes a turn of the session's model. */
+  endsTurn?: true;
 }

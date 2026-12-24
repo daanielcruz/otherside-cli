@@ -11,14 +11,14 @@ function metaHeader(): string {
 }
 
 describe("meta size gate", () => {
-  test("measures UTF-16 length, not UTF-8 byte length", () => {
+  test("measures UTF-8 bytes for inline and path scripts", () => {
     // Each accented character is 1 UTF-16 code unit but 2 UTF-8 bytes, so this
     // script is under the code-unit cap but well over the byte cap.
     const padding = "\u00e9".repeat(300_000);
     const script = `${metaHeader()}// ${padding}\n`;
     expect(script.length).toBeLessThanOrEqual(WORKFLOW_SCRIPT_MAX_BYTES);
     expect(Buffer.byteLength(script, "utf8")).toBeGreaterThan(WORKFLOW_SCRIPT_MAX_BYTES);
-    expect(() => parseWorkflowScript(script)).not.toThrow();
+    expect(() => parseWorkflowScript(script)).toThrow(WorkflowParseError);
   });
 
   test("still rejects scripts over the UTF-16 length cap", () => {

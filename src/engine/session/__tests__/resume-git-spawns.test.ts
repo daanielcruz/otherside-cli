@@ -1,9 +1,10 @@
 import { afterAll, beforeAll, describe, expect, it, mock } from "bun:test";
 import * as childProcess from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, parse, toNamespacedPath } from "node:path";
 import { projectConfigKey, updateConfig } from "@/kernel/config/config.ts";
+import { removeScratch } from "@/kernel/std/testing/remove-scratch.ts";
 
 /**
  * Observe the real child-process APIs instead of intercepting PATH: Bun reads
@@ -73,7 +74,7 @@ beforeAll(() => {
 
 afterAll(() => {
   mock.module("node:child_process", () => childProcess);
-  rmSync(fixtureRoot, { recursive: true, force: true });
+  removeScratch(fixtureRoot);
 });
 
 describe("resume-path git spawn gate", () => {

@@ -3,23 +3,20 @@ import {
   buildSubagentEnvTail,
   SUBAGENT_NOTES,
 } from "@/engine/background/subagents/fork/env-tail.ts";
-import { isAllowedInForkDeclarations } from "@/engine/background/subagents/fork/tool-gates.ts";
 import type { ForkSpec } from "@/engine/background/subagents/fork/types.ts";
 import {
   defaultComposeForkSystem,
   defaultComposeForkUserBlock,
 } from "@/engine/contract/defaults/fork-compose.ts";
 import { getProviderConfig } from "@/engine/contract/registry.ts";
-import * as providers from "@/engine/providers/registry.ts";
-import { deferredCatalogFor } from "@/engine/tools/deferred.ts";
-import * as toolRegistry from "@/engine/tools/registry.ts";
-import { midSystemPromotionFor } from "@/engine/translator/assemble.ts";
+import { agentAvailability, announceAvailability } from "@/engine/session/availability/index.ts";
+import { announceOpeningChanges } from "@/engine/session/opening/index.ts";
 import type { ProviderToolDeclaration } from "@/engine/translator/index.ts";
-import { stripSystemReminderWrapper } from "@/harness/composer/reminder-wrapper.ts";
-import { renderDeferredToolsReminder } from "@/harness/reminders/reminders.ts";
-import { isMcpToolName } from "@/kernel/mcp/index.ts";
+import { isBackgroundSession } from "@/harness/routines/bg-session.ts";
+import { openForkScratchpad, scratchpadDir } from "@/harness/routines/scratchpad.ts";
+import type { AvailabilityNotice } from "@/kernel/std/types/availability-notice.ts";
 import type { ContentBlock, Message } from "@/kernel/std/types/message.ts";
-import type { ProviderId } from "@/kernel/std/types/provider-ids.ts";
+import type { OpeningNotice } from "@/kernel/std/types/opening-notice.ts";
 import type { RequestContext } from "@/kernel/std/types/request.ts";
 
 export function composeForkSystem(input: {
@@ -32,48 +29,59 @@ export function composeForkSystem(input: {
   const interpolatedBody = interpolatePlatformPrompts(input.body);
   const envTail = `${SUBAGENT_NOTES}\n\n${buildSubagentEnvTail(input.ctx)}`;
   const fn = getProviderConfig(input.ctx.provider)?.composeForkSystem ?? defaultComposeForkSystem;
-  return fn({
-    name: input.name,
-    body: interpolatedBody,
-    firstPrompt: input.firstPrompt,
-    envTail,
-    ...(input.previousRequestId ? { previousRequestId: input.previousRequestId } : {}),
-  });
+  return fn(
+    {
+      name: input.name,
+      body: interpolatedBody,
+      firstPrompt: input.firstPrompt,
+      envTail,
+      ...(input.previousRequestId ? { previousRequestId: input.previousRequestId } : {}),
+    },
+    input.ctx,
+  );
 }
 
 /**
- * Announces the deferred tools this agent can load via ToolSearch — the names
- * behind its DeferredToolPlaceholder that are absent from its declared roster.
- * On models with the mid-conversation-system beta the announcement travels as
- * a promoted system message after the opening user turn (the translate funnel
- * downgrades its trailing cache ttl); elsewhere it stays a user-turn block.
+ * Tells the agent what changed in what it can load with its own ToolSearch,
+ * at the end of its conversation: the full set at creation, then each change.
+ * A tool its definition declares outright is never announced as loadable.
+ * Returns the notice to record, or null when nothing changed.
  */
-export function appendForkDeferredToolsReminder(
+export function announceForkAvailability(
   fork: Message[],
   ctx: RequestContext,
   spec: ForkSpec,
   declarations: readonly ProviderToolDeclaration[],
-): void {
-  const declared = new Set(declarations.map((declaration) => declaration.name));
-  const allowed = (name: string): boolean =>
-    !declared.has(name) && isAllowedInForkDeclarations(name, spec.allowSet, spec, ctx.agentOwnerId);
-  const provider = providers.get(ctx.provider);
-  const baseNames = deferredCatalogFor(provider.deferredOverrides()).filter(allowed);
-  const mcpNames = toolRegistry
-    .list()
-    .map((handler) => handler.schema.name)
-    .filter((name) => isMcpToolName(name) && allowed(name));
-  if (baseNames.length === 0 && mcpNames.length === 0) return;
-  const reminder = renderDeferredToolsReminder(baseNames, new Set(), mcpNames).trim();
+): AvailabilityNotice | null {
+  const declaredOutright = new Set(
+    (spec.extraDeclarations ?? []).map((declaration) => declaration.name),
+  );
+  // The agent's own search scope decides what it can load, whatever the caller's.
+  const agentScope: RequestContext = {
+    ...ctx,
+    forkAllowSet: spec.allowSet,
+    forkDeferredAllow: spec.deferredAllow,
+  };
+  const current = agentAvailability(
+    agentScope,
+    declarations.map((declaration) => declaration.name),
+    declaredOutright,
+  );
+  return announceAvailability(fork, current);
+}
 
-  const promotion = midSystemPromotionFor(ctx);
-  if (promotion !== "off") {
-    const text = promotion === "unwrapped" ? stripSystemReminderWrapper(reminder) : reminder;
-    fork.push({ role: "system", content: [{ type: "text", text }] });
-    return;
-  }
-  const lastUser = [...fork].reverse().find((msg) => msg.role === "user");
-  if (lastUser) lastUser.content = [...lastUser.content, { type: "text", text: reminder }];
+/**
+ * Tells a fork which scratchpad is its own, at the end of the conversation it
+ * carries. Returns the notice to record, or null when it already knows.
+ */
+export function announceForkScratchpad(
+  fork: Message[],
+  ctx: RequestContext,
+  forkId: string,
+): OpeningNotice | null {
+  if (isBackgroundSession()) return null;
+  const inherited = { cwd: ctx.cwd, files: [], scratchpad: scratchpadDir(ctx) };
+  return announceOpeningChanges(fork, inherited, { scratchpad: openForkScratchpad(ctx, forkId) });
 }
 
 function isWsl(): boolean {
@@ -117,7 +125,7 @@ function interpolatePlatformPrompts(prompt: string): string {
     .replaceAll("{{searchToolsHint}}", searchToolsHint);
 }
 
-export function composeForkUserBlock(providerId: ProviderId, prompt: string): ContentBlock {
-  const fn = getProviderConfig(providerId)?.composeForkUserBlock ?? defaultComposeForkUserBlock;
-  return fn(prompt);
+export function composeForkUserBlock(ctx: RequestContext, prompt: string): ContentBlock {
+  const fn = getProviderConfig(ctx.provider)?.composeForkUserBlock ?? defaultComposeForkUserBlock;
+  return fn(prompt, ctx);
 }

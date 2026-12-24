@@ -2,6 +2,7 @@ import {
   pendingAgentSteerCount,
   subscribeAgentSteers,
 } from "@/engine/background/subagents/fork/steering.ts";
+import { STRUCTURED_OUTPUT_TOOL_NAME } from "@/engine/background/subagents/structured-output.ts";
 import {
   type BackgroundTask,
   list as listBackgroundTasks,
@@ -10,12 +11,19 @@ import {
 import { buildPanelTree } from "@/engine/background/tasks/panel-tree.ts";
 import { aggregateSubtreeProgress } from "@/engine/background/tasks/progress.ts";
 import {
+  conversationOwnerKey,
+  isAnsweredAgent,
+  isSessionBackgroundWork,
+  sessionBackgroundShells,
+} from "@/engine/background/tasks/session-work.ts";
+import {
   listWorkflowTasks,
   subscribeWorkflowTasks,
 } from "@/engine/background/workflows/runtime/store/store.ts";
 import type { WorkflowTaskLifecycle } from "@/engine/background/workflows/runtime/store/types.ts";
 import { computeListWindow } from "@/kernel/std/list-window.ts";
 import { clamp } from "@/kernel/std/math.ts";
+import { formatClockTime } from "@/kernel/std/text/clock-time.ts";
 import { formatDuration, formatTokens } from "@/kernel/std/text/format.ts";
 import { appStore } from "@/store/app-store/index.ts";
 import { overlayStore } from "@/store/overlay-stack/index.ts";
@@ -47,6 +55,7 @@ export interface PanelRowAllocation {
 }
 
 interface AgentStatusParts {
+  waiting?: string;
   statusText: string;
   queuedText: string;
 }
@@ -229,7 +238,7 @@ export class StringViewRunningAgents implements StringComponent {
           width,
           view.panelFocused && view.panelSelection === index + 1,
           view.viewingAgentId === task.id,
-          connectorFor(task, panelAgents, index, agentWindow.from),
+          connectorFor(panelAgents, index),
           labelWidth,
         ),
       );
@@ -268,9 +277,7 @@ export function visiblePanelAgents(
 ): BackgroundTask[] {
   // Finished rows stay listed — "Enter to view · x to clear" — until the store
   // evicts them; the strip never outlives the store's memory of the run.
-  const candidates = allTasks.filter(
-    (task) => task.kind === "agent" && task.isBackgrounded && !task.isSidechain,
-  );
+  const candidates = allTasks.filter((task) => task.kind === "agent" && task.isBackgrounded);
   return buildPanelTree(candidates, focusedTaskId).orderedVisibleNodes.map((node) => ({
     ...node.task,
     depth: node.depth,
@@ -280,24 +287,37 @@ export function visiblePanelAgents(
 }
 
 /**
- * A nested row whose parent scrolled above the window keeps its gutter as a
- * continuation (├, never the closing └), so the branch reads as carried over
- * the fold.
+ * Branches belong to children only: main and top-level agents sit flush, and a
+ * nested row draws its arm plus a pipe for every nested ancestor with a later
+ * sibling, kept intact even above the list window.
  */
-function connectorFor(
-  task: BackgroundTask,
-  ordered: readonly BackgroundTask[],
-  index: number,
-  windowStart: number,
-): string {
-  if (!task.depth || task.depth <= 1) return "";
-  for (let j = index - 1; j >= 0; j--) {
-    if ((ordered[j]?.depth ?? 1) < task.depth) {
-      if (j < windowStart) return "  ".repeat(Math.max(0, task.depth - 2)) + "├ ";
-      break;
-    }
+function connectorFor(ordered: readonly BackgroundTask[], index: number): string {
+  const depth = ordered[index]?.depth ?? 1;
+  if (depth <= 1) return "";
+  const ancestors: number[] = [];
+  let ancestorDepth = depth - 1;
+  for (let cursor = index - 1; cursor >= 0 && ancestorDepth > 1; cursor--) {
+    if ((ordered[cursor]?.depth ?? 1) !== ancestorDepth) continue;
+    ancestors.unshift(cursor);
+    ancestorDepth--;
   }
-  return agentConnector(task);
+  const prefix = ancestors
+    .map((ancestor) => (hasLaterVisibleSibling(ordered, ancestor) ? `${Glyph.boxPipe} ` : "  "))
+    .join("");
+  const branch = hasLaterVisibleSibling(ordered, index)
+    ? Glyph.boxLeftTee
+    : Glyph.boxSharpBottomLeft;
+  return `${prefix}${branch}${Glyph.boxHLine} `;
+}
+
+function hasLaterVisibleSibling(ordered: readonly BackgroundTask[], index: number): boolean {
+  const depth = ordered[index]?.depth ?? 1;
+  for (let cursor = index + 1; cursor < ordered.length; cursor++) {
+    const nextDepth = ordered[cursor]?.depth ?? 1;
+    if (nextDepth < depth) return false;
+    if (nextDepth === depth) return true;
+  }
+  return false;
 }
 
 export function activeWorkflows(): WorkflowTaskLifecycle[] {
@@ -306,13 +326,8 @@ export function activeWorkflows(): WorkflowTaskLifecycle[] {
 
 function hasActiveRows(): boolean {
   return (
-    listBackgroundTasks().some(
-      (task) =>
-        task.kind === "agent" &&
-        task.isBackgrounded &&
-        !task.isSidechain &&
-        task.status === "running",
-    ) || activeWorkflows().length > 0
+    listBackgroundTasks().some((task) => task.kind === "agent" && isSessionBackgroundWork(task)) ||
+    activeWorkflows().length > 0
   );
 }
 
@@ -402,7 +417,12 @@ function renderAgentRow(
     renderTextWithStyles(label, { dim, bold: viewed }) +
     renderTextWithStyles(badge, { dim: true }) +
     fill +
-    descriptionSuffix(task.description, { dim, bold: viewed });
+    descriptionSuffix(
+      status.waiting
+        ? [status.waiting, task.description].filter(Boolean).join(" · ")
+        : task.description,
+      { dim, bold: viewed },
+    );
   const right =
     stopConfirmMessage(task) ??
     renderTextWithStyles(status.statusText, { dim, bold: viewed }) +
@@ -452,8 +472,8 @@ function panelLabelWidth(
   now: number,
 ): number {
   const agentWidths = agents.map(
-    (task) =>
-      stringWidth(agentConnector(task)) +
+    (task, index) =>
+      stringWidth(connectorFor(agents, index)) +
       stringWidth(singleLine(agentRowLabel(task))) +
       stringWidth(hiddenSuffix(task)),
   );
@@ -477,6 +497,22 @@ function buildAgentStatus(
   now: number,
 ): AgentStatusParts {
   const isRunning = task.status === "running";
+  const queuedCount =
+    isRunning && task.forkId !== undefined ? pendingAgentSteerCount(task.forkId) : 0;
+  const queuedText = queuedCount > 0 ? `${queuedCount} queued` : "";
+  if (isAnsweredAgent(task)) {
+    const owner = conversationOwnerKey(task);
+    const count = sessionBackgroundShells(allTasks).filter(
+      (shell) => shell.ownerId === owner,
+    ).length;
+    if (count > 0) {
+      return {
+        waiting: `waiting on ${count} ${count === 1 ? "shell" : "shells"}`,
+        statusText: `since ${formatClockTime(new Date(task.answeredAt))}`,
+        queuedText,
+      };
+    }
+  }
   // A parked fork's elapsed freezes at the park moment: its turn is over even
   // though the task stays alive waiting on owned background work.
   const endRef = isRunning ? (task.parkedAt ?? now) : (task.endedAt ?? task.startedAt);
@@ -484,16 +520,17 @@ function buildAgentStatus(
   const byId = new Map(allTasks.map((entry) => [entry.id, entry]));
   byId.set(task.id, task);
   const progress = aggregateSubtreeProgress(task.id, [...byId.values()]);
-  const parts = [elapsed];
-  if (progress.tokenCount > 0) {
-    parts.push(`${isRunning ? "↓" : "↑"} ${formatTokens(progress.tokenCount)} tokens`);
-  }
-  const queuedCount =
-    isRunning && task.forkId !== undefined ? pendingAgentSteerCount(task.forkId) : 0;
-  return {
-    statusText: parts.join(" · "),
-    queuedText: queuedCount > 0 ? `${queuedCount} queued` : "",
-  };
+  if (progress.tokenCount <= 0) return { statusText: elapsed, queuedText };
+  // The arrow says whether the agent has called a tool, running or finished: an
+  // answered agent's row stays, frozen, with nothing else that reads as running.
+  const arrow = calledATool(task) ? Glyph.arrowDown : Glyph.arrowUp;
+  const statusText = `${elapsed} · ${arrow} ${formatTokens(progress.tokenCount)} tokens`;
+  return { statusText, queuedText };
+}
+
+/** Whether the agent called a tool of its own; the structured answer it returns is not one. */
+function calledATool(task: BackgroundTask): boolean {
+  return task.actions.some((action) => action.toolName !== STRUCTURED_OUTPUT_TOOL_NAME);
 }
 
 /**
@@ -527,17 +564,12 @@ function stopConfirmMessage(task: BackgroundTask): string | null {
   return renderTextWithStyles(message, { color: Color.error });
 }
 
-// A resolved outcome owns the bullet's colour; a live row follows the row's weight.
+// A resolved outcome owns the bullet's colour; a live row, an answered one still
+// holding commands included, follows the row's weight.
 function agentStatusColor(task: BackgroundTask) {
   if (task.status === "completed") return Color.success;
   if (task.status === "error" || task.status === "killed") return Color.error;
   return undefined;
-}
-
-function agentConnector(task: BackgroundTask): string {
-  return task.depth && task.depth > 1
-    ? "  ".repeat(task.depth - 2) + (task.hasLaterSibling ? "├" : "└") + " "
-    : "";
 }
 
 function hiddenSuffix(task: BackgroundTask): string {

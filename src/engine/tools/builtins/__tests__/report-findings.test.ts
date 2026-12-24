@@ -91,4 +91,21 @@ describe("ReportFindings tool handler", () => {
     expect(result.is_error).toBe(true);
     expect(result.content).toContain("must be an array");
   });
+
+  it("declares each finding's optional severity after its category, with the defect stated plainly", () => {
+    const finding = (
+      ReportFindings.schema.inputSchema as {
+        properties: { findings: { items: { properties: Record<string, unknown> } } };
+      }
+    ).properties.findings.items.properties;
+    const names = Object.keys(finding);
+    expect(names.indexOf("severity")).toBe(names.indexOf("category") + 1);
+    expect(finding.severity).toEqual({
+      description:
+        "Set when the review instructions ask for it. important: a bug the change adds or makes worse; pre_existing: a bug that was there before the change; nit: a minor issue",
+      type: "string",
+      enum: ["important", "pre_existing", "nit"],
+    });
+    expect(finding.summary).toEqual({ description: "Statement of the defect", type: "string" });
+  });
 });

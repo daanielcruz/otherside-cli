@@ -5,30 +5,33 @@ import { MAX_AGENT_SPAWN_DEPTH } from "./agent-context.ts";
 export type AgentKind = "main" | "subagent" | "workflow" | "headless" | "bypass-latch";
 
 // Shipped tools that no agent may carry. Tools not shipped in this build
-// (ConnectGitHub, RefreshMcpTools, EndConversation) are omitted.
+// (ConnectGitHub, RefreshMcpTools) are omitted.
 export const ALL_AGENT_DISALLOWED_TOOLS: ReadonlySet<string> = new Set([
   "AskUserQuestion",
+  "EndConversation",
+  "GetGoal",
+  "PauseGoal",
   "ScheduleWakeup",
-  "TaskOutput",
   "WaitForMcpServers",
   "Workflow",
 ]);
 
 export const CUSTOM_AGENT_DISALLOWED_TOOLS: ReadonlySet<string> = new Set(["Workflow"]);
 
-// Async allowlist: from the task family only TaskStop rides along — planning
-// Task tools stay out of async agents. Agent is NOT allowlisted: it rides the
-// spawn-depth rule, which applies to every non-main kind. Every name here has to
-// be a tool we actually register — the set filters an incoming pool, so a name
-// nothing answers to is unreachable and only reads as a tool that exists.
+// Async allowlist. Agent is NOT allowlisted: it rides the spawn-depth rule,
+// which applies to every non-main kind. Every name here has to be a tool we
+// actually register — the set filters an incoming pool, so a name nothing
+// answers to is unreachable and only reads as a tool that exists.
 export const ASYNC_AGENT_ALLOWED_TOOLS: ReadonlySet<string> = new Set([
   "Bash",
   "Read",
+  "AnalyzeAudio",
   "Edit",
   "Write",
   "NotebookEdit",
   "WebFetch",
   "WebSearch",
+  "Monitor",
   "TaskStop",
   "StructuredOutput",
   "ToolSearch",
@@ -57,8 +60,7 @@ export function resolveToolsetFor(kind: AgentKind, ctx: ToolsetCtx): readonly st
   const pool = assembleToolPool(ctx);
   if (kind === "main") return pool;
   // Workflow workers run the standard synchronous-agent filter (full pool
-  // minus the all-agent disallow set), so the planning Task tools flow to
-  // them naturally; only async agents get the allowlist cut.
+  // minus the all-agent disallow set); only async agents get the allowlist cut.
   const filtered = filterToolsForAgent(pool, {
     isAsync: kind !== "workflow",
     isBuiltInAgent: ctx.isBuiltInAgent ?? true,

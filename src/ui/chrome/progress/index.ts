@@ -7,7 +7,8 @@ const SPINNER_FRAMES = ["◰", "◳", "◲", "◱"] as const;
 
 export { pickVerbForTurn, TURN_COMPLETION_VERB } from "@/engine/queue/turn/verb.ts";
 
-const SPINNER_FRAME_MS = 120;
+export const SPINNER_FRAME_MS = 120;
+export const SPINNER_CYCLE_MS = SPINNER_FRAMES.length * SPINNER_FRAME_MS;
 
 export const SHIMMER_TICK_MS = 40;
 export const SHIMMER_PAINT_MS = 100;
@@ -105,8 +106,17 @@ export function turnCompletionText(durationMs: number, doneAt: Date): string {
   return `${TURN_COMPLETION_VERB} for ${formatTurnDuration(durationMs)} · done ${formatClockTime(doneAt)}`;
 }
 
+/** The tail a completion line carries for background work the turn leaves running. */
+export function stillRunningSuffix(runningLabel: string | undefined): string {
+  return runningLabel === undefined ? "" : ` · ${runningLabel} still running`;
+}
+
+// Tips name only Otherside's own commands and the user's skills: a namespaced name
+// ("plugin:command", "server:prompt") comes from an installed plugin or MCP server.
 export function tipAt(index: number): string {
-  const tips = listCompletions("").map((command) => `/${command.name} — ${command.description}`);
+  const tips = listCompletions("")
+    .filter((command) => !command.name.includes(":"))
+    .map((command) => `/${command.name} — ${command.description}`);
   if (tips.length === 0) return "";
   const hash = Math.abs(Math.sin((index + 1) * 12.9898 + 78.233)) * 43758.5453;
   const randomIndex = Math.floor((hash - Math.floor(hash)) * tips.length);

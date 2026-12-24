@@ -1,16 +1,20 @@
 import type { PermissionResolver } from "@/engine/agents/agent-context.ts";
 import type { ParsedHooks } from "@/engine/agents/frontmatter.ts";
 import type { Worktree } from "@/engine/background/subagents/worktree.ts";
+import type { TurnFailure } from "@/engine/queue/turn/turn-error.ts";
 import type { SessionRecord } from "@/engine/session/record/index.ts";
+import type { SkillForkStart } from "@/engine/skills/registry.ts";
 import type { ToolHandler } from "@/engine/tools/contract.ts";
-import type { ProviderToolDeclaration } from "@/engine/translator/index.ts";
+import type { AssembledTurnSnapshot, ProviderToolDeclaration } from "@/engine/translator/index.ts";
 import type { McpServerSpec } from "@/kernel/mcp/index.ts";
+import type { AgentMessageAddressing } from "@/kernel/std/types/agent-message.ts";
 import type { EffortLevel } from "@/kernel/std/types/effort.ts";
-import type { DrainedQueuedMessage, ForkEventSink } from "@/kernel/std/types/events.ts";
+import type { ForkEventSink } from "@/kernel/std/types/events.ts";
 import type { ContentBlock, Message } from "@/kernel/std/types/message.ts";
 import type { PermissionMode } from "@/kernel/std/types/permission-mode.ts";
 import type { RequestContext } from "@/kernel/std/types/request.ts";
 import type { RequestedForkRoute } from "./route-override.ts";
+import type { AgentSteer } from "./steering.ts";
 
 export interface SubagentInvocation {
   subagentType: string;
@@ -21,8 +25,6 @@ export interface SubagentInvocation {
   forkId?: string | undefined;
   modelOverride?: string | undefined;
   providerOverride?: string | undefined;
-  tierOverride?: string | undefined;
-  tierRankOverride?: number | undefined;
   /** The effort the caller asked this agent to run at, settled against the routed model. */
   effortOverride?: EffortLevel | undefined;
   permissionMode?: PermissionMode | undefined;
@@ -34,11 +36,14 @@ export interface SubagentQuotaExhausted {
   model: string;
   resetEpochMs: number | null;
   message: string;
+  /** "rate_limited": throttling or overload that outlasted the retries, not a spent plan. */
+  reason?: "quota" | "rate_limited";
 }
 
 export interface SubagentResult {
   output: string;
   isError: boolean;
+  requestError?: TurnFailure;
   structured?: unknown;
   stopReason?: string;
   outputTokens?: number;
@@ -60,10 +65,13 @@ export type SidechainRecord = Extract<
     type:
       | "user_message"
       | "assistant_message"
+      | "api_error"
       | "tool_call"
       | "tool_result"
       | "usage"
-      | "content_replacement";
+      | "content_replacement"
+      | "attachment"
+      | "compaction_mark";
   }
 >;
 
@@ -75,7 +83,6 @@ export interface ForkSpec {
   prompt: string;
   description?: string | undefined;
   sink?: ForkEventSink | undefined;
-  streamToolInputFor?: ReadonlySet<string> | undefined;
   parentToolCallId?: string | undefined;
   agentId?: string | undefined;
   forkId?: string | undefined;
@@ -84,6 +91,8 @@ export interface ForkSpec {
   // original mode/isolation/directive with resume-time fallbacks.
   preserveDurableSpec?: boolean | undefined;
   inheritParentTurn?: boolean | undefined;
+  /** The parent turn as the fork took it at its creation; a resume finds it here. */
+  parentTurn?: AssembledTurnSnapshot | undefined;
   extraDeclarations?: ProviderToolDeclaration[] | undefined;
   scopedTools?: readonly ToolHandler[] | undefined;
   skillMessages?: Message[] | undefined;
@@ -112,11 +121,14 @@ export interface ForkSpec {
   // Named background agents cannot bubble permission prompts to the parent.
   // Forks and other user-steered sidechains leave this unset.
   shouldAvoidPermissionPrompts?: boolean | undefined;
-  pendingUserInputDrainer?: (() => DrainedQueuedMessage[]) | undefined;
+  pendingUserInputDrainer?: (() => AgentSteer[]) | undefined;
   // Image blocks belonging to `prompt` (agent-view resume with pasted images):
   // persisted with the prompt's user_message record so a later resume rebuilds
   // the conversation with the images, not text alone.
   promptInlineImages?: ContentBlock[] | undefined;
+  // Who sent `prompt`, when another conversation's message resumed the agent:
+  // persisted with the prompt's user_message record so its row names the sender.
+  promptAgentMessage?: AgentMessageAddressing | undefined;
   inlineMcpServers?: readonly McpServerSpec[] | null | undefined;
 }
 
@@ -124,8 +136,15 @@ export interface SkillForkInvocation {
   ctx: RequestContext;
   name: string;
   body: string;
-  prompt: string;
+  /** What the user typed after the command's name; empty when nothing was. */
+  args: string;
+  /** What the skill's agent starts from; absent means its instructions alone. */
+  forkStart?: SkillForkStart | undefined;
+  /** The conversation as it stood when the skill was run; empty or absent when there is none. */
+  conversation?: readonly Message[] | undefined;
   parentToolCallId?: string | undefined;
+  /** A background run passes its task id, so the fork's inbox and transcript answer to it. */
+  forkId?: string;
   permissionResolver: PermissionResolver;
 }
 
@@ -139,6 +158,8 @@ export interface ForkInvocation {
   permissionMode?: PermissionMode | undefined;
   isolation?: "worktree" | undefined;
   // Requested route as a {provider, model} pair. Absent inherits the session
-  // route; a differing pair needs the "Multi-model fork" setting plus approval.
+  // route; a differing pair needs the "Multi-provider" setting plus approval.
   route?: RequestedForkRoute | undefined;
+  /** The result the fork reads for a call its parent left open. */
+  openCallResult?: string | undefined;
 }

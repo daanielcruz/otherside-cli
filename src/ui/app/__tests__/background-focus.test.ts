@@ -60,12 +60,12 @@ describe("background focus navigation", () => {
     expect(nextBackgroundFocusUp(first)).toBe("blur-panel");
   });
 
-  it("keeps shell-only navigation bounded to the shell pill", () => {
+  it("opens the task list from the shell pill when there are no rows below it", () => {
     const idle = focusState({ hasShellPill: true });
     const focused = focusState({ hasShellPill: true, bgPillFocused: true });
 
     expect(nextBackgroundFocusDown(idle)).toBe("focus-shell-pill");
-    expect(nextBackgroundFocusDown(focused)).toBe("none");
+    expect(nextBackgroundFocusDown(focused)).toBe("open-tasks");
     expect(nextBackgroundFocusUp(focused)).toBe("blur-shell-pill");
   });
 });

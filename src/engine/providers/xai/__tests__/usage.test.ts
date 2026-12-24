@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, mock, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -12,6 +12,7 @@ import {
   getRoutingUsage,
   stopUsageSweepTimerForTests,
 } from "@/engine/session/usage/limits.ts";
+import { removeScratch } from "@/kernel/std/testing/remove-scratch.ts";
 import { saveFor } from "@/kernel/storage/credentials.ts";
 
 const originalFetch = global.fetch;
@@ -22,7 +23,7 @@ afterEach(() => {
   global.fetch = originalFetch;
   if (originalConfigDir === undefined) delete process.env.OTHERSIDE_CONFIG_DIR;
   else process.env.OTHERSIDE_CONFIG_DIR = originalConfigDir;
-  if (configDir !== null) rmSync(configDir, { recursive: true, force: true });
+  if (configDir !== null) removeScratch(configDir);
   configDir = null;
   clearRoutingUsage("xai");
   stopUsageSweepTimerForTests();

@@ -1,7 +1,7 @@
 import { applyAgentIdentityToTranscript } from "@/engine/session/record/transcript-update.ts";
 import type { RecordProviderUsageFn } from "@/engine/session/usage/record-provider-usage.ts";
 import type { ForkEvent } from "@/kernel/std/types/events.ts";
-import type { ProviderId, ProviderModelRoute } from "@/kernel/std/types/provider-ids.ts";
+import type { AgentRunRoute, ProviderId } from "@/kernel/std/types/provider-ids.ts";
 import { addLiveOutputTokens } from "@/store/live-tokens/index.ts";
 import { buildSkillCompletionSummary } from "@/ui/transcript/records/skill-completion.ts";
 import type {
@@ -14,7 +14,7 @@ import type {
 export interface ForkEventRouterDeps {
   setTranscript: (value: TranscriptWrite) => void;
   forkToCallIdRef: { current: Map<string, string> };
-  agentModelByCallIdRef: { current: Map<string, ProviderModelRoute> };
+  agentModelByCallIdRef: { current: Map<string, AgentRunRoute> };
   setAgentNested: (
     callId: string,
     mutator: (entries: NestedToolEntry[]) => NestedToolEntry[],
@@ -56,6 +56,13 @@ export function createForkEventRouter(deps: ForkEventRouterDeps): {
       if (existing) out[idx] = mutator(existing);
       return out;
     });
+  };
+
+  const pushSkillText = (forkId: string, text: string): void => {
+    updateSkillEntry(forkId, (entry) => ({
+      ...entry,
+      progress: [...(entry.progress ?? []), { kind: "text", text }],
+    }));
   };
 
   const appendSkillText = (forkId: string, text: string): void => {
@@ -141,16 +148,14 @@ export function createForkEventRouter(deps: ForkEventRouterDeps): {
       const parentCallId = event.parentToolCallId;
       if (parentCallId) {
         forkToCallIdRef.current.set(event.forkId, parentCallId);
-        agentModelByCallIdRef.current.set(parentCallId, {
+        const run: AgentRunRoute = {
           provider: event.provider,
           model: event.model,
-        });
+          ...(event.signInId !== undefined ? { signInId: event.signInId } : {}),
+        };
+        agentModelByCallIdRef.current.set(parentCallId, run);
         setTranscript((t) =>
-          applyAgentIdentityToTranscript(t, parentCallId, {
-            model: event.model,
-            provider: event.provider,
-            name: event.name,
-          }),
+          applyAgentIdentityToTranscript(t, parentCallId, { ...run, name: event.name }),
         );
         return;
       }
@@ -170,7 +175,8 @@ export function createForkEventRouter(deps: ForkEventRouterDeps): {
       ]);
     } else if (event.kind === "fork_text_delta") {
       if (!isAgentFork(event)) {
-        appendSkillText(event.forkId, event.text);
+        if (event.startsReply === true) pushSkillText(event.forkId, event.text);
+        else appendSkillText(event.forkId, event.text);
         // Only skill forks drive the main live meter (their progress block reads
         // it). Agent forks render in their own transcript.
         addLiveOutputTokens(Math.round(event.text.length / 4));
@@ -253,18 +259,29 @@ export function createForkEventRouter(deps: ForkEventRouterDeps): {
         const out = [...t];
         const existing = out[idx];
         if (!existing || existing.kind !== "skill") return out;
+        const summary = buildSkillCompletionSummary(
+          existing.skillName,
+          event.output,
+          event.isError,
+        );
+        // Prose-output skills (e.g. /dream) carry their deliverable in the
+        // fork's final text. The runner appendRecord's it as an
+        // assistant_message, so resume renders it as a markdown bullet row;
+        // mirror that live here so live === resume rather than dropping it.
+        const answer =
+          summary === null && !event.isError && event.output.trim().length > 0
+            ? event.output
+            : null;
         out[idx] = {
           ...existing,
           id: `r_${event.forkId}`,
           isActive: false,
           isError: event.isError,
           completedAt: Date.now(),
+          // The answer reads once, in its own row: the replies that streamed it
+          // leave the progress.
+          ...(answer !== null ? { progress: withoutClosingReplies(existing.progress ?? []) } : {}),
         };
-        const summary = buildSkillCompletionSummary(
-          existing.skillName,
-          event.output,
-          event.isError,
-        );
         if (summary !== null) {
           out.push({
             id: `s_${event.forkId}`,
@@ -272,15 +289,11 @@ export function createForkEventRouter(deps: ForkEventRouterDeps): {
             text: summary,
             isError: event.isError,
           });
-        } else if (!event.isError && event.output.trim().length > 0) {
-          // Prose-output skills (e.g. /dream) carry their deliverable in the
-          // fork's final text. The runner appendRecord's it as an
-          // assistant_message, so resume renders it as a markdown bullet row;
-          // mirror that live here so live === resume rather than dropping it.
+        } else if (answer !== null) {
           out.push({
             id: `c_${event.forkId}`,
             kind: "assistant",
-            text: event.output,
+            text: answer,
           });
         }
         return out;
@@ -289,4 +302,10 @@ export function createForkEventRouter(deps: ForkEventRouterDeps): {
   };
 
   return { routeForkEvent };
+}
+
+/** The prose after a fork's last tool call is its closing reply — the answer it ends on. */
+function withoutClosingReplies(progress: readonly SkillProgressItem[]): SkillProgressItem[] {
+  const lastTool = progress.findLastIndex((item) => item.kind === "tool");
+  return progress.slice(0, lastTool + 1);
 }

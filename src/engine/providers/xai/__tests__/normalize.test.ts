@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { normalizeGrokBody } from "@/engine/providers/xai/normalize.ts";
 
 describe("normalizeGrokBody", () => {
-  test("translates the aux one-shot glm/anthropic-wire fields to the Responses dialect", () => {
+  test("translates the aux one-shot zai/anthropic-wire fields to the Responses dialect", () => {
     const auxBody = {
       model: "grok-composer-2.5-fast",
       input: [{ type: "message", role: "user", content: "hi" }],

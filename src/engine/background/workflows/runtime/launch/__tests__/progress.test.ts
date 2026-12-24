@@ -46,6 +46,22 @@ afterEach(() => {
   resetWorkflowTasksForTests();
 });
 
+it("stores a workflow agent's sign-in with its route, not with the slot", () => {
+  enrollRunningTask();
+  const agent = { index: 1, label: "auditor", state: "start" } as const;
+  const route = { provider: "codex", model: "worker" } as const;
+  recordWorkflowAgentEvent(TASK_ID, { ...agent, route, signInId: "x2" });
+  expect(agentEntry()).toMatchObject({ route, signInId: "x2" });
+  recordWorkflowAgentEvent(TASK_ID, {
+    ...agent,
+    route: { ...route, provider: "xai" },
+    signInId: null,
+  });
+  expect(agentEntry()?.signInId).toBeNull();
+  recordWorkflowAgentEvent(TASK_ID, { ...agent, route, historical: true });
+  expect(agentEntry()?.signInId).toBeUndefined();
+});
+
 describe("an agent waiting for a concurrency slot", () => {
   it("is recorded with no start time, so its row cannot read as running", () => {
     enrollRunningTask();

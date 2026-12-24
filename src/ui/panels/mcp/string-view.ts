@@ -1,25 +1,31 @@
-import {
-  approveProjectMcpServer,
-  disableMcpServer,
-  enableMcpServer,
-  rejectProjectMcpServer,
-} from "@/kernel/mcp/config.ts";
-import { dropClient } from "@/kernel/mcp/index.ts";
+import { redactMcpText } from "@/kernel/mcp/display.ts";
+import { dropClient, refreshMcpTools } from "@/kernel/mcp/index.ts";
+import { expandServerEnvironment } from "@/kernel/mcp/server-config.ts";
 import { errorMessage } from "@/kernel/std/errno.ts";
 import { wrapIndex } from "@/kernel/std/math.ts";
 import type { KeyEventData } from "@/terminal-runtime/input/key-decoder.js";
 import type { StringViewContext } from "@/terminal-runtime/string-view/component.js";
 import { panelKey } from "@/ui/chrome/panel-keys.ts";
-import { FALLBACK_TERMINAL_ROWS } from "@/ui/chrome/string-view-panel.ts";
+import { SPINNER_FRAME_MS } from "@/ui/chrome/progress/index.ts";
+import {
+  FALLBACK_TERMINAL_ROWS,
+  type ScrollBodyResult,
+  scrollKeyAction,
+} from "@/ui/chrome/string-view-panel.ts";
 import { writeTextToClipboard } from "@/ui/input/paste/clipboard.ts";
 import { renderMcpAuth } from "@/ui/panels/mcp/auth-view.ts";
 import {
   handleMcpAuthKey,
+  initialMcpAuthState,
+  type McpAuthOutcome,
   type McpAuthState,
   startMcpAuthentication,
 } from "@/ui/panels/mcp/authentication.ts";
+import { type McpActionOutcome, runConnectionAction } from "@/ui/panels/mcp/connection-actions.ts";
 import {
   groupServerRows,
+  hasStoredSignIn,
+  initialMenuIndex,
   isRemote,
   loadMcpRows,
   type McpMenuOption,
@@ -28,7 +34,8 @@ import {
   serverMenuOptions,
 } from "@/ui/panels/mcp/data.ts";
 import { renderMcpList } from "@/ui/panels/mcp/list.ts";
-import { renderMcpServerDetail } from "@/ui/panels/mcp/server-detail.ts";
+import { authenticatedMessage } from "@/ui/panels/mcp/outcome-messages.ts";
+import { type McpServerBusy, renderMcpServerDetail } from "@/ui/panels/mcp/server-detail.ts";
 import { renderMcpToolDetail, renderMcpToolsList } from "@/ui/panels/mcp/tools.ts";
 import type { StringViewPanel } from "@/ui/panels/string-view-types.ts";
 import { publishPanelTranscriptLine } from "@/ui/panels/transcript-feedback.ts";
@@ -54,12 +61,18 @@ class McpPanel implements StringViewPanel {
   private menuIndex = 0;
   private toolIndex = 0;
   private detailToolIndex = 0;
-  private busy: string | null = null;
+  private scrollOffset = 0;
+  private maxScrollOffset = 0;
+  private scrollPageRows = 1;
+  private busy: McpServerBusy | null = null;
+  /** Why the last action on the open server failed; shown above its menu until the next action. */
+  private serverError: string | null = null;
 
   private auth: McpAuthState | null = null;
   private authAbort: AbortController | null = null;
   private authSubmit: ((input: string) => void) | null = null;
   private authSeq = 0;
+  private spinner: ReturnType<typeof setInterval> | undefined;
 
   constructor(private readonly close: () => void) {}
 
@@ -76,6 +89,7 @@ class McpPanel implements StringViewPanel {
     this.authAbort?.abort();
     this.authAbort = null;
     this.authSubmit = null;
+    this.stopSpinner();
     this.ctx = undefined;
   }
 
@@ -90,8 +104,12 @@ class McpPanel implements StringViewPanel {
         return renderMcpServerDetail({
           server,
           width,
+          terminalRows: this.terminalRows(),
           busy: this.busy,
+          error: this.serverError,
           menuIndex: this.menuIndex,
+          scrollOffset: this.scrollOffset,
+          onScrollState: (state) => this.recordScrollState(state),
         });
       }
       case "tools": {
@@ -108,24 +126,32 @@ class McpPanel implements StringViewPanel {
         const server = ordered[this.serverIndex];
         const tool = server?.inspection.tools[this.detailToolIndex];
         if (!server || !tool) return this.renderList(width);
-        return renderMcpToolDetail({ server, tool, width, terminalRows: this.terminalRows() });
+        return renderMcpToolDetail({
+          server,
+          tool,
+          width,
+          terminalRows: this.terminalRows(),
+          scrollOffset: this.scrollOffset,
+          onScrollState: (state) => this.recordScrollState(state),
+        });
       }
       case "auth":
         if (!this.auth) return this.renderList(width);
-        return renderMcpAuth(this.auth, width);
+        return renderMcpAuth(this.auth, width, undefined, {
+          terminalRows: this.terminalRows(),
+          scrollOffset: this.scrollOffset,
+          onScrollState: (state) => this.recordScrollState(state),
+        });
       default:
         return this.renderList(width);
     }
   }
 
   handleKey(key: KeyEventData): void {
-    if (this.busy && this.authAbort) {
-      if (key.name === "escape") {
-        this.authAbort.abort();
-      }
+    if (this.busy) {
+      if (panelKey(key) === "close") this.close();
       return;
     }
-    if (this.busy) return;
 
     if (panelKey(key) === "close") {
       this.cancelView();
@@ -160,11 +186,34 @@ class McpPanel implements StringViewPanel {
       this.handleToolsKey(key, server);
       return;
     }
-    // tool detail is Esc-only (handled above)
-    if (this.view === "tool" && key.name === "left") {
-      this.view = "tools";
-      this.ctx?.requestRender();
+    if (this.view === "tool") {
+      const nextScroll = scrollKeyAction(key, {
+        offset: this.scrollOffset,
+        maxOffset: this.maxScrollOffset,
+        pageSize: this.scrollPageRows,
+      });
+      if (nextScroll !== undefined) {
+        this.scrollOffset = nextScroll;
+        this.ctx?.requestRender();
+        return;
+      }
+      if (key.name === "left") {
+        this.resetScroll();
+        this.view = "tools";
+        this.ctx?.requestRender();
+      }
     }
+  }
+
+  private recordScrollState(state: ScrollBodyResult): void {
+    this.scrollOffset = state.offset;
+    this.maxScrollOffset = state.maxOffset;
+    this.scrollPageRows = state.pageSize;
+  }
+
+  private resetScroll(): void {
+    this.scrollOffset = 0;
+    this.maxScrollOffset = 0;
   }
 
   private handleListKey(key: KeyEventData, ordered: McpServerRow[]): void {
@@ -178,7 +227,8 @@ class McpPanel implements StringViewPanel {
         this.ctx?.requestRender();
         return;
       case "return":
-        this.menuIndex = 0;
+        this.menuIndex = initialMenuIndex(serverMenuOptions(ordered[this.serverIndex]));
+        this.resetScroll();
         this.view = "server";
         this.ctx?.requestRender();
         return;
@@ -189,6 +239,17 @@ class McpPanel implements StringViewPanel {
   }
 
   private handleServerKey(key: KeyEventData, server: McpServerRow): void {
+    const nextScroll = scrollKeyAction(key, {
+      offset: this.scrollOffset,
+      maxOffset: this.maxScrollOffset,
+      pageSize: this.scrollPageRows,
+      pageOnly: true,
+    });
+    if (nextScroll !== undefined) {
+      this.scrollOffset = nextScroll;
+      this.ctx?.requestRender();
+      return;
+    }
     const options = serverMenuOptions(server);
     switch (key.name) {
       case "up":
@@ -205,8 +266,8 @@ class McpPanel implements StringViewPanel {
         return;
       }
       case "left":
-        this.view = "list";
-        this.ctx?.requestRender();
+        this.resetScroll();
+        this.returnToList();
         return;
     }
   }
@@ -225,11 +286,13 @@ class McpPanel implements StringViewPanel {
       case "return":
         if (tools[this.toolIndex]) {
           this.detailToolIndex = this.toolIndex;
+          this.resetScroll();
           this.view = "tool";
           this.ctx?.requestRender();
         }
         return;
       case "left":
+        this.resetScroll();
         this.view = "server";
         this.ctx?.requestRender();
         return;
@@ -237,6 +300,17 @@ class McpPanel implements StringViewPanel {
   }
 
   private handleAuthKey(key: KeyEventData): void {
+    const nextScroll = scrollKeyAction(key, {
+      offset: this.scrollOffset,
+      maxOffset: this.maxScrollOffset,
+      pageSize: this.scrollPageRows,
+      pageOnly: true,
+    });
+    if (nextScroll !== undefined) {
+      this.scrollOffset = nextScroll;
+      this.ctx?.requestRender();
+      return;
+    }
     if (isCopyKey(key) && this.auth?.url) {
       this.copyAuthUrl(this.auth.url);
       return;
@@ -338,21 +412,50 @@ class McpPanel implements StringViewPanel {
       return;
     }
     if (this.view === "server") {
-      this.view = "list";
-      this.ctx?.requestRender();
+      this.returnToList();
       return;
     }
     this.close();
   }
 
+  /** The list is met again from its top, whichever server was open. */
+  private returnToList(): void {
+    this.serverError = null;
+    this.serverIndex = 0;
+    this.view = "list";
+    this.ctx?.requestRender();
+  }
+
+  /** Esc during a sign-in abandons it and returns to the server it was started from. */
   private cancelAuth(): void {
     this.authSeq += 1;
+    this.endAuth();
+    this.view = "server";
+    this.ctx?.requestRender();
+  }
+
+  private endAuth(): void {
     this.authAbort?.abort();
     this.authAbort = null;
     this.authSubmit = null;
     this.auth = null;
-    this.view = "list";
-    this.ctx?.requestRender();
+    this.stopSpinner();
+  }
+
+  private isCurrentAuth(sequence: number): boolean {
+    return sequence === this.authSeq && !this.cancelled;
+  }
+
+  /** Animates the spinner of a sign-in or reconnect screen until it is stopped. */
+  private startSpinner(): void {
+    this.stopSpinner();
+    this.spinner = setInterval(() => this.ctx?.requestRender(), SPINNER_FRAME_MS);
+  }
+
+  private stopSpinner(): void {
+    if (this.spinner === undefined) return;
+    clearInterval(this.spinner);
+    this.spinner = undefined;
   }
 
   private setAuth(auth: McpAuthState): void {
@@ -373,63 +476,116 @@ class McpPanel implements StringViewPanel {
     this.setAuth({ ...this.auth, urlCopied: false });
   }
 
-  private async beginAuth(serverName: string, baseUrl: string, scope?: string): Promise<void> {
+  /**
+   * A server that connected, disconnected, or changed state offers a different set
+   * of tools; the set the model is given is rebuilt so it matches what this panel
+   * lists, instead of waiting for a restart or a /reload.
+   */
+  private async refreshModelTools(): Promise<void> {
+    try {
+      await refreshMcpTools(process.cwd());
+    } catch {
+      // The panel still shows the server's own state; the next refresh retries.
+    }
+  }
+
+  private async beginAuth(server: McpServerRow): Promise<void> {
+    const config = expandServerEnvironment(server.config);
+    if (config.type !== "http" && config.type !== "sse") return;
     const sequence = ++this.authSeq;
     const controller = new AbortController();
+    const wasAuthenticated = hasStoredSignIn(server);
     this.authAbort = controller;
     this.authSubmit = null;
-    this.auth = {
-      serverName,
-      url: "",
-      status: "running",
-      message: "Starting authorization…",
-      pasted: "",
-    };
+    this.serverError = null;
+    this.auth = initialMcpAuthState(server.name);
     this.view = "auth";
+    this.startSpinner();
     this.ctx?.requestRender();
 
     await startMcpAuthentication({
-      serverName,
-      baseUrl,
-      scope,
+      serverName: server.name,
+      baseUrl: config.url,
+      scope: config.oauthScopes,
+      ...(config.oauth?.clientId ? { clientId: config.oauth.clientId } : {}),
+      ...(config.oauth?.callbackPort ? { callbackPort: config.oauth.callbackPort } : {}),
+      ...(server.inspection.authChallenge ? { challenge: server.inspection.authChallenge } : {}),
       controller,
       sequence,
-      isCurrent: (currentSequence) => currentSequence === this.authSeq && !this.cancelled,
+      isCurrent: (currentSequence) => this.isCurrentAuth(currentSequence),
       setSubmit: (submit) => {
         this.authSubmit = submit;
       },
-      setAuth: (auth) => {
-        this.auth = auth;
-      },
-      requestRender: () => this.ctx?.requestRender(),
-      reload: () => this.reload(),
+      setAuth: (auth) => this.setAuth(auth),
+      settle: (outcome) => void this.settleAuth(server, sequence, wasAuthenticated, outcome),
     });
   }
 
-  private async runServerAction(server: McpServerRow, option: McpMenuOption): Promise<void> {
-    if (option.id === "trust" || option.id === "trustAll" || option.id === "reject") {
-      const approved = option.id !== "reject";
-      this.busy = `${approved ? "Approving" : "Rejecting"} ${server.name}`;
-      this.ctx?.requestRender();
-      try {
-        if (approved) {
-          await approveProjectMcpServer(process.cwd(), server.name, option.id === "trustAll");
-        } else {
-          await rejectProjectMcpServer(process.cwd(), server.name);
-        }
-        publishPanelTranscriptLine(
-          "/mcp",
-          approved ? `MCP "${server.name}" approved` : `MCP "${server.name}" rejected`,
-        );
-      } finally {
-        this.view = "list";
-        this.menuIndex = 0;
-        this.busy = null;
-        this.reload();
-      }
+  /**
+   * A refused sign-in returns to the server with the reason above its menu, ready to
+   * retry. A saved one reconnects the server with the new credentials while the
+   * sign-in screen stays up, then closes the panel and reports how that went.
+   */
+  private async settleAuth(
+    server: McpServerRow,
+    sequence: number,
+    wasAuthenticated: boolean,
+    outcome: McpAuthOutcome,
+  ): Promise<void> {
+    if (!this.isCurrentAuth(sequence)) return;
+    if (outcome.kind === "failed") {
+      this.endAuth();
+      this.settleAction({ kind: "server", error: outcome.message });
       return;
     }
+    try {
+      await dropClient(server.name, server.config);
+      const inspection = await resolveInspection(server.name, server.config, server.enabled, false);
+      await this.refreshModelTools();
+      if (!this.isCurrentAuth(sequence)) return;
+      const message = authenticatedMessage({
+        serverName: server.name,
+        config: server.config,
+        inspection,
+        wasAuthenticated,
+      });
+      this.endAuth();
+      this.settleAction({ kind: "close", message });
+    } catch (error: unknown) {
+      if (!this.isCurrentAuth(sequence)) return;
+      this.endAuth();
+      this.settleAction({
+        kind: "server",
+        error: redactMcpText(errorMessage(error), server.config),
+      });
+    }
+  }
 
+  /**
+   * Lands the panel where a settled action reports, the same moment it settles. A
+   * panel already released with Esc still reports under `/mcp` what it would have shown.
+   */
+  private settleAction(outcome: McpActionOutcome): void {
+    this.busy = null;
+    this.stopSpinner();
+    if (outcome.kind === "close") {
+      if (!this.cancelled) this.close();
+      publishPanelTranscriptLine("/mcp", outcome.message.text, outcome.message.isError);
+      return;
+    }
+    if (this.cancelled) {
+      if (outcome.kind === "server") publishPanelTranscriptLine("/mcp", outcome.error, true);
+      return;
+    }
+    this.serverError = outcome.kind === "server" ? outcome.error : null;
+    if (outcome.kind === "list") this.serverIndex = 0;
+    this.view = outcome.kind;
+    this.reload();
+    this.ctx?.requestRender();
+  }
+
+  private async runServerAction(server: McpServerRow, option: McpMenuOption): Promise<void> {
+    this.serverError = null;
     if (option.id === "tools") {
       this.toolIndex = 0;
       this.detailToolIndex = 0;
@@ -437,50 +593,22 @@ class McpPanel implements StringViewPanel {
       this.ctx?.requestRender();
       return;
     }
-
-    if (option.id === "authenticate") {
-      if (!isRemote(server.config)) return;
-      await this.beginAuth(server.name, server.config.url, server.config.oauthScopes);
+    if (option.id === "authenticate" || option.id === "reauthenticate") {
+      if (isRemote(server.config)) await this.beginAuth(server);
       return;
     }
-
-    if (option.id === "reconnect") {
-      this.busy = `Reconnecting to ${server.name}`;
-      this.ctx?.requestRender();
-      try {
-        await dropClient(server.name, server.config);
-        const inspection = await resolveInspection(
-          server.name,
-          server.config,
-          server.enabled,
-          false,
-        );
-        if (!this.cancelled) {
-          this.rows = this.rows.map((row) =>
-            row.name === server.name ? { ...row, inspection } : row,
-          );
-        }
-      } finally {
-        this.busy = null;
-        this.ctx?.requestRender();
-      }
-      return;
-    }
-
-    // toggle enable/disable
-    this.busy = `${server.enabled ? "Disabling" : "Enabling"} ${server.name}`;
-    this.ctx?.requestRender();
-    try {
-      await dropClient(server.name, server.config);
-      await (server.enabled
-        ? disableMcpServer(process.cwd(), server.name)
-        : enableMcpServer(process.cwd(), server.name));
-    } finally {
-      this.view = "list";
-      this.menuIndex = 0;
-      this.busy = null;
-      this.reload();
-    }
+    await runConnectionAction(
+      { server, action: option.id },
+      {
+        start: (busy) => {
+          this.busy = busy;
+          this.startSpinner();
+          this.ctx?.requestRender();
+        },
+        refreshTools: () => this.refreshModelTools(),
+        settle: (outcome) => this.settleAction(outcome),
+      },
+    );
   }
 }
 

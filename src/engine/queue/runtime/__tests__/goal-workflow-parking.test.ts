@@ -74,14 +74,9 @@ describe("goal background workflow parking", () => {
     const events = await turnEvents(turnHost(sessionId));
 
     expect(fake.calls()).toBe(1);
-    expect(events).toContainEqual({
-      kind: "goal_paused_bg",
-      condition: "workflow completes",
-      iteration: 0,
-      runningBackgroundTasks: 1,
-    });
+    expect(getActiveGoal(sessionId)?.deferral).toBeDefined();
     expect(events.some((event) => event.kind === "goal_eval_start")).toBe(false);
-    expect(events.some((event) => event.kind === "goal_not_met")).toBe(false);
+    expect(events.some((event) => event.kind === "goal_verdict")).toBe(false);
     expect(events.some((event) => event.kind === "goal_continue")).toBe(false);
     expect(getActiveGoal(sessionId)).toBeDefined();
   });
@@ -101,14 +96,9 @@ describe("goal background workflow parking", () => {
     const events = await turnEvents(turnHost(sessionId));
 
     expect(fake.calls()).toBe(1);
-    expect(events).toContainEqual({
-      kind: "goal_paused_bg",
-      condition: "shell completes",
-      iteration: 0,
-      runningBackgroundTasks: 1,
-    });
+    expect(getActiveGoal(sessionId)?.deferral).toBeDefined();
     expect(events.some((event) => event.kind === "goal_eval_start")).toBe(false);
-    expect(events.some((event) => event.kind === "goal_not_met")).toBe(false);
+    expect(events.some((event) => event.kind === "goal_verdict")).toBe(false);
     expect(events.some((event) => event.kind === "goal_continue")).toBe(false);
     expect(getActiveGoal(sessionId)).toBeDefined();
   });
@@ -131,7 +121,7 @@ describe("goal background workflow parking", () => {
     const events = await turnEvents(host);
 
     expect(fake.calls()).toBe(2);
-    expect(events.filter((event) => event.kind === "goal_paused_bg")).toHaveLength(2);
+    expect(events.some((event) => event.kind === "goal_eval_start")).toBe(false);
     const checkIn = host.deps.session.messages.find(
       (message) =>
         message.role === "user" &&
@@ -162,12 +152,14 @@ describe("goal background workflow parking", () => {
     const events = await turnEvents(turnHost(sessionId));
 
     expect(fake.calls()).toBe(2);
-    expect(events.some((event) => event.kind === "goal_paused_bg")).toBe(false);
-    expect(events).toContainEqual({
-      kind: "goal_met",
-      condition: "no work remains",
-      iteration: 1,
-    });
+    expect(events).toContainEqual(
+      expect.objectContaining({
+        kind: "goal_verdict",
+        outcome: "met",
+        condition: "no work remains",
+        iteration: 1,
+      }),
+    );
     expect(getActiveGoal(sessionId)).toBeUndefined();
   });
 
@@ -184,12 +176,14 @@ describe("goal background workflow parking", () => {
     const events = await turnEvents(turnHost(sessionId));
 
     expect(fake.calls()).toBe(2);
-    expect(events.some((event) => event.kind === "goal_paused_bg")).toBe(false);
-    expect(events).toContainEqual({
-      kind: "goal_met",
-      condition: "no work remains",
-      iteration: 1,
-    });
+    expect(events).toContainEqual(
+      expect.objectContaining({
+        kind: "goal_verdict",
+        outcome: "met",
+        condition: "no work remains",
+        iteration: 1,
+      }),
+    );
     expect(getActiveGoal(sessionId)).toBeUndefined();
   });
 

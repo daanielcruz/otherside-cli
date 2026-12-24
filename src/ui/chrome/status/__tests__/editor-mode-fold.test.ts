@@ -1,21 +1,10 @@
-import { afterAll, afterEach, beforeEach, describe, expect, it } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import chalk from "chalk";
-
-// Background tasks persist under the config root, so this suite runs against a
-// disposable one rather than the reader's.
-const CONFIG_DIR = mkdtempSync(join(tmpdir(), "otherside-editor-mode-"));
-const PREVIOUS_CONFIG_DIR = process.env.OTHERSIDE_CONFIG_DIR;
-process.env.OTHERSIDE_CONFIG_DIR = CONFIG_DIR;
-
-const { clear: clearTasks } = await import("@/engine/background/tasks/index.ts");
-const { registerAllProviders } = await import("@/engine/providers/bootstrap.ts");
-const { appStore, dispatch } = await import("@/store/app-store/index.ts");
-const { setPromptEditorMode, setPromptSearch } = await import("@/store/prompt/index.ts");
-const { stripAnsi } = await import("@/terminal-runtime/text/presentation-sequences.js");
-const { StringViewStatusBar } = await import("@/ui/chrome/status/string-view-status-bar.ts");
+import { registerAllProviders } from "@/engine/providers/bootstrap.ts";
+import { appStore, dispatch } from "@/store/app-store/index.ts";
+import { setPromptEditorMode, setPromptSearch } from "@/store/prompt/index.ts";
+import { stripAnsi } from "@/terminal-runtime/text/presentation-sequences.js";
+import { StringViewStatusBar } from "@/ui/chrome/status/string-view-status-bar.ts";
 
 const originalColorLevel = chalk.level;
 const initialAppState = appStore.getState();
@@ -33,24 +22,16 @@ beforeEach(() => {
       effort: "high",
       fastMode: false,
       permissionMode: "yolo",
-      orchestrationMode: "disabled",
+      multiProvider: false,
     },
   });
-  clearTasks();
 });
 
 afterEach(() => {
-  clearTasks();
   setPromptEditorMode(null);
   setPromptSearch(null);
   appStore.setState(() => initialAppState);
   chalk.level = originalColorLevel;
-});
-
-afterAll(() => {
-  if (PREVIOUS_CONFIG_DIR === undefined) delete process.env.OTHERSIDE_CONFIG_DIR;
-  else process.env.OTHERSIDE_CONFIG_DIR = PREVIOUS_CONFIG_DIR;
-  rmSync(CONFIG_DIR, { recursive: true, force: true });
 });
 
 function statusRow(width = 100): string[] {

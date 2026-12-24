@@ -1,8 +1,10 @@
 import { afterEach, beforeEach, describe, expect, mock, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expiresMsFor, forceRefreshTokens } from "@/engine/providers/xai/auth.ts";
+import { type IsolatedTestEnv, isolateTestEnv } from "@/kernel/std/testing/isolate-env.ts";
+import { removeScratch } from "@/kernel/std/testing/remove-scratch.ts";
 import { saveFor } from "@/kernel/storage/credentials.ts";
 
 const FIVE_MIN = 5 * 60 * 1000;
@@ -28,10 +30,11 @@ describe("expiresMsFor", () => {
 describe("xai OAuth refresh", () => {
   const originalFetch = globalThis.fetch;
   let configDir: string;
+  let isolatedEnv: IsolatedTestEnv | undefined;
 
   beforeEach(async () => {
     configDir = mkdtempSync(join(tmpdir(), "xai-oauth-test-"));
-    process.env.OTHERSIDE_CONFIG_DIR = configDir;
+    isolatedEnv = isolateTestEnv({ root: configDir, configDir, remoteHomeDir: configDir });
     await saveFor("xai", {
       accessToken: "stale_access",
       refreshToken: "stale_refresh",
@@ -41,8 +44,9 @@ describe("xai OAuth refresh", () => {
 
   afterEach(() => {
     globalThis.fetch = originalFetch;
-    delete process.env.OTHERSIDE_CONFIG_DIR;
-    rmSync(configDir, { recursive: true, force: true });
+    isolatedEnv?.restore();
+    isolatedEnv = undefined;
+    removeScratch(configDir);
   });
 
   test("adopts the persisted winner after invalid_grant", async () => {

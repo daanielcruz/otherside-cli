@@ -3,19 +3,21 @@ import {
   get as getBackgroundTask,
   list as listBackgroundTasks,
   removeTaskTree,
+  stopAllAgentsForUser,
   stopTaskForUser,
 } from "@/engine/background/tasks/background.ts";
 import { killWorkflowTask } from "@/engine/background/workflows/runtime/store/store.ts";
 import { appStore, dispatch } from "@/store/app-store/index.ts";
 import { overlayStack } from "@/store/overlay-stack/index.ts";
 import { armedStopTaskId, armStopConfirm, clearStopConfirm } from "@/store/stop-confirm/index.ts";
+import { transcriptActions } from "@/store/transcript/index.ts";
 import {
   type BackgroundFocusAction,
   type BackgroundFocusState,
   nextBackgroundFocusDown,
   nextBackgroundFocusUp,
 } from "@/ui/app/background-focus.ts";
-import { bgPillLabelFor } from "@/ui/app/status-text.ts";
+import { shownStatusPill } from "@/ui/chrome/status/string-view-status-bar.ts";
 import { activeWorkflows, visiblePanelAgents } from "@/ui/chrome/string-view-running-agents.ts";
 
 /**
@@ -43,8 +45,31 @@ export function stopAllRunningAgents(): void {
   realignPanelFocus();
 }
 
+let agentsStoppedNotices = 0;
+
+/**
+ * Ctrl+C at an idle prompt: every background agent stops, those that answered
+ * included, and the conversation says so. False when none was alive.
+ */
+export function stopBackgroundAgentsOnInterrupt(): boolean {
+  clearStopConfirm();
+  if (!stopAllAgentsForUser()) return false;
+  agentsStoppedNotices += 1;
+  transcriptActions.update((entries) => [
+    ...entries,
+    {
+      id: `n_agents_stopped_${agentsStoppedNotices}`,
+      kind: "task_notice",
+      text: JSON.stringify({ everyAgentStopped: true }),
+      isError: false,
+    },
+  ]);
+  realignPanelFocus();
+  return true;
+}
+
 export function navigateBackgroundRows(direction: "up" | "down"): boolean {
-  const tasks = listBackgroundTasks();
+  realignPillFocus();
   const agents = panelAgentsForView();
   const workflows = activeWorkflows();
   const view = appStore.getState().view;
@@ -53,7 +78,7 @@ export function navigateBackgroundRows(direction: "up" | "down"): boolean {
   const hasMainRow = agents.length > 0 || view.viewingAgentId !== null;
   const panelMaxIndex = hasMainRow ? agents.length + workflows.length : workflows.length - 1;
   const state = {
-    hasShellPill: bgPillLabelFor(tasks.filter((task) => task.kind === "shell")) !== undefined,
+    hasShellPill: shownStatusPill() !== undefined,
     panelHasRows: hasMainRow || workflows.length > 0,
     bgPillFocused: view.bgPillFocused,
     panelFocused: view.panelFocused,
@@ -81,6 +106,7 @@ const BACKGROUND_FOCUS_MOVES: Record<
   "blur-shell-pill": () => {
     dispatch({ type: "view/setBgPillFocused", focused: false });
   },
+  "open-tasks": openTasksFromPill,
   "focus-panel-first": () => {
     dispatch({ type: "view/setBgPillFocused", focused: false });
     dispatch({ type: "view/setPanelFocused", focused: true });
@@ -116,9 +142,10 @@ export function stopOrCloseBackgroundSelection(): boolean {
   if (hasMainRow && view.panelSelection === 0) return false;
   const agent = hasMainRow ? agents[view.panelSelection - 1] : undefined;
   if (agent !== undefined) {
+    // The open document takes x as input only while its own row is selected.
+    if (view.viewingAgentId === agent.id) return false;
     if (armedStopTaskId() === agent.id) {
       clearStopConfirm();
-      if (view.viewingAgentId === agent.id) dispatch({ type: "view/setViewingAgent", id: null });
       removeTaskTree(agent.id);
       // The task emit is throttled; the gesture realigns now so the cursor
       // never spends the throttle window on a row that no longer exists.
@@ -201,11 +228,27 @@ export function realignPanelFocus(): void {
   }
 }
 
+/**
+ * The pill gives the cursor back to the prompt once the row stops drawing it — its
+ * work ended, or the prompt's own line took the row — so Enter never opens a panel
+ * from a pill that is not on screen.
+ */
+export function realignPillFocus(): void {
+  if (appStore.getState().view.bgPillFocused && shownStatusPill() === undefined) {
+    dispatch({ type: "view/setBgPillFocused", focused: false });
+  }
+}
+
+function openTasksFromPill(): void {
+  dispatch({ type: "view/setBgPillFocused", focused: false });
+  overlayStack.open("tasks", { fromPill: true });
+}
+
 export function activateBackgroundSelection(): boolean {
+  realignPillFocus();
   const view = appStore.getState().view;
   if (view.bgPillFocused) {
-    dispatch({ type: "view/setBgPillFocused", focused: false });
-    overlayStack.open("tasks");
+    openTasksFromPill();
     return true;
   }
   if (!view.panelFocused) return false;

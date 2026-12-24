@@ -1,5 +1,10 @@
 import { getActiveSessionId } from "@/engine/background/tasks/output-files.ts";
-import { type PromptInputMode, promptInputModeOf } from "@/engine/queue/turn/bash-input.ts";
+import {
+  type PromptInputMode,
+  promptInputModeOf,
+  stripBashPrefix,
+  withPromptMode,
+} from "@/engine/queue/turn/bash-input.ts";
 import type { HistoryScope } from "@/kernel/std/types/history-scope.ts";
 import {
   appendPromptHistory,
@@ -11,54 +16,51 @@ import {
 } from "@/kernel/storage/prompt-history.ts";
 
 /**
- * The prompt's history run: the loaded entries, the position a walk holds in
- * them, the draft parked when the walk began, and the mode filter that keeps a
- * shell walk among shell entries. Values come back as stored strings (mode
- * prefix included); the prompt applies them to its buffer.
+ * The prompt's history run: the loaded entries, how many steps back from the draft
+ * a walk stands, the draft parked when the walk began, the edits made to entries
+ * along the way, and the mode filter that keeps a shell walk among shell entries.
+ * Values come back as stored strings (mode prefix included); the prompt applies
+ * them to its buffer. Editing never ends a walk — only `leave` does.
  */
 export class PromptHistoryRun {
   private history: string[] | null = null;
   private searchCorpus: string[] | null = null;
   private sessionId: string | null = null;
-  private index: number | null = null;
-  private mode: PromptInputMode = "prompt";
-  private lastValue: string | null = null;
+  /** 0 is the draft itself; n is the nth newest entry. */
+  private depth = 0;
+  private filter: PromptInputMode = "prompt";
+  private shown: string | null = null;
   private draft: string | null = null;
+  private readonly edits = new Map<number, string>();
 
-  /** Steps to the older entry, parking `current` as the draft on entry. */
+  /** `current` reads the buffer as history stores it, to tell a shown entry from an edited one. */
+  constructor(private readonly current: () => string) {}
+
+  /** Steps to the older entry, parking `current` as the draft when the walk begins. */
   previous(current: string): string | null {
-    const history = this.enterRun(current);
-    const scrubbing = this.draft !== null;
-    if (!scrubbing) this.draft = current;
-    if (history.length === 0) {
-      if (!scrubbing) this.draft = null;
-      return null;
+    this.syncSession();
+    if (this.depth === 0) this.setFilter(promptInputModeOf(current));
+    const walk = this.walkEntries();
+    if (this.depth >= walk.length) return null;
+    if (this.depth === 0) {
+      this.draft = stripBashPrefix(current).trim().length > 0 ? current : null;
+    } else {
+      this.edits.set(this.depth, current);
     }
-    const next = this.index === null ? history.length - 1 : Math.max(0, this.index - 1);
-    const value = history[next];
-    if (value === undefined) return null;
-    this.index = next;
-    this.lastValue = value;
-    return value;
+    return this.show(this.depth + 1, walk);
   }
 
   /** Steps to the newer entry; past the newest, the parked draft comes back. */
   next(current: string): string | null {
-    const history = this.enterRun(current);
-    if (this.index === null) return null;
-    const target = this.index + 1;
-    if (target >= history.length) {
-      this.index = null;
-      this.lastValue = null;
-      const draft = this.draft;
-      this.draft = null;
-      return draft ?? "";
-    }
-    const value = history[target];
-    if (value === undefined) return null;
-    this.index = target;
-    this.lastValue = value;
-    return value;
+    this.syncSession();
+    if (this.depth === 0) return null;
+    this.edits.set(this.depth, current);
+    if (this.depth > 1) return this.show(this.depth - 1, this.walkEntries());
+    this.depth = 0;
+    this.shown = null;
+    const draft = this.draft ?? withPromptMode("", this.filter);
+    this.draft = null;
+    return draft;
   }
 
   remember(stored: string): void {
@@ -103,43 +105,48 @@ export class PromptHistoryRun {
     this.leave();
   }
 
+  /** Where the shown entry sits; null on the draft and once the entry is edited. */
   position(): { offset: number; total: number } | null {
-    if (this.index === null) return null;
-    const entries =
-      this.mode === "bash"
-        ? this.entries().filter((entry) => promptInputModeOf(entry) === "bash")
-        : this.entries();
-    return {
-      offset: entries.length - this.index,
-      total: entries.length,
-    };
+    if (!this.inRun()) return null;
+    return { offset: this.depth, total: this.walkEntries().length };
   }
 
+  /** Whether an entry is on show exactly as it was recalled. */
   inRun(): boolean {
-    return this.index !== null;
+    return this.depth > 0 && this.current() === this.shown;
+  }
+
+  /** Whether the walk stands off the draft, the entry edited or not; Down leads back to it. */
+  awayFromDraft(): boolean {
+    return this.depth > 0;
   }
 
   leave(): void {
-    this.index = null;
-    this.lastValue = null;
+    this.depth = 0;
+    this.shown = null;
     this.draft = null;
+    this.edits.clear();
   }
 
-  /** An edited buffer or a mode flip abandons the walk before it continues. */
-  private enterRun(current: string): string[] {
+  /** Edits are kept per position, so a walk under another filter starts clean. */
+  private setFilter(mode: PromptInputMode): void {
+    if (mode === this.filter) return;
+    this.filter = mode;
+    this.edits.clear();
+  }
+
+  private walkEntries(): string[] {
     const history = this.entries();
-    if (this.lastValue !== null && current !== this.lastValue) {
-      this.index = null;
-      this.lastValue = null;
-    }
-    const mode = promptInputModeOf(current);
-    if (mode !== this.mode) {
-      this.mode = mode;
-      this.index = null;
-      this.lastValue = null;
-    }
-    return mode === "bash"
+    return this.filter === "bash"
       ? history.filter((entry) => promptInputModeOf(entry) === "bash")
       : history;
+  }
+
+  private show(depth: number, walk: string[]): string | null {
+    const value = this.edits.get(depth) ?? walk[walk.length - depth];
+    if (value === undefined) return null;
+    this.depth = depth;
+    this.shown = value;
+    return value;
   }
 }

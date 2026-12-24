@@ -62,6 +62,8 @@ export const stream: StreamFn = async function* openaiCustomStream(
   };
 
   if (target.kind === "simple_chat") {
+    if (translated.chat.max_tokens !== undefined)
+      throw new Error("This endpoint does not support an output token limit.");
     const headers: Record<string, string> = { ...baseHeaders, Accept: "application/json" };
     const resp = await fetchOrUnreachable(target.url, {
       method: "POST",
@@ -79,7 +81,8 @@ export const stream: StreamFn = async function* openaiCustomStream(
   const payload = translated.chat;
   if (!payload.stream) payload.stream = true;
   payload.stream_options = { include_usage: true };
-  if (cfg.outputTokenLimit) payload.max_tokens = cfg.outputTokenLimit;
+  if (cfg.outputTokenLimit)
+    payload.max_tokens = Math.min(payload.max_tokens ?? cfg.outputTokenLimit, cfg.outputTokenLimit);
   let resp = await fetchOrUnreachable(target.url, {
     method: "POST",
     headers: baseHeaders,

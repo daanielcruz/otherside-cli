@@ -292,4 +292,16 @@ describe("marketplaces-store", () => {
     expect(removeKnownMarketplace("local")).toBe(true);
     expect(existsFn(entry.installLocation)).toBe(true);
   });
+
+  it("degrades reads safely when marketplaces.json is corrupt while writes refuse to overwrite it", () => {
+    const registryPath = join(dir, "plugins", "marketplaces.json");
+    mkdirFn(join(dir, "plugins"), { recursive: true });
+    writeFileFn(registryPath, "{ corrupt");
+
+    expect(listKnownMarketplaces()).toEqual([]);
+    expect(listAvailableMarketplaces().map((m) => m.name)).toEqual([OFFICIAL_MARKETPLACE_NAME]);
+    expect(getKnownMarketplace(OFFICIAL_MARKETPLACE_NAME)?.builtIn).toBe(true);
+    expect(() => addKnownMarketplace(baseEntry("delta"))).toThrow();
+    expect(readFileFn(registryPath, "utf8")).toBe("{ corrupt");
+  });
 });

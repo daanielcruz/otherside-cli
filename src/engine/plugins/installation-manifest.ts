@@ -254,6 +254,7 @@ function normalizeInstallation(
     cachePath,
     installedAt,
     lastUpdated,
+    ...(typeof raw.autoInstalled === "boolean" ? { autoInstalled: raw.autoInstalled } : {}),
   };
 }
 

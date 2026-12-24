@@ -73,7 +73,7 @@ describe("reading a transcript line", () => {
       version,
       message: {
         role: "assistant",
-        model: "gemini-3.8-flash",
+        model: "gemini-4-hydrogen",
         content: [{ type: "text", text: "answer" }],
         usage: {
           input_tokens: SUMMED.input_tokens,
@@ -83,9 +83,9 @@ describe("reading a transcript line", () => {
         },
       },
       _os: {
-        route: { provider, model: "gemini-3.8-flash" },
+        route: { provider, model: "gemini-4-hydrogen" },
         provider,
-        model: "gemini-3.8-flash",
+        model: "gemini-4-hydrogen",
         thoughtTokens: 9,
         requestCount: 1,
       },

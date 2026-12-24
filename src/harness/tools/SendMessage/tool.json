@@ -1,16 +1,20 @@
 {
   "name": "SendMessage",
-  "description": "Continue a previously spawned agent by sending it a follow-up message. Pass the agent's ID as the `to` field. The agent resumes with full context preserved.\n\n## When to use\n- Follow up on a worker whose previous turn is complete and you want to refine direction.\n- Take advantage of a loaded context rather than spawning a fresh agent.\n\n## Arguments\n- `to` (required) — Agent ID returned by the Agent tool.\n- `message` (required) — Self-contained prompt for the agent. Include everything the worker needs; it cannot see your conversation.\n- `reply_to` (optional) — Message ID from the agent's transcript if this message is a direct reply to a prior agent message.\n- `routing` (optional) — `{provider, model}` pair to move the agent onto before it resumes. Omit it unless the agent must run on a different route: passing the pair it already runs changes nothing and returns a warning. A real switch needs the \"Multi-model fork\" setting and a user approval.\n",
+  "description": "Continue a previously spawned agent by sending it a follow-up message. Pass the agent's ID as the `to` field, or use `main` for the root conversation and `parent` for the conversation that spawned you. A top-level agent's `parent` is `main`; the main conversation has no `parent`. The agent resumes with full context preserved.\n\n## When to use\n- Follow up on a worker whose previous turn is complete and you want to refine direction.\n- Take advantage of a loaded context rather than spawning a fresh agent.\n- Move a stopped agent to another provider and model with `routing` and keep its conversation: when it stopped on its provider's quota, rate limit or outage, or its task needs a stronger or a cheaper model. Prefer this to a new Agent call, which starts with no memory.\n\n## Arguments\n- `to` (required) — Agent ID returned by the Agent tool, `main` (root conversation), or `parent` (whoever spawned you).\n- `message` (required) — Self-contained prompt for the agent. Include everything the worker needs; it cannot see your conversation.\n- `summary` (optional) — A 5-10 word label for this message's row in your transcript. It is not sent to the agent; without it the row shows the message.\n- `reply_to` (optional) — Message ID from the agent's transcript if this message is a direct reply to a prior agent message.\n- `routing` (optional) — `{provider, model}` pair the agent resumes on, with its conversation and tool results; it stays on that pair afterwards. A switch needs the \"Multi-provider\" setting and a user approval, and applies once the agent has stopped. Omit it to keep the current route: passing the pair it already runs changes nothing and returns a warning.\n",
   "inputSchema": {
     "type": "object",
     "properties": {
       "to": {
         "type": "string",
-        "description": "Agent ID to route the message to."
+        "description": "Agent ID, main for the root conversation, or parent for the conversation that spawned you (agents only)."
       },
       "message": {
         "type": "string",
         "description": "Self-contained follow-up prompt for the agent."
+      },
+      "summary": {
+        "type": "string",
+        "description": "Optional 5-10 word label for this message's transcript row. Not sent to the agent."
       },
       "reply_to": {
         "type": "string",

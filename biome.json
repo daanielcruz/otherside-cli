@@ -11,11 +11,11 @@
       "src/**",
       "tests/**",
       "scripts/verify-windows-paths.ts",
+      "scripts/verify-native-audio.ts",
+      "scripts/verify-peer-loopback.ts",
       "*.ts",
       "*.tsx",
-      "*.json",
-      "!src/design/bridge/web",
-      "!src/design/bridge/web-assets.generated.ts"
+      "*.json"
     ]
   },
   "formatter": {
@@ -68,23 +68,6 @@
     }
   },
   "overrides": [
-    {
-      "includes": ["src/design/**/*.ts"],
-      "linter": {
-        "rules": {
-          "style": {
-            "noRestrictedImports": {
-              "level": "error",
-              "options": {
-                "paths": {
-                  "@/ui": "src/design must not depend on ui; lifecycle goes via SlashContext."
-                }
-              }
-            }
-          }
-        }
-      }
-    },
     {
       "includes": ["src/terminal-runtime/**"],
       "linter": {

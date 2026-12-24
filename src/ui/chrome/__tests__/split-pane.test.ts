@@ -63,6 +63,17 @@ describe("the split pane's geometry", () => {
     for (const line of lines) expect(stringWidth(line)).toBe(100);
   });
 
+  it("clips styled rows by terminal cells without cutting an escape sequence", () => {
+    const lines = pane(80, 1, {
+      left: ["\u001b[38;2;70;190;90m✔ Task 0\u001b[0m · a long model name and usage"],
+      right: [],
+    });
+    expect(lines[1]).toContain("✔ Task 0");
+    expect(lines[1]).not.toContain("\u001b");
+    expect(lines[1]).toContain("…");
+    for (const line of lines) expect(stringWidth(line)).toBe(80);
+  });
+
   it("truncates a row that overruns its column", () => {
     const lines = pane(100, 2, { left: ["a left row wider than sixteen cells"], right: [] });
 

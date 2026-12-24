@@ -33,6 +33,15 @@ describe("caret park", () => {
     expect(restingCursor(bytes, GEOMETRY.height)).toEqual([1, 4]);
   });
 
+  test("stepping below the frame leaves the cursor on a fresh row under its last one", () => {
+    const emitter = new InlineRowPainter();
+    const frame = ["divider", "> hi", "divider", "status"];
+    const caret = { row: 1, column: 4 };
+    const { bytes } = emitter.emitFrame(frame, { ...GEOMETRY, caret });
+
+    expect(restingCursor(bytes + emitter.stepBelowFrame(), GEOMETRY.height)).toEqual([4, 0]);
+  });
+
   test("a frame update parks inside the synchronized wrapper", () => {
     const emitter = new InlineRowPainter();
     const first = emitter.emitFrame(["", "> hi", "status"], {

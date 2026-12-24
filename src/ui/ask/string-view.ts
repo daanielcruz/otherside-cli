@@ -2,9 +2,11 @@ import {
   type GroupAnswer,
   type GroupQuestion,
   type PendingGroup,
+  peek,
   resolveGroup,
   subscribe,
 } from "@/kernel/channels/ask.ts";
+import { computeRowBudgetWindow } from "@/kernel/std/list-window.ts";
 import { wrapIndex } from "@/kernel/std/math.ts";
 import { truncateEllipsis } from "@/kernel/std/text/text.ts";
 import type { KeyEventData } from "@/terminal-runtime/input/key-decoder.js";
@@ -18,7 +20,17 @@ import { stringWidth } from "@/terminal-runtime/text/cell-width.js";
 import { renderTextWithStyles } from "@/terminal-runtime/text/color-codes.js";
 import { fieldWithCaret } from "@/ui/chrome/field-caret.ts";
 import { hintFor, hintPair } from "@/ui/chrome/panel-hints.ts";
-import { renderFooterPanel } from "@/ui/chrome/string-view-panel.ts";
+import { isCtrlC } from "@/ui/chrome/panel-keys.ts";
+import { FRAME_BOTTOM_MARGIN } from "@/ui/chrome/string-view-chrome-region.ts";
+import {
+  FALLBACK_TERMINAL_ROWS,
+  type FooterPanelSpec,
+  footerPanelBodyBudget,
+  renderFooterPanel,
+  scrollBodyLines,
+  scrollKeyAction,
+} from "@/ui/chrome/string-view-panel.ts";
+import { mayTakeKeyboard, subscribeTypingHold } from "@/ui/input/typing-hold.ts";
 import { Color, Glyph } from "@/ui/theme/theme.ts";
 import { wrapOutputRows } from "@/ui/transcript/presentation.ts";
 
@@ -35,34 +47,42 @@ const REVIEW_ANSWER_INDENT = "   ";
 
 interface QuestionState {
   cursor: number;
+  listStart: number;
   marked: Set<number>;
   draft: string;
   draftCursor: number;
 }
 
 function freshQuestionState(): QuestionState {
-  return { cursor: 0, marked: new Set(), draft: "", draftCursor: 0 };
+  return { cursor: 0, listStart: 0, marked: new Set(), draft: "", draftCursor: 0 };
 }
 
 export class StringViewAskPrompt implements StringComponent, StringFocusTarget {
   private context: StringViewContext | undefined;
   private unsubscribe: (() => void) | undefined;
+  private unsubscribeTyping: (() => void) | undefined;
   private group: PendingGroup | null = null;
   private activeTab = 0;
   private states: QuestionState[] = [];
   private answers = new Map<number, string>();
   private reviewCursor = 0;
+  private reviewScrollOffset = 0;
+  private reviewMaxScrollOffset = 0;
+  private reviewPageRows = 1;
   private focused = false;
 
   mount(context: StringViewContext): void {
     this.unmount();
     this.context = context;
-    this.unsubscribe = subscribe((queue) => this.sync(queue[0] ?? null));
+    this.unsubscribe = subscribe((queue) => this.sync(this.shownOf(queue[0] ?? null)));
+    this.unsubscribeTyping = subscribeTypingHold(() => this.sync(this.shownOf(peek())));
   }
 
   unmount(): void {
     this.unsubscribe?.();
     this.unsubscribe = undefined;
+    this.unsubscribeTyping?.();
+    this.unsubscribeTyping = undefined;
     if (this.focused) this.context?.popFocus(this);
     this.focused = false;
     this.context = undefined;
@@ -73,33 +93,32 @@ export class StringViewAskPrompt implements StringComponent, StringFocusTarget {
     if (!this.group) return [];
     const questions = this.group.questions;
     const question = questions[this.activeTab];
-    const page = question
-      ? [
-          ...questionTitleLines(question.question, width),
-          "",
-          ...this.renderQuestion(question, width),
-        ]
-      : this.renderReview(questions, width);
-    return renderFooterPanel(
-      {
-        body: [
-          navigationBarLine({
-            questions,
-            activeTab: this.activeTab,
-            answered: this.answers,
-            width,
-          }),
-          "",
-          ...page,
-        ],
-        flushTop: true,
-        paddingX: 0,
-        accent: Color.primaryGlow,
-        footerItalic: false,
-        ...(question ? { footerHints: questionHints(questions.length) } : {}),
-      },
+    const terminalRows = this.context?.terminalRows?.() ?? FALLBACK_TERMINAL_ROWS;
+    const maxRows = Math.max(1, terminalRows - FRAME_BOTTOM_MARGIN.length);
+    const spec: FooterPanelSpec = {
+      body: [],
+      flushTop: true,
+      paddingX: 0,
+      accent: Color.primaryGlow,
+      footerItalic: false,
+      fullscreen: true,
+      maxRows,
+      ...(question ? { footerHints: questionHints(questions.length) } : {}),
+    };
+    const budget = footerPanelBodyBudget(spec, maxRows, width);
+    const navBar = navigationBarLine({
+      questions,
+      activeTab: this.activeTab,
+      answered: this.answers,
       width,
-    );
+    });
+    const navSection = budget >= 4 ? [navBar, ""] : [navBar];
+    const pageBudget = Math.max(1, budget - navSection.length);
+    const page = question
+      ? this.renderQuestionPage(question, width, pageBudget)
+      : this.renderReview(questions, width, pageBudget);
+    spec.body = [...navSection, ...page];
+    return renderFooterPanel(spec, width);
   }
 
   handleKey(key: KeyEventData): void {
@@ -108,7 +127,7 @@ export class StringViewAskPrompt implements StringComponent, StringFocusTarget {
     const question = questions[this.activeTab];
     const state = this.states[this.activeTab];
 
-    if (key.name === "escape") {
+    if (key.name === "escape" || isCtrlC(key)) {
       this.resolve({ declined: true, reason: "cancel" });
       return;
     }
@@ -170,6 +189,11 @@ export class StringViewAskPrompt implements StringComponent, StringFocusTarget {
     this.recordAnswer(question.options[state.cursor]?.label ?? "");
   }
 
+  /** The question to show: the queue's head, unless it would land on someone typing. */
+  private shownOf(head: PendingGroup | null): PendingGroup | null {
+    return mayTakeKeyboard(this.group !== null) ? head : null;
+  }
+
   private sync(group: PendingGroup | null): void {
     if (group?.id === this.group?.id) return;
     this.group = group;
@@ -205,10 +229,22 @@ export class StringViewAskPrompt implements StringComponent, StringFocusTarget {
     if (this.activeTab === tab) return;
     this.activeTab = tab;
     this.reviewCursor = 0;
+    this.reviewScrollOffset = 0;
     this.repaint();
   }
 
   private handleReviewKey(key: KeyEventData): void {
+    const nextScroll = scrollKeyAction(key, {
+      offset: this.reviewScrollOffset,
+      maxOffset: this.reviewMaxScrollOffset,
+      pageSize: this.reviewPageRows,
+      pageOnly: true,
+    });
+    if (nextScroll !== undefined) {
+      this.reviewScrollOffset = nextScroll;
+      this.repaint();
+      return;
+    }
     if (key.name === "up" || key.name === "down") {
       const step = key.name === "up" ? -1 : 1;
       this.reviewCursor = wrapIndex(this.reviewCursor + step, REVIEW_CHOICES.length);
@@ -307,26 +343,40 @@ export class StringViewAskPrompt implements StringComponent, StringFocusTarget {
     resolveGroup(this.group.id, result);
   }
 
-  private renderQuestion(question: GroupQuestion, width: number): string[] {
+  private renderQuestionPage(question: GroupQuestion, width: number, budget: number): string[] {
+    const titleFull = [...questionTitleLines(question.question, width), ""];
+    const maxTitle = Math.max(0, budget - 1);
+    const titleLines =
+      titleFull.length <= maxTitle
+        ? titleFull
+        : titleFull.filter((line) => line.length > 0).slice(0, maxTitle);
+    const optionsBudget = Math.max(1, budget - titleLines.length);
+    return [...titleLines, ...this.renderQuestion(question, width, optionsBudget)];
+  }
+
+  private renderQuestion(question: GroupQuestion, width: number, budget: number): string[] {
     const state = this.states[this.activeTab] ?? freshQuestionState();
     const freeformIndex = freeformIndexOf(question);
     const chatIndex =
       question.allowChat === false ? -1 : question.options.length + (freeformIndex >= 0 ? 1 : 0);
-    const rows: string[] = [];
+    const blocks: string[][] = [];
     question.options.forEach((option, index) => {
       const selected = state.cursor === index;
       const checked = question.multiSelect && state.marked.has(index);
       const prefix = `${selected ? Glyph.chevron : "  "}${question.multiSelect ? `[${checked ? "x" : " "}] ` : ""}${index + 1}. `;
-      rows.push(optionRow(prefix, option.label, selected, checked ? Color.success : undefined));
+      const block = [
+        optionRow(prefix, option.label, selected, checked ? Color.success : undefined),
+      ];
       if (option.description.length > 0) {
-        rows.push("     " + renderTextWithStyles(option.description, { color: Color.muted }));
+        block.push("     " + renderTextWithStyles(option.description, { color: Color.muted }));
       }
+      blocks.push(block);
     });
     if (freeformIndex >= 0) {
       const focused = state.cursor === freeformIndex;
       const placeholder = question.multiSelect ? "Type something" : "Type something.";
-      rows.push(
-        ...customAnswerRows({
+      blocks.push(
+        customAnswerRows({
           index: freeformIndex + 1,
           draft: state.draft,
           cursor: state.draftCursor,
@@ -337,34 +387,82 @@ export class StringViewAskPrompt implements StringComponent, StringFocusTarget {
       );
     }
     if (chatIndex >= 0) {
-      rows.push(renderTextWithStyles(Glyph.boxHLine.repeat(width), { color: Color.muted }));
       const focused = state.cursor === chatIndex;
-      rows.push(
+      blocks.push([
+        renderTextWithStyles(Glyph.boxHLine.repeat(width), { color: Color.muted }),
         renderTextWithStyles(`${focused ? Glyph.chevron : "  "}${chatIndex + 1}. Chat about this`, {
           color: focused ? Color.primaryGlow : Color.muted,
         }),
-      );
+      ]);
     }
     const preview = question.options[state.cursor]?.preview;
-    if (preview) {
-      rows.push("");
-      rows.push(
-        ...wrapOutputRows(
-          renderTextWithStyles(preview, { color: Color.muted }),
-          Math.max(1, width - 4),
-        ).map((line) => `  ${line}`),
-      );
+    const previewLines = preview
+      ? [
+          "",
+          ...wrapOutputRows(
+            renderTextWithStyles(preview, { color: Color.muted }),
+            Math.max(1, width - 4),
+          ).map((line) => `  ${line}`),
+        ]
+      : [];
+
+    const totalOptionRows = blocks.reduce((sum, block) => sum + block.length, 0);
+    if (totalOptionRows + previewLines.length <= budget) {
+      state.listStart = 0;
+      return [...blocks.flat(), ...previewLines];
+    }
+
+    // Reserve at least the active option's rows for the option window before giving space to preview.
+    const activeRows = blocks[state.cursor]?.length ?? 1;
+    const optionBudget =
+      previewLines.length === 0
+        ? budget
+        : Math.max(
+            activeRows,
+            Math.min(totalOptionRows, budget - Math.min(previewLines.length, 3)),
+          );
+    const window = computeRowBudgetWindow({
+      cursor: state.cursor,
+      itemRows: blocks.map((block) => block.length),
+      budgetRows: optionBudget,
+      previousStart: state.listStart,
+    });
+    state.listStart = window.from;
+
+    const rows: string[] = [];
+    if (window.markerAbove && optionBudget > 2) {
+      rows.push(renderTextWithStyles(window.markerAbove, { color: Color.muted }));
+    }
+    const flatVisible = blocks.slice(window.from, window.to).flat();
+    const room = Math.max(1, optionBudget - rows.length - (window.markerBelow ? 1 : 0));
+    rows.push(...flatVisible.slice(0, room));
+    if (window.markerBelow && rows.length < optionBudget) {
+      rows.push(renderTextWithStyles(window.markerBelow, { color: Color.muted }));
+    }
+
+    const previewRoom = budget - rows.length;
+    if (previewLines.length > 0 && previewRoom > 0) {
+      const scrolledPreview = scrollBodyLines({
+        lines: previewLines,
+        offset: 0,
+        budgetRows: previewRoom,
+      });
+      rows.push(...scrolledPreview.lines);
     }
     return rows;
   }
 
-  private renderReview(questions: readonly GroupQuestion[], width: number): string[] {
-    const rows = [
+  private renderReview(
+    questions: readonly GroupQuestion[],
+    width: number,
+    budget: number,
+  ): string[] {
+    const header = [
       renderTextWithStyles("Review your answers", { color: Color.text, bold: true }),
       "",
     ];
     if (questions.some((_, index) => !this.answers.has(index))) {
-      rows.push(
+      header.push(
         renderTextWithStyles(`${Glyph.warning} You have not answered all questions`, {
           color: Color.warning,
         }),
@@ -375,13 +473,42 @@ export class StringViewAskPrompt implements StringComponent, StringFocusTarget {
       const answer = this.answers.get(index);
       return answer === undefined ? [] : reviewAnswerRows(question.question, answer, width);
     });
-    if (answered.length > 0) rows.push(...answered, "");
-    rows.push(renderTextWithStyles("Ready to submit your answers?", { color: Color.muted }), "");
-    REVIEW_CHOICES.forEach((label, index) => {
-      const selected = index === this.reviewCursor;
-      rows.push(optionRow(`${selected ? Glyph.chevron : "  "}${index + 1}. `, label, selected));
+    const footer = [
+      renderTextWithStyles("Ready to submit your answers?", { color: Color.muted }),
+      "",
+      ...REVIEW_CHOICES.map((label, index) => {
+        const selected = index === this.reviewCursor;
+        return optionRow(`${selected ? Glyph.chevron : "  "}${index + 1}. `, label, selected);
+      }),
+    ];
+    const full = [...header, ...(answered.length > 0 ? [...answered, ""] : []), ...footer];
+    if (full.length <= budget) {
+      this.reviewScrollOffset = 0;
+      this.reviewMaxScrollOffset = 0;
+      this.reviewPageRows = budget;
+      return full;
+    }
+
+    // Keep the review title and Submit/Cancel actions visible; scroll answered summaries between them.
+    const compactHeader = header.filter((line) => line.length > 0);
+    const compactFooter = footer.filter((line) => line.length > 0);
+    const middleBudget = budget - compactHeader.length - compactFooter.length;
+    if (answered.length === 0 || middleBudget <= 0) {
+      this.reviewScrollOffset = 0;
+      this.reviewMaxScrollOffset = 0;
+      this.reviewPageRows = 1;
+      const keepHeader = Math.max(0, budget - compactFooter.length);
+      return [...compactHeader.slice(0, keepHeader), ...compactFooter].slice(0, budget);
+    }
+    const scrolled = scrollBodyLines({
+      lines: answered,
+      offset: this.reviewScrollOffset,
+      budgetRows: middleBudget,
     });
-    return rows;
+    this.reviewScrollOffset = scrolled.offset;
+    this.reviewMaxScrollOffset = scrolled.maxOffset;
+    this.reviewPageRows = scrolled.pageSize;
+    return [...compactHeader, ...scrolled.lines, ...compactFooter];
   }
 
   private repaint(): void {

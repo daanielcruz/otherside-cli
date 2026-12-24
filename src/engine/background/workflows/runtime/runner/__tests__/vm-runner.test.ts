@@ -15,6 +15,21 @@ function run(body: string, options?: WorkflowVmContextOptions) {
   return runWorkflowVm(compileBody(body), options);
 }
 
+test("normal completion disposes timers before a late callback can dispatch", async () => {
+  let calls = 0;
+  const result = await run("setTimeout(() => agent('late'), 10); return 'done'", {
+    hooks: {
+      agent: async () => {
+        calls++;
+        return "unexpected";
+      },
+    },
+  });
+  expect(result.result).toBe("done");
+  await Bun.sleep(30);
+  expect(calls).toBe(0);
+});
+
 describe("runWorkflowVm: function return values are a hard error", () => {
   test("a bare function return fails the run", async () => {
     const result = await run("return () => {}");

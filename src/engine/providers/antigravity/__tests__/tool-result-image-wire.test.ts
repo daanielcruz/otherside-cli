@@ -22,7 +22,7 @@ interface WireContent {
 function ctx(): RequestContext {
   return {
     provider: "antigravity",
-    model: "gemini-3.6-flash-high",
+    model: "gemini-4-hydrogen-high",
     effort: null,
     permissionMode: "default",
     sessionId: "tool-result-image-wire-test",

@@ -1,11 +1,12 @@
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { modelsForProvider } from "@/engine/model/catalog.ts";
 import { NON_VISION_IMAGE_PLACEHOLDER } from "@/engine/model/facts/capabilities.ts";
 import { registerAllProviders } from "@/engine/providers/bootstrap.ts";
 import { translateRequestDeepseek } from "@/engine/providers/deepseek/translate.ts";
+import { removeScratch } from "@/kernel/std/testing/remove-scratch.ts";
 import type { Message } from "@/kernel/std/types/message.ts";
 import type { RequestContext } from "@/kernel/std/types/request.ts";
 
@@ -23,7 +24,7 @@ beforeAll(() => {
 afterAll(() => {
   if (priorConfigDir === undefined) delete process.env.OTHERSIDE_CONFIG_DIR;
   else process.env.OTHERSIDE_CONFIG_DIR = priorConfigDir;
-  rmSync(scratchDir, { recursive: true, force: true });
+  removeScratch(scratchDir);
 });
 
 function ctxFor(model: string): RequestContext {
@@ -70,11 +71,11 @@ describe("deepseek images", () => {
 });
 
 describe("deepseek catalog", () => {
-  it("offers V4 Pro, V4.1 Flash and V4 Flash with the effort levels the API applies", () => {
+  it("offers V4.1 Flash, V4 Pro and V4 Flash with the effort levels the API applies", () => {
     const models = modelsForProvider("deepseek");
     expect(models.map((model) => model.id)).toEqual([
-      "deepseek-v4-pro",
       "deepseek-flash",
+      "deepseek-v4-pro",
       "deepseek-v4-flash",
     ]);
     for (const model of models) expect(model.efforts).toEqual(["low", "high", "max"]);

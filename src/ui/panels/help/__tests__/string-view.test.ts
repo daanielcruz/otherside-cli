@@ -4,11 +4,15 @@ import { createHelpPanel } from "@/ui/panels/help/string-view.ts";
 
 const WIDTH = 100;
 
-function helpText(): string {
-  return createHelpPanel(() => {})
-    .render(WIDTH)
-    .map(stripAnsi)
-    .join("\n");
+function helpText(terminalRows = 60): string {
+  const panel = createHelpPanel(() => {});
+  panel.mount?.({
+    requestRender: () => {},
+    pushFocus: () => {},
+    popFocus: () => {},
+    terminalRows: () => terminalRows,
+  });
+  return panel.render(WIDTH).map(stripAnsi).join("\n");
 }
 
 describe("help shortcuts", () => {

@@ -1,9 +1,11 @@
 import { afterEach, describe, expect, it } from "bun:test";
+import { env } from "@/kernel/std/proc/env.ts";
 
 const trackedEnvironment = [
   "OTHERSIDE_BACKGROUND_BACKEND",
   "OTHERSIDE_FORCE_SYNC_OUTPUT",
   "TMUX",
+  "STY",
   "TERM_PROGRAM",
   "TERM_PROGRAM_VERSION",
   "TERM",
@@ -21,6 +23,7 @@ const originalEnvironment = Object.fromEntries(
   trackedEnvironment.map((name) => [name, process.env[name]]),
 );
 const originalIsTTY = process.stdout.isTTY;
+const originalTerminal = env.terminal;
 
 function resetEnvironment(): void {
   for (const name of trackedEnvironment) delete process.env[name];
@@ -35,6 +38,7 @@ function setStdoutTTY(value: boolean): void {
 }
 
 afterEach(() => {
+  env.terminal = originalTerminal;
   resetEnvironment();
   for (const name of trackedEnvironment) {
     const value = originalEnvironment[name];
@@ -159,6 +163,43 @@ describe("terminal capability policy", () => {
 
   it.each(["", "vscode", "Apple_Terminal"])("rejects advanced input in %p", async (terminal) => {
     expect((await loadPolicy()).supportsAdvancedInput(terminal)).toBe(false);
+  });
+
+  it.each([
+    "TMUX",
+    "STY",
+  ])("keeps extended key negotiation but distrusts modified Return inside %s", async (multiplexer) => {
+    resetEnvironment();
+    env.terminal = "ghostty";
+    process.env[multiplexer] = "fixture";
+    const policy = await loadPolicy();
+    expect(policy.supportsAdvancedInput()).toBe(true);
+    expect(policy.canDistinguishModifiedReturn()).toBe(false);
+  });
+
+  it.each([
+    "iTerm.app",
+    "kitty",
+    "WezTerm",
+    "ghostty",
+    "WarpTerminal",
+  ])("distinguishes modified Return through negotiated input in %s", async (terminal) => {
+    resetEnvironment();
+    env.terminal = terminal;
+    const policy = await loadPolicy();
+    expect(policy.supportsAdvancedInput()).toBe(true);
+    expect(policy.canDistinguishModifiedReturn()).toBe(true);
+  });
+
+  it.each([
+    "Apple_Terminal",
+    "vscode",
+    undefined,
+    "windows-terminal",
+  ])("does not promise distinct modified Return in %p", async (terminal) => {
+    resetEnvironment();
+    env.terminal = terminal;
+    expect((await loadPolicy()).canDistinguishModifiedReturn()).toBe(false);
   });
 
   it("detects web terminal names and keeps the first XTVERSION name", async () => {

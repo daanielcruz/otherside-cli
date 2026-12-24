@@ -1,9 +1,16 @@
-import { describe, expect, it } from "bun:test";
-import type { RoutingUsageSnapshot } from "@/engine/session/usage/limits.ts";
+import { afterEach, describe, expect, it, setSystemTime } from "bun:test";
+import { closeSessionSignIns, openSessionSignIns } from "@/engine/accounts/session-sign-in.ts";
+import type {
+  RoutingUsageSnapshot,
+  RoutingUsageState,
+  ScopeApplicability,
+  ScopedQuotaEntry,
+} from "@/engine/session/usage/limits.ts";
+import { getRoutingUsageSnapshot, setRoutingUsage } from "@/engine/session/usage/limits.ts";
 import {
   beginUsageLoad,
   blockedRoutingRows,
-  failUsageLoad,
+  formatUsageResetText,
   initialUsageTab,
   restartUsageLoad,
   usageTabIndex,
@@ -49,16 +56,85 @@ describe("usage refresh state", () => {
     expect(beginUsageLoad(idle)).toEqual({ status: "loading", data: loaded.data });
   });
 
-  it("preserves the last payload when refresh fails", () => {
-    expect(failUsageLoad(loaded, "timeout")).toEqual({
-      status: "error",
+  it("keeps when the retained payload was fetched through restart and load", () => {
+    const fetched = { ...loaded, fetchedAtEpochMs: 1_000 };
+    expect(beginUsageLoad(restartUsageLoad(fetched))).toEqual({
+      status: "loading",
       data: loaded.data,
-      message: "timeout",
+      fetchedAtEpochMs: 1_000,
     });
   });
 });
 
 describe("blockedRoutingRows", () => {
+  const spent: RoutingUsageState = {
+    trackingStatus: "tracked",
+    balanceStatus: "exhausted",
+    observedAtEpochMs: Date.now(),
+    utilizationPct: 100,
+  };
+  function scope(
+    applicability: ScopeApplicability,
+    routing: RoutingUsageState = spent,
+  ): ScopedQuotaEntry {
+    return {
+      applicability,
+      routing,
+      scopeKey: "fixture",
+      displayLabel: "Fixture limit",
+      warning: null,
+    };
+  }
+
+  it("names blocked models and families without claiming the whole account is out of funds", () => {
+    const rows = blockedRoutingRows(
+      snapshot(
+        { antigravity: spent, xai: spent, anthropic: spent },
+        {
+          antigravity: {
+            claude: scope({ type: "family", id: "claude-gpt" }),
+            gemini: scope(
+              { type: "family", id: "gemini" },
+              { ...spent, balanceStatus: "available" },
+            ),
+          },
+          xai: {
+            specific: scope(
+              { type: "model", id: "grok-4.6" },
+              {
+                trackingStatus: "tracked",
+                balanceStatus: "exhausted",
+                observedAtEpochMs: Date.now(),
+              },
+            ),
+          },
+          anthropic: { weekly: scope({ type: "family", id: "fable" }) },
+        },
+      ),
+    );
+    expect(rows.map((r) => r.value)).toEqual([
+      "Antigravity · Claude/GPT 100%",
+      "xAI · grok-4.6 limit reached",
+      "Anthropic · Fable weekly 100%",
+    ]);
+  });
+
+  it("ignores informational and expired scopes even when the aggregate says exhausted", () => {
+    expect(
+      blockedRoutingRows(
+        snapshot(
+          { codex: spent },
+          {
+            codex: {
+              other: scope({ type: "informational" }),
+              expired: scope({ type: "global" }, { ...spent, resetsAtEpochMs: Date.now() - 1 }),
+            },
+          },
+        ),
+      ),
+    ).toEqual([]);
+  });
+
   it("returns no rows when nothing is over threshold", () => {
     expect(blockedRoutingRows(snapshot({}))).toEqual([]);
     expect(
@@ -145,7 +221,7 @@ describe("blockedRoutingRows", () => {
         },
       }),
     );
-    expect(rows[0]?.value).toContain("balance exhausted");
+    expect(rows[0]?.value).toContain("limit reached");
   });
 
   it("does not block an untracked provider even above the threshold", () => {
@@ -160,5 +236,36 @@ describe("blockedRoutingRows", () => {
       }),
     );
     expect(rows).toEqual([]);
+  });
+
+  it("omits standard-sign-in blocks for a session running on an extra sign-in", () => {
+    const sessionId = "usage-data-extra-signin";
+    openSessionSignIns(sessionId, { anthropic: "x2" });
+    try {
+      setRoutingUsage("anthropic", { trackingStatus: "tracked", utilizationPct: 100 });
+      const rows = (session: { sessionId: string }) =>
+        blockedRoutingRows(getRoutingUsageSnapshot(session), session);
+      expect(rows({ sessionId })).toEqual([]);
+      expect(rows({ sessionId: "usage-data-standard" })).toHaveLength(1);
+    } finally {
+      closeSessionSignIns(sessionId);
+      setRoutingUsage("anthropic", null);
+    }
+  });
+});
+
+describe("usage reset text", () => {
+  afterEach(() => setSystemTime());
+
+  it("names the day when the reset falls on a later day within 24 hours", () => {
+    setSystemTime(new Date(2026, 9, 30, 22, 0));
+    const text = formatUsageResetText(new Date(2026, 9, 31, 4, 0).toISOString(), false, true);
+    expect(text).toBe("Oct 31 at 4am");
+  });
+
+  it("keeps the bare time for a reset later the same day", () => {
+    setSystemTime(new Date(2026, 9, 30, 9, 0));
+    const text = formatUsageResetText(new Date(2026, 9, 30, 16, 30).toISOString(), false, true);
+    expect(text).toBe("4:30pm");
   });
 });

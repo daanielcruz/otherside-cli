@@ -1,15 +1,20 @@
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { accountFingerprint } from "@/engine/providers/_shared/account-identity.ts";
 import { buildAnthropicMessages } from "@/engine/providers/anthropic/translate.ts";
+import { registerAllProviders } from "@/engine/providers/bootstrap.ts";
+import { translateRequestDeepseek } from "@/engine/providers/deepseek/translate.ts";
+import { removeScratch } from "@/kernel/std/testing/remove-scratch.ts";
 import type { Message } from "@/kernel/std/types/message.ts";
 import type { RequestContext } from "@/kernel/std/types/request.ts";
 
 // The deepseek wire reuses the anthropic message builder; the env key below
 // pins the current account fingerprint so stamped-vs-foreign cases are stable.
 const ENV_KEY = "OTHERSIDE_DEEPSEEK_API_KEY";
+
+registerAllProviders();
 
 let scratchDir: string;
 let priorConfigDir: string | undefined;
@@ -28,7 +33,7 @@ afterAll(() => {
   else process.env.OTHERSIDE_CONFIG_DIR = priorConfigDir;
   if (priorApiKey === undefined) delete process.env[ENV_KEY];
   else process.env[ENV_KEY] = priorApiKey;
-  rmSync(scratchDir, { recursive: true, force: true });
+  removeScratch(scratchDir);
 });
 
 const ctx = {
@@ -96,6 +101,35 @@ describe("deepseek signed thinking replay gate", () => {
     const { out } = buildAnthropicMessages(conversationWith({ producedBy: "anthropic" }), ctx);
     const assistant = out.find((m) => m.role === "assistant");
     expect(assistant?.content.some((b) => b.type === "text")).toBe(true);
+    expect(assistant?.content.some((b) => b.type === "thinking")).toBe(false);
+  });
+});
+
+describe("deepseek thinking on every assistant turn", () => {
+  type WireMessage = { role: string; content: Array<Record<string, unknown>> };
+  function wireAssistant(messages: Message[], disableThinking = false): WireMessage | undefined {
+    const body = translateRequestDeepseek({ ...ctx, disableThinking }, messages, []) as {
+      messages: WireMessage[];
+    };
+    return body.messages.find((m) => m.role === "assistant");
+  }
+
+  it("leads a turn whose reasoning came from another provider with an empty block", () => {
+    const assistant = wireAssistant(conversationWith({ producedBy: "antigravity" }));
+    expect(assistant?.content[0]).toEqual({ type: "thinking", thinking: "" });
+    expect(JSON.stringify(assistant)).not.toContain("prior reasoning");
+  });
+
+  it("keeps the turn's own signed reasoning untouched", () => {
+    const thinking = wireAssistant(conversationWith({}))?.content.filter(
+      (b) => b.type === "thinking",
+    );
+    expect(thinking).toHaveLength(1);
+    expect(thinking?.[0]?.signature).toBe("ds-sig-bytes");
+  });
+
+  it("adds nothing when thinking is off", () => {
+    const assistant = wireAssistant(conversationWith({ producedBy: "anthropic" }), true);
     expect(assistant?.content.some((b) => b.type === "thinking")).toBe(false);
   });
 });

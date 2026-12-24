@@ -1,8 +1,8 @@
 import { describe, expect, it } from "bun:test";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { WorkflowRunLedger } from "../run-ledger.ts";
+import { indexWorkflowRecords, WorkflowRunLedger } from "../run-ledger.ts";
 
 async function withRunFolder(run: (folder: string) => Promise<void>): Promise<void> {
   const folder = await mkdtemp(join(tmpdir(), "otherside-run-ledger-"));
@@ -16,74 +16,123 @@ async function withRunFolder(run: (folder: string) => Promise<void>): Promise<vo
 describe("WorkflowRunLedger", () => {
   it("recovers an empty index when no log exists", async () => {
     await withRunFolder(async (folder) => {
-      const recovered = await new WorkflowRunLedger(join(folder, "missing")).recoverIndex();
-      expect([...recovered.outputsByCacheKey]).toEqual([]);
-      expect([...recovered.dispatchesByCacheKey]).toEqual([]);
-      expect(recovered.runMetadata).toBeUndefined();
+      expect((await new WorkflowRunLedger(folder).recoverIndex()).outputsByCacheKey.size).toBe(0);
     });
   });
-
-  it("indexes valid rows while ignoring blank and malformed rows", async () => {
+  it("quarantines invalid envelopes and preserves the first success and every conflict", async () => {
     await withRunFolder(async (folder) => {
-      const logPath = join(folder, "journal.jsonl");
       await writeFile(
-        logPath,
+        join(folder, "journal.jsonl"),
         [
-          JSON.stringify({ type: "meta", args: { generation: 1 }, scriptPath: "old.js" }),
+          JSON.stringify({ type: "result", key: "task", agentId: "first", result: 1 }),
+          "null",
           "not json",
-          "",
-          JSON.stringify({ type: "started", key: "cache-a", agentId: "agent-1" }),
-          JSON.stringify({ type: "started", key: "cache-a", agentId: "agent-2" }),
-          JSON.stringify({ type: "result", key: "cache-a", agentId: "agent-2", result: 1 }),
-          JSON.stringify({ type: "result", key: "cache-a", agentId: "agent-3", result: 2 }),
-          JSON.stringify({ type: "meta", args: null }),
+          JSON.stringify({ type: "result", key: "missing-value", agentId: "bad" }),
+          JSON.stringify({ type: "result", key: "task", agentId: "second", result: 2 }),
           "",
         ].join("\n"),
       );
-
-      const recovered = await new WorkflowRunLedger(folder).recoverIndex();
-      expect(recovered.outputsByCacheKey.get("cache-a")?.result).toBe(2);
-      expect(recovered.dispatchesByCacheKey.get("cache-a")?.map(({ agentId }) => agentId)).toEqual([
-        "agent-1",
-        "agent-2",
-      ]);
-      expect(recovered.runMetadata).toEqual({ type: "meta", args: null });
+      const index = await new WorkflowRunLedger(folder).recoverIndex();
+      expect(index.outputsByCacheKey.get("task")?.result).toBe(1);
+      expect(index.conflicts.get("task")).toHaveLength(2);
+      expect(index.outputsByCacheKey.has("missing-value")).toBe(false);
+      expect(index.diagnostics.length).toBeGreaterThan(0);
+      expect((await readdir(folder)).some((name) => name.includes("quarantine"))).toBe(true);
     });
   });
-
-  it("writes compact JSON lines in call order and creates parent folders", async () => {
+  it("isolates a torn tail before acknowledging the next success", async () => {
     await withRunFolder(async (folder) => {
-      const nestedFolder = join(folder, "nested", "run");
-      const ledger = new WorkflowRunLedger(nestedFolder);
-      await ledger.storeRecord({ type: "started", key: "cache-a", agentId: "agent-1" });
-      await ledger.storeRecord({
-        type: "result",
-        key: "cache-a",
-        agentId: "agent-1",
-        result: { answer: "yes" },
-      });
-
-      expect(await readFile(join(nestedFolder, "journal.jsonl"), "utf8")).toBe(
-        '{"type":"started","key":"cache-a","agentId":"agent-1"}\n' +
-          '{"type":"result","key":"cache-a","agentId":"agent-1","result":{"answer":"yes"}}\n',
+      const torn = '{"type":"started","key":"unfinished';
+      await writeFile(
+        join(folder, "journal.jsonl"),
+        `${JSON.stringify({ type: "result", key: "old", agentId: "a", result: false })}\n${torn}`,
       );
+      const ledger = new WorkflowRunLedger(folder);
+      await ledger.storeRecord({ type: "result", key: "new", agentId: "b", result: null });
+      expect([...(await ledger.recoverIndex()).outputsByCacheKey.keys()]).toEqual(["old", "new"]);
+      const quarantine = (await readdir(folder)).find((name) => name.includes("quarantine"))!;
+      expect(await readFile(join(folder, quarantine), "utf8")).toBe(torn);
     });
   });
-
+  it("serializes concurrent writers with monotonic frames and checksums", async () => {
+    await withRunFolder(async (folder) => {
+      const writers = [new WorkflowRunLedger(folder), new WorkflowRunLedger(folder)];
+      await Promise.all(
+        Array.from({ length: 120 }, (_, index) =>
+          writers[index % 2]!.storeRecord({
+            type: "result",
+            key: `task-${index}`,
+            agentId: `agent-${index}`,
+            result: "x".repeat(2048),
+          }),
+        ),
+      );
+      const frames = (await readFile(join(folder, "journal.jsonl"), "utf8"))
+        .trim()
+        .split("\n")
+        .map((line) => JSON.parse(line));
+      expect(frames.map((frame) => frame.sequence)).toEqual(
+        Array.from({ length: 120 }, (_, index) => index + 1),
+      );
+      expect(
+        frames.every(
+          (frame) =>
+            frame.version === 6 &&
+            frame.length === Buffer.byteLength(frame.payload) &&
+            frame.checksum.length === 64,
+        ),
+      ).toBe(true);
+      expect((await writers[0]!.recoverIndex()).outputsByCacheKey.size).toBe(120);
+      frames[30].checksum = "corrupt";
+      await writeFile(
+        join(folder, "journal.jsonl"),
+        `${frames.map((frame) => JSON.stringify(frame)).join("\n")}\n`,
+      );
+      expect((await writers[0]!.recoverIndex()).outputsByCacheKey.size).toBe(119);
+    });
+  });
   it("retries directory preparation after a failed write", async () => {
     await withRunFolder(async (folder) => {
-      const blockedParent = join(folder, "blocked");
-      await writeFile(blockedParent, "not a directory");
-      const ledger = new WorkflowRunLedger(join(blockedParent, "run"));
-      const record = { type: "started", key: "cache-a", agentId: "agent-1" } as const;
-
+      const blocked = join(folder, "blocked");
+      await writeFile(blocked, "not a directory");
+      const ledger = new WorkflowRunLedger(join(blocked, "run"));
+      const record = { type: "started", key: "task", agentId: "agent" } as const;
       await expect(ledger.storeRecord(record)).rejects.toBeInstanceOf(Error);
-      await rm(blockedParent);
+      await rm(blocked);
       await ledger.storeRecord(record);
-
-      expect(await readFile(join(blockedParent, "run", "journal.jsonl"), "utf8")).toBe(
-        '{"type":"started","key":"cache-a","agentId":"agent-1"}\n',
-      );
+      expect((await ledger.recoverIndex()).dispatchesByCacheKey.size).toBe(1);
     });
+  });
+  it("replays all falsy successes but not terminal failures and deduplicates usage", () => {
+    const index = indexWorkflowRecords([
+      ...[null, false, 0, ""].map((value, index) => ({
+        type: "succeeded" as const,
+        taskId: `${index}`,
+        attemptId: "attempt",
+        agentId: "agent",
+        value,
+      })),
+      {
+        type: "failed",
+        taskId: "failure",
+        attemptId: "attempt",
+        category: "refusal",
+        message: "refused",
+      },
+      {
+        type: "usage_delta",
+        eventId: "usage",
+        tokens: 10,
+        route: { provider: "local", model: "stub" },
+      },
+      {
+        type: "usage_delta",
+        eventId: "usage",
+        tokens: 10,
+        route: { provider: "local", model: "stub" },
+      },
+    ]);
+    expect(index.outputsByCacheKey.size).toBe(4);
+    expect(index.events.filter((event) => event.type === "usage_delta")).toHaveLength(1);
   });
 });

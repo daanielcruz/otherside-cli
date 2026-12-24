@@ -1,10 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import * as cron from "@/engine/background/cron/index.ts";
 import { restoreSessionTasks } from "@/engine/background/cron/restore.ts";
 import type { SessionRecord } from "@/engine/session/record/index.ts";
+import { removeScratch } from "@/kernel/std/testing/remove-scratch.ts";
 
 const CREATED = "2026-01-15T12:00:10.000Z";
 const createdMs = Date.parse(CREATED);
@@ -44,7 +45,7 @@ beforeEach(() => {
 afterEach(() => {
   cron.useProjectRootForTests(null);
   delete process.env.OTHERSIDE_DISABLE_CRON;
-  rmSync(project, { recursive: true, force: true });
+  removeScratch(project);
 });
 
 describe("restoreSessionTasks", () => {

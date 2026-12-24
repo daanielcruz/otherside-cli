@@ -3,7 +3,6 @@ import type { KeyEventData } from "@/terminal-runtime/input/key-decoder.ts";
 import { isKeyAction, isKeyContext } from "@/ui/keys/actions.ts";
 import { normalizeChord } from "@/ui/keys/chord.ts";
 import { DEFAULT_BINDINGS } from "@/ui/keys/defaults.ts";
-import { isReservedKey } from "@/ui/keys/reserved.ts";
 import { lookupKey } from "@/ui/keys/resolver.ts";
 
 const entries = Object.entries(DEFAULT_BINDINGS);
@@ -70,25 +69,67 @@ describe("the table agrees with the surfaces it describes", () => {
     expect(DEFAULT_BINDINGS.select["ctrl+p"]).toBe("select:previous");
   });
 
-  test("the editor chord is the only two-step binding", () => {
+  test("only the voice and prompt ctrl+x chords are two-step bindings", () => {
     const multiStep = entries.flatMap(([context, bindings]) =>
       Object.keys(bindings)
         .filter((chord) => chord.includes(" "))
         .map((chord) => `${context}/${chord}`),
     );
-    expect(multiStep).toEqual(["prompt/ctrl+x ctrl+e"]);
+    expect(multiStep).toEqual([
+      "voice/ctrl+x m",
+      "voice/ctrl+x h",
+      "prompt/ctrl+x ctrl+s",
+      "prompt/ctrl+x ctrl+e",
+    ]);
   });
 
-  test("the transcript reader tells g and G apart", () => {
-    expect(DEFAULT_BINDINGS.transcript.g).toBe("transcript:top");
-    expect(DEFAULT_BINDINGS.transcript.G).toBe("transcript:bottom");
-    expect(DEFAULT_BINDINGS.transcript.n).toBe("transcript:nextMatch");
-    expect(DEFAULT_BINDINGS.transcript.N).toBe("transcript:previousMatch");
+  test("sending the queue now answers ctrl+x ctrl+s and ctrl+return", () => {
+    expect(DEFAULT_BINDINGS.prompt["ctrl+x ctrl+s"]).toBe("prompt:sendNow");
+    expect(DEFAULT_BINDINGS.prompt["ctrl+return"]).toBe("prompt:sendNow");
+    expect(DEFAULT_BINDINGS.prompt.return).toBe("prompt:submit");
+  });
+
+  test("the detailed transcript only toggles and leaves", () => {
+    expect(DEFAULT_BINDINGS.transcript).toEqual({
+      "ctrl+e": "transcript:toggleAll",
+      escape: "transcript:exit",
+      q: "transcript:exit",
+      "ctrl+c": "transcript:exit",
+    });
   });
 
   test("the stash keeps ctrl+s and the prompt keeps its own escape", () => {
     expect(DEFAULT_BINDINGS.prompt["ctrl+s"]).toBe("prompt:stash");
     expect(DEFAULT_BINDINGS.prompt.escape).toBe("prompt:armClear");
+  });
+
+  test("only the active call claims Ctrl+Q, Ctrl+T and its direct mute and hang up chords, and bare keys require open controls", () => {
+    expect(DEFAULT_BINDINGS.voice).toEqual({
+      "ctrl+q": "voice:toggleControls",
+      "ctrl+t": "voice:togglePanel",
+      "ctrl+x m": "voice:toggleMicrophone",
+      "ctrl+x h": "voice:end",
+    });
+    for (const [context, bindings] of entries) {
+      if (context === "voice") continue;
+      expect(Object.keys(bindings).some((chord) => chord.split(" ").includes("ctrl+q"))).toBe(
+        false,
+      );
+      expect(Object.keys(bindings).some((chord) => chord.split(" ").includes("ctrl+t"))).toBe(
+        false,
+      );
+      expect(bindings["ctrl+x"]).toBeUndefined();
+      expect(bindings["ctrl+x m"]).toBeUndefined();
+      expect(bindings["ctrl+x h"]).toBeUndefined();
+      expect(bindings["ctrl+x t"]).toBeUndefined();
+    }
+    expect(DEFAULT_BINDINGS.voiceControls).toEqual({
+      m: "voice:toggleMicrophone",
+      v: "voice:switchLead",
+      s: "voice:silence",
+      x: "voice:end",
+      escape: "voice:toggleControls",
+    });
   });
 
   test("the strip stops a row with x and nothing else", () => {
@@ -117,14 +158,6 @@ describe("the table agrees with the surfaces it describes", () => {
     expect(lookupKey({ key: press({ name: "b", ctrl: true }), contexts: ["edit"] })).toMatchObject({
       action: "edit:movePreviousChar",
     });
-  });
-
-  test("the transcript binds ctrl+d, which only the reserved tiers refuse", () => {
-    // Reserved keys guard what a USER may rebind; the shipped table is not asked.
-    // Different contexts, so there is no runtime conflict — pinned here so a future
-    // edit has to justify itself rather than quietly moving it.
-    expect(DEFAULT_BINDINGS.transcript["ctrl+d"]).toBe("transcript:halfPageDown");
-    expect(isReservedKey("ctrl+d")).toBe(true);
   });
 
   test("escape means something in seven contexts and is ordered by none of them", () => {

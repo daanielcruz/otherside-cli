@@ -18,7 +18,6 @@ const APP: ContextBindings = {
   escape: "app:interrupt",
   "ctrl+z": "app:suspend",
   "shift+tab": "app:cyclePermissionMode",
-  "ctrl+t": "app:toggleTaskList",
   "ctrl+o": "app:toggleTranscript",
   "ctrl+l": "app:redraw",
 };
@@ -34,6 +33,23 @@ const APP: ContextBindings = {
  */
 const TURN: ContextBindings = {
   "ctrl+b": "app:backgroundTool",
+};
+
+/** Direct bindings stay available throughout a call, even over a permission prompt. */
+const VOICE: ContextBindings = {
+  "ctrl+q": "voice:toggleControls",
+  "ctrl+t": "voice:togglePanel",
+  "ctrl+x m": "voice:toggleMicrophone",
+  "ctrl+x h": "voice:end",
+};
+
+/** Bare letters belong to the call only while its controls are open. */
+const VOICE_CONTROLS: ContextBindings = {
+  m: "voice:toggleMicrophone",
+  v: "voice:switchLead",
+  s: "voice:silence",
+  x: "voice:end",
+  escape: "voice:toggleControls",
 };
 
 /**
@@ -54,6 +70,10 @@ const TURN: ContextBindings = {
  */
 const PROMPT: ContextBindings = {
   return: "prompt:submit",
+  // While a turn runs, the queued messages go now instead of after it; with a
+  // draft, the draft joins them first. Idle, it is just a submit.
+  "ctrl+x ctrl+s": "prompt:sendNow",
+  "ctrl+return": "prompt:sendNow",
   enter: "prompt:newline",
   "shift+return": "prompt:newline",
   "meta+return": "prompt:newline",
@@ -70,7 +90,6 @@ const PROMPT: ContextBindings = {
   up: "prompt:historyPrevious",
   down: "prompt:historyNext",
   "meta+p": "prompt:openModelPicker",
-  "meta+w": "prompt:toggleKeyword",
 };
 
 /** Readline editing, shared by the prompt and every panel text field. */
@@ -171,37 +190,12 @@ const PANEL: ContextBindings = {
   space: "panel:toggle",
 };
 
+/** The detailed transcript: its document scrolls natively, so it only toggles and leaves. */
 const TRANSCRIPT: ContextBindings = {
-  up: "transcript:scrollUp",
-  k: "transcript:scrollUp",
-  down: "transcript:scrollDown",
-  j: "transcript:scrollDown",
-  "ctrl+u": "transcript:halfPageUp",
-  "ctrl+d": "transcript:halfPageDown",
-  "ctrl+b": "transcript:pageUp",
-  b: "transcript:pageUp",
-  "ctrl+f": "transcript:pageDown",
-  space: "transcript:pageDown",
-  home: "transcript:top",
-  g: "transcript:top",
-  end: "transcript:bottom",
-  G: "transcript:bottom",
-  "/": "transcript:openSearch",
-  n: "transcript:nextMatch",
-  N: "transcript:previousMatch",
   "ctrl+e": "transcript:toggleAll",
   escape: "transcript:exit",
   q: "transcript:exit",
   "ctrl+c": "transcript:exit",
-};
-
-/** The query line the transcript reader opens with `/`. */
-const TRANSCRIPT_SEARCH: ContextBindings = {
-  escape: "search:clearOrExit",
-  return: "search:toList",
-  enter: "search:toList",
-  backspace: "search:deletePrevious",
-  delete: "search:deletePrevious",
 };
 
 const ASK: ContextBindings = {
@@ -262,13 +256,14 @@ const CONFIG: ContextBindings = {
 export const DEFAULT_BINDINGS: BindingTable = {
   app: APP,
   turn: TURN,
+  voice: VOICE,
+  voiceControls: VOICE_CONTROLS,
   prompt: PROMPT,
   edit: EDIT,
   historySearch: HISTORY_SEARCH,
   autocomplete: AUTOCOMPLETE,
   strip: STRIP,
   transcript: TRANSCRIPT,
-  transcriptSearch: TRANSCRIPT_SEARCH,
   select: SELECT,
   search: SEARCH,
   tabs: TABS,

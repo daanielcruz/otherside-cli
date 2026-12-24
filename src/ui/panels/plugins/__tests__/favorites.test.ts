@@ -1,23 +1,24 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { loadConfigSync, updateConfig } from "@/kernel/config/config.ts";
+import { type IsolatedTestEnv, isolateTestEnv } from "@/kernel/std/testing/isolate-env.ts";
+import { removeScratch } from "@/kernel/std/testing/remove-scratch.ts";
 
 describe("pluginFavorites config key", () => {
-  let previousConfigDir: string | undefined;
+  let isolatedEnv: IsolatedTestEnv | undefined;
   let configDir: string;
 
   beforeEach(() => {
-    previousConfigDir = process.env.OTHERSIDE_CONFIG_DIR;
     configDir = mkdtempSync(join(tmpdir(), "otherside-plugin-favorites-"));
-    process.env.OTHERSIDE_CONFIG_DIR = configDir;
+    isolatedEnv = isolateTestEnv({ root: configDir, configDir, remoteHomeDir: configDir });
   });
 
   afterEach(() => {
-    if (previousConfigDir === undefined) delete process.env.OTHERSIDE_CONFIG_DIR;
-    else process.env.OTHERSIDE_CONFIG_DIR = previousConfigDir;
-    rmSync(configDir, { recursive: true, force: true });
+    isolatedEnv?.restore();
+    isolatedEnv = undefined;
+    removeScratch(configDir);
   });
 
   it("persists canonical plugin identities across a config reload", async () => {

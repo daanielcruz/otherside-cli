@@ -1,14 +1,19 @@
 import { configPath, loadConfigSync } from "@/kernel/config/config.ts";
 import type { HookEntry, HookEvent } from "@/kernel/hooks/index.ts";
 import { listAllSessionHooks } from "@/kernel/hooks/session-registry.ts";
+import { clampIndex } from "@/kernel/std/math.ts";
 import type { KeyEventData } from "@/terminal-runtime/input/key-decoder.js";
 import type { StringViewContext } from "@/terminal-runtime/string-view/component.js";
 import { wrapAnsi, wrapProse } from "@/terminal-runtime/text/ansi-wrap.js";
 import { renderTextWithStyles } from "@/terminal-runtime/text/color-codes.js";
+import { listSelectKey } from "@/ui/chrome/list-select-keys.ts";
 import {
+  FALLBACK_TERMINAL_ROWS,
   type FooterPanelSpec,
+  footerPanelBodyBudget,
   renderFooterPanel,
   renderPanelRowLine,
+  windowedListBody,
 } from "@/ui/chrome/string-view-panel.ts";
 import type { StringViewPanel } from "@/ui/panels/string-view-types.ts";
 import { Color } from "@/ui/theme/theme.ts";
@@ -43,6 +48,8 @@ interface HookRow {
 class HooksPanel implements StringViewPanel {
   private ctx: StringViewContext | undefined;
   private cursor = 0;
+  private listStart = 0;
+  private pageRows = 1;
   private readonly sessionId: string;
 
   constructor(
@@ -63,93 +70,72 @@ class HooksPanel implements StringViewPanel {
 
   render(width: number): string[] {
     const rows = this.rows();
+    const cursor = clampIndex(this.cursor, rows.length);
     const contentWidth = Math.max(1, width - CONTENT_PAD * 2);
     const configuredCount = rows.filter((row) => row.entry !== null).length;
+    const terminalRows = this.ctx?.terminalRows?.() ?? FALLBACK_TERMINAL_ROWS;
 
-    const body: string[] = [];
-    body.push(renderTextWithStyles(`${configuredCount} hooks configured`, { color: Color.text }));
-    body.push("");
-    body.push(
+    const spec: FooterPanelSpec = {
+      command: "/hooks",
+      title: "Hooks",
+      maxRows: terminalRows,
+      footerHints: [
+        ["↑↓", "navigate"],
+        ["Esc", "close"],
+      ],
+      body: [],
+    };
+    const budget = footerPanelBodyBudget(spec, terminalRows, width);
+
+    const headerFull = [
+      renderTextWithStyles(`${configuredCount} hooks configured`, { color: Color.text }),
+      "",
       renderTextWithStyles(`read-only · edit ${configPath()} to modify hooks`, {
         color: Color.muted,
       }),
-    );
-    body.push(
       renderPanelRowLine(
         { label: "Settings file", value: configPath(), muted: true },
         contentWidth,
         SETTINGS_ROW_WIDTH,
       ),
-    );
-    body.push("");
+      "",
+    ];
+    const maxHeader = Math.max(0, budget - 1);
+    const header =
+      headerFull.length <= maxHeader
+        ? headerFull
+        : headerFull.filter((line) => line.length > 0).slice(0, maxHeader);
+    const listBudget = Math.max(1, budget - header.length);
 
-    rows.forEach((row, index) => {
-      const selected = index === this.cursor;
-      if (row.entry === null) {
-        body.push(
-          renderPanelRowLine(
-            { label: row.event, value: "no hooks configured", selected, muted: true },
-            contentWidth,
-            HOOK_ROW_WIDTH,
-          ),
-        );
-        return;
-      }
-      const label = row.via ? `${row.event} (via: ${row.via})` : row.event;
-      const matcher = row.entry.matcher.length > 0 ? row.entry.matcher : "<any>";
-      body.push(
-        renderPanelRowLine(
-          { label, value: matcher, selected, active: true },
-          contentWidth,
-          HOOK_ROW_WIDTH,
-        ),
-      );
-      const detail = clip(
-        row.entry.type === "prompt" ? `prompt: ${row.entry.prompt}` : row.entry.command,
-        COMMAND_CLIP,
-      );
-      const detailWidth = Math.max(1, contentWidth - CONTENT_PAD);
-      const wrappedDetail =
-        row.entry.type === "prompt"
-          ? wrapProse(detail, detailWidth)
-          : wrapAnsi(detail, detailWidth, {
-              hard: true,
-              trim: false,
-              wordWrap: true,
-            }).split("\n");
-      for (const line of wrappedDetail) {
-        body.push("  " + renderTextWithStyles(line, { color: Color.muted }));
-      }
+    const windowed = windowedListBody({
+      items: rows,
+      cursor,
+      budgetRows: listBudget,
+      previousStart: this.listStart,
+      renderItem: (row, _index, selected) => renderHookRowLines(row, selected, contentWidth),
     });
+    this.listStart = windowed.from;
+    this.pageRows = Math.max(1, windowed.to - windowed.from);
 
-    const spec: FooterPanelSpec = {
-      command: "/hooks",
-      title: "Hooks",
-      footerHints: [
-        ["↑↓", "navigate"],
-        ["Esc", "close"],
-      ],
-      body,
-    };
+    spec.body = [...header, ...windowed.lines];
     return renderFooterPanel(spec, width);
   }
 
   handleKey(key: KeyEventData): void {
     const count = this.rows().length;
-    switch (key.name) {
-      case "up":
-        this.cursor = Math.max(0, this.cursor - 1);
-        this.ctx?.requestRender();
-        return;
-      case "down":
-        this.cursor = Math.min(Math.max(0, count - 1), this.cursor + 1);
-        this.ctx?.requestRender();
-        return;
-      case "escape":
-        this.close();
-        return;
+    const action = listSelectKey(key, {
+      cursor: clampIndex(this.cursor, count),
+      count,
+      pageSize: this.pageRows,
+    });
+    if (action !== undefined) {
+      this.cursor = action.cursor;
+      this.ctx?.requestRender();
+      return;
     }
-    if (key.sequence === "q") this.close();
+    if (key.name === "escape" || (!key.ctrl && !key.meta && key.sequence === "q")) {
+      this.close();
+    }
   }
 
   private rows(): HookRow[] {
@@ -168,6 +154,44 @@ class HooksPanel implements StringViewPanel {
     }
     return rows;
   }
+}
+
+function renderHookRowLines(row: HookRow, selected: boolean, contentWidth: number): string[] {
+  if (row.entry === null) {
+    return [
+      renderPanelRowLine(
+        { label: row.event, value: "no hooks configured", selected, muted: true },
+        contentWidth,
+        HOOK_ROW_WIDTH,
+      ),
+    ];
+  }
+  const label = row.via ? `${row.event} (via: ${row.via})` : row.event;
+  const matcher = row.entry.matcher.length > 0 ? row.entry.matcher : "<any>";
+  const lines = [
+    renderPanelRowLine(
+      { label, value: matcher, selected, active: true },
+      contentWidth,
+      HOOK_ROW_WIDTH,
+    ),
+  ];
+  const detail = clip(
+    row.entry.type === "prompt" ? `prompt: ${row.entry.prompt}` : row.entry.command,
+    COMMAND_CLIP,
+  );
+  const detailWidth = Math.max(1, contentWidth - CONTENT_PAD);
+  const wrappedDetail =
+    row.entry.type === "prompt"
+      ? wrapProse(detail, detailWidth)
+      : wrapAnsi(detail, detailWidth, {
+          hard: true,
+          trim: false,
+          wordWrap: true,
+        }).split("\n");
+  for (const line of wrappedDetail) {
+    lines.push("  " + renderTextWithStyles(line, { color: Color.muted }));
+  }
+  return lines;
 }
 
 function readSessionId(props: unknown): string {

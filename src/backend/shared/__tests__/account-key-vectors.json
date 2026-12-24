@@ -1,0 +1,193 @@
+{
+  "description": "Fixed vectors for the account key wire. Every client must reproduce each output from the inputs and refuse every nonCanonicalEncodings value. Hex is lowercase; envelope fields are unpadded base64url; ids are lower-case hyphenated UUIDs.",
+  "accountKey": {
+    "keyId": "7f3c2a10-5b4e-4d6a-9c8b-1e2f3a4b5c6d",
+    "privHex": "4bee421b678e5591f2ac45c3c6f53b04d541ec3d811b87fd93e5bdd003a4e4d5",
+    "pubHex": "a0688919b50b2ca80be20a48b4b56635feb2247a9edde860679ea2b821eb5914",
+    "signingPublicKeyHex": "c6d48a7b5bde19614bafc90dbd6471ecbbc9b4b472b38b0e8160fade5270113d"
+  },
+  "sealToDevice": {
+    "recipientDeviceId": "1b2c3d4e-5f60-4718-8293-a4b5c6d7e8f9",
+    "recipientPrivHex": "c7e1f646aaee6456890c56f9f2d66880aeba74816c19174347b1504dd23b879b",
+    "recipientPubHex": "ab51978c54e964712e7cfe8a6148151a1504fa1be08085c481ced71d9485cd58",
+    "saltHex": "cb415a1c33bd821bc308d32bee470b1742b7413082e918030a03c8672e18253f",
+    "ephemeralPrivHex": "b20ecd1b3c88ed0a160bcc08875a458a5361d9cae8eebf48ffdc25c4ad74509c",
+    "nonceHex": "464c51479de497cfc0e75808be85f5304ec5bd262c3220c5",
+    "sealed": {
+      "v": 1,
+      "e": "sfH9MVqWkDz2SZARuAij9Jztg-HD6coXyaXdfLABbCk",
+      "n": "RkxRR53kl8_A51gIvoX1ME7FvSYsMiDF",
+      "ct": "eIO5IKxXh-689qxyb_9vK_jziO3oQjrJY0fustpGqfhCruErC1mVevA6m3iM9COD"
+    }
+  },
+  "sealToSecret": {
+    "recovery": {
+      "secretHex": "bc9fe321a22b1061e9b28a981673b8",
+      "nonceHex": "608a3fa056cb22a150bcfaf92bca564160710c0437f6ab2b",
+      "sealed": {
+        "v": 1,
+        "n": "YIo_oFbLIqFQvPr5K8pWQWBxDAQ39qsr",
+        "ct": "5hdOFNVKci7PHkE0Im9bzZVsNnUhZK8BMJ1jRedxsFWO7PjjT-yHxdTQaHQcH32B"
+      }
+    },
+    "handoff": {
+      "secretHex": "74d10c7aeeb7d53c1fda27b42374c9dd43f2d6291e877905aa4bf00c81873766",
+      "nonceHex": "82c53121695fdd7e3a60f653c4de9a51cc0feb10e964486d",
+      "sealed": {
+        "v": 1,
+        "n": "gsUxIWlf3X46YPZTxN6aUcwP6xDpZEht",
+        "ct": "2MkVsqUPvWK4NDC3xrEB2c9KaRL0taBz0yfsD7OtKXmC-KIXWVXDi5HVI37yvngj"
+      }
+    }
+  },
+  "deviceCertificates": [
+    {
+      "kind": "cli",
+      "deviceId": "2c3d4e5f-6071-4829-93a4-b5c6d7e8f9a0",
+      "devicePubHex": "acdb0aa398d8c24fd5d1ddc451077f194639bccc697c139b170bea5461db070b",
+      "certificate": "fi4Mxaqw_8Ip24NYxlcdQcnftEiqp2IALhpHs0QyK1hv7hnuawC4d0iMQUEkanjAMrxg0H14-zoK7gVxrk07AA"
+    },
+    {
+      "kind": "app",
+      "deviceId": "2c3d4e5f-6071-4829-93a4-b5c6d7e8f9a0",
+      "devicePubHex": "acdb0aa398d8c24fd5d1ddc451077f194639bccc697c139b170bea5461db070b",
+      "certificate": "0l8BjGTnc8TqYJGvakyy0D1AqMMonYKflIANv9iyAELMEvs3rPCyAJgcj_KNE1zLFWoiTxJRowRntkPSR_rgCA"
+    },
+    {
+      "kind": "design_web",
+      "deviceId": "2c3d4e5f-6071-4829-93a4-b5c6d7e8f9a0",
+      "devicePubHex": "acdb0aa398d8c24fd5d1ddc451077f194639bccc697c139b170bea5461db070b",
+      "certificate": "FhISHYoz6lBYI8YV7xy1GylcRYbjXNNc3K8Rh1D4JQqBIUvRjU1WSZHUizl6x5h8Rh2yyKAtDrTEnpLbzMoFCA"
+    }
+  ],
+  "access": {
+    "requestId": "3d4e5f60-7182-4930-a4b5-c6d7e8f9a0b1",
+    "devicePubHex": "7474765d7de68e8b0e4b2cf3893a73ec8df9d5457cd7240562bbd940ddf04557",
+    "challengeHex": "741c9987df0a9e5484051fbc5e7bf78f43454188f2c15379d0e4bace0c55781f",
+    "revealHex": "e5ae49cb391c672a6e38bb2c3547bb28d75079e24b3d92db734fb19a896ee720",
+    "commitmentHex": "1717cbccb631915f7fd567e07d5fc3be9b28c378e0bc7ab0634068eaa8d2abca",
+    "transcriptHex": "3d4e5f6071824930a4b5c6d7e8f9a0b17474765d7de68e8b0e4b2cf3893a73ec8df9d5457cd7240562bbd940ddf04557a0688919b50b2ca80be20a48b4b56635feb2247a9edde860679ea2b821eb5914741c9987df0a9e5484051fbc5e7bf78f43454188f2c15379d0e4bace0c55781fe5ae49cb391c672a6e38bb2c3547bb28d75079e24b3d92db734fb19a896ee720",
+    "matchCode": "928204",
+    "sealSaltHex": "3b069e76090e7b8aa493b75902e47293a0f64ec72f681ee82d1bd5ef47aed1fe"
+  },
+  "recoveryCode": {
+    "secretHex": "bc9fe321a22b1061e9b28a981673b8",
+    "code": "QJFY-68D2-5C86-3TDJ-HAC1-CWXR",
+    "typedInput": "qjfy 68d2 5c86 3tdj hacl cwxr",
+    "invalidInputs": [
+      "QJFY-68D2-5C86-3TDJ-HAC1-CWX",
+      "QJFY-68D2-5C86-3TDJ-HAC1-CWXRA",
+      "UJFY-68D2-5C86-3TDJ-HAC1-CWXR"
+    ],
+    "lookalike": {
+      "input": "o1Lo-i0O1-abcd-efgh-jkmn-pqrs",
+      "code": "0110-1001-ABCD-EFGH-JKMN-PQRS",
+      "secretHex": "004200800152d8d73e1194e95b5f19"
+    }
+  },
+  "proofOfPossession": {
+    "challengeId": "6a7b8c90-1234-4def-8abc-1234567890ab",
+    "userId": "5f607182-93a4-4b5c-8d6e-7f8091a2b3c4",
+    "keyId": "7f3c2a10-5b4e-4d6a-9c8b-1e2f3a4b5c6d",
+    "purpose": "create",
+    "challengeHex": "00112233445566778899aabbccddeeff102132435465768798a9bacbdcedfe0f",
+    "statementHex": "6f74686572736964652f6163636f756e742d6b65792d70726f6f662f763100006a7b8c9012344def8abc1234567890ab5f60718293a44b5c8d6e7f8091a2b3c47f3c2a105b4e4d6a9c8b1e2f3a4b5c6d00112233445566778899aabbccddeeff102132435465768798a9bacbdcedfe0f",
+    "accountSignature": "2r9zE_strFj_nCxFoyFpdZzETpLrG-eEdDLpKtQ34qxRaMQqKx09bwPLJWAqaLamudYwNXp0J8BFPhhp8xu0AQ",
+    "recoveryPublicKeyHex": "12a19fed585823f32aaf0447db62aa28785a86d20d680c36036d3ff9f6bf254d",
+    "recoverySignature": "cvpYsHrYrXvD_lUed7Q6qC_wiAgPrNr9jGLkQ7ax4Obzb_l3r7ERqwBNI9Z3WdeWukMsWy0slV3x84fo-9QXDw",
+    "purposes": [
+      {
+        "purpose": "create",
+        "statementHex": "6f74686572736964652f6163636f756e742d6b65792d70726f6f662f763100006a7b8c9012344def8abc1234567890ab5f60718293a44b5c8d6e7f8091a2b3c47f3c2a105b4e4d6a9c8b1e2f3a4b5c6d00112233445566778899aabbccddeeff102132435465768798a9bacbdcedfe0f",
+        "accountSignature": "2r9zE_strFj_nCxFoyFpdZzETpLrG-eEdDLpKtQ34qxRaMQqKx09bwPLJWAqaLamudYwNXp0J8BFPhhp8xu0AQ",
+        "recoverySignature": "cvpYsHrYrXvD_lUed7Q6qC_wiAgPrNr9jGLkQ7ax4Obzb_l3r7ERqwBNI9Z3WdeWukMsWy0slV3x84fo-9QXDw"
+      },
+      {
+        "purpose": "replace_root",
+        "statementHex": "6f74686572736964652f6163636f756e742d6b65792d70726f6f662f763100016a7b8c9012344def8abc1234567890ab5f60718293a44b5c8d6e7f8091a2b3c47f3c2a105b4e4d6a9c8b1e2f3a4b5c6d00112233445566778899aabbccddeeff102132435465768798a9bacbdcedfe0f",
+        "accountSignature": "wbf2tXG8HzeC8fqbt_1MeK0avwQfShizFi0bMxHIiV68ojPxq8AvTII5gs00RX33Ll2jwzsWOlvB2-qy1Pf-Cw",
+        "recoverySignature": "9FlGdweXv12eQbtBWgMWas8p90GGmOIjI4BS9dErgV6WYUbX6O3OApMMrMV60fxMCvVQtaelWoeEkehMSQzcAw"
+      },
+      {
+        "purpose": "replace_recovery",
+        "statementHex": "6f74686572736964652f6163636f756e742d6b65792d70726f6f662f763100026a7b8c9012344def8abc1234567890ab5f60718293a44b5c8d6e7f8091a2b3c47f3c2a105b4e4d6a9c8b1e2f3a4b5c6d00112233445566778899aabbccddeeff102132435465768798a9bacbdcedfe0f",
+        "accountSignature": "7m6PKZ65mQY8BvSmSD8PNlVHXH99on7Mnthkq4ImlTN7cFLIUm8yVYQLk6z-UZEnlHzvY9NMyDQza4ZPJMYUCg",
+        "recoverySignature": "n2F6jgN7VSdXMfGgWRPECx9BfEw8I6flTJwJZdJpCk8EkJdvuG-X8Axpttw8NydbzzrZkKR6z4pr63NDI_07BA"
+      },
+      {
+        "purpose": "confirm_recovery",
+        "statementHex": "6f74686572736964652f6163636f756e742d6b65792d70726f6f662f763100036a7b8c9012344def8abc1234567890ab5f60718293a44b5c8d6e7f8091a2b3c47f3c2a105b4e4d6a9c8b1e2f3a4b5c6d00112233445566778899aabbccddeeff102132435465768798a9bacbdcedfe0f",
+        "accountSignature": "M7sC8Tojyb4golcsDq0slgcpOFn8Sn9L7qag31FljN3UVQltQ_XJFylmymGerrQIZVwgncjw1Q-QCGj_Q2bUCw",
+        "recoverySignature": "1n2Ge-pXSih0wQ5hmrjqxYX2txJZrSWXMCMw9zFER5-klSd5pBL1D8vXE5OgOO6r3YWoVkXRww-qyJG91_ZNDg"
+      },
+      {
+        "purpose": "reset",
+        "statementHex": "6f74686572736964652f6163636f756e742d6b65792d70726f6f662f763100046a7b8c9012344def8abc1234567890ab5f60718293a44b5c8d6e7f8091a2b3c47f3c2a105b4e4d6a9c8b1e2f3a4b5c6d00112233445566778899aabbccddeeff102132435465768798a9bacbdcedfe0f",
+        "accountSignature": "1sls9BtXuOpYZdz7_-i25WTrWvB_mq1M7glQstCzH7RB-cgeXnCWWMJe7l2pvAJwEknSw4M1_MoT23AttVFxBQ",
+        "recoverySignature": "C7iXzpqtIWn97xQRq5Py7yzIcaG2S7nPtw6h-1nLBNU3A1pe2BJmFoy4QTtppWUs5EctVD50yyFVNAgQ_Rk5Ag"
+      }
+    ]
+  },
+  "qrV4": {
+    "deviceId": "4e5f6071-8293-4a41-b5c6-d7e8f9a0b1c2",
+    "pubHex": "ecc4f6aa115de7b260062988dd5846e0d9016734ecb134a9a113057d60dc5e23",
+    "nonceHex": "d1f40023072675129f1b64b7e671e37aaae0063198dd4a44a8c02a165e9e2bff",
+    "fingerprintHex": "80920edf3157d9013fe578e8ea123290a86cdb125093f280c737857eab7e7910",
+    "userCode": "ABCD-2345",
+    "linkSecretHex": "cb415a1c33bd821bc308d32bee470b1742b7413082e918030a03c8672e18253f",
+    "payload": "OS4:MO0Q2CXFE-RI D886PGKT7EK+SOM+OMML9*BYOM2Z0RDH87B6JS:703V64IM0KL9I2B%FT%RYN44%UCJ4Z%4.F2$K38BN+HE$MFKES6C6+/RQU89DOB$2 :JNDW+KIW9SY4B470J0T1KTND2.CICYD8E2TVIRCG%07R0GM:FL22/G8%R8QF60R6DVPSHBFO67KGNTOEVQO5U4I1OJ8%A8XOGR13/B13FPA$5+V4"
+  },
+  "nonCanonicalEncodings": {
+    "base64url": [
+      {
+        "name": "padded",
+        "value": "ABEiM0RVZneImaq7zN3u_xAhMkNUZXaHmKm6y9zt_g8=",
+        "length": 32
+      },
+      {
+        "name": "nonzero trailing bits",
+        "value": "ABEiM0RVZneImaq7zN3u_xAhMkNUZXaHmKm6y9zt_g9",
+        "length": 32
+      },
+      {
+        "name": "standard alphabet",
+        "value": "+xEiM0RVZneImaq7zN3u/xAhMkNUZXaHmKm6y9zt/g8",
+        "length": 32
+      },
+      {
+        "name": "one byte short",
+        "value": "ABEiM0RVZneImaq7zN3u_xAhMkNUZXaHmKm6y9zt_g",
+        "length": 32
+      },
+      {
+        "name": "one byte long",
+        "value": "ABEiM0RVZneImaq7zN3u_xAhMkNUZXaHmKm6y9zt_g8A",
+        "length": 32
+      },
+      {
+        "name": "short signature",
+        "value": "2r9zE_strFj_nCxFoyFpdZzETpLrG-eEdDLpKtQ34qxRaMQqKx09bwPLJWAqaLamudYwNXp0J8BFPhhp8xu0",
+        "length": 64
+      },
+      {
+        "name": "long signature",
+        "value": "2r9zE_strFj_nCxFoyFpdZzETpLrG-eEdDLpKtQ34qxRaMQqKx09bwPLJWAqaLamudYwNXp0J8BFPhhp8xu0AQA",
+        "length": 64
+      }
+    ],
+    "uuids": [
+      "7f3c2a105b4e-4d6a-9c8b-1e2f3a4b5c6d",
+      "7f3c2a10-5b4e4d6a-9c8b-1e2f3a4b5c6d",
+      "7f3c2a10-5b4e-4d6a9c8b-1e2f3a4b5c6d",
+      "7f3c2a10-5b4e-4d6a-9c8b1e2f3a4b5c6d",
+      "7F3C2A10-5B4E-4D6A-9C8B-1E2F3A4B5C6D",
+      "7f3c2a105b4e4d6a9c8b1e2f3a4b5c6d",
+      "{7f3c2a10-5b4e-4d6a-9c8b-1e2f3a4b5c6d}",
+      "urn:uuid:7f3c2a10-5b4e-4d6a-9c8b-1e2f3a4b5c6d"
+    ],
+    "challengeHex": [
+      "00112233445566778899aabbccddeeff102132435465768798a9bacbdcedfe",
+      "00112233445566778899aabbccddeeff102132435465768798a9bacbdcedfe0f00"
+    ]
+  }
+}

@@ -1,4 +1,5 @@
-import { existsSync, mkdirSync, readFileSync, rmSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { mkdirSync, readFileSync, rmSync, statSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { withFileLockSync } from "@/kernel/std/fs/file-lock.ts";
 import { quotaCacheRoot } from "@/kernel/std/fs/paths.ts";
@@ -15,40 +16,76 @@ import type { ProviderId } from "@/kernel/std/types/provider-ids.ts";
  * credential material.
  */
 
-const QUOTA_CACHE_VERSION = 1;
+const QUOTA_CACHE_VERSION = 2;
 
 export type SharedQuotaRecord = {
-  version: number;
+  accountFingerprint: string;
   lastSuccessAtEpochMs: number | null;
   lastErrorAtEpochMs: number | null;
   lastError: string | null;
   data: unknown;
 };
 
-export function readSharedQuotaRecord(provider: ProviderId): SharedQuotaRecord | null {
-  const path = quotaCachePath(provider);
-  if (!existsSync(path)) return null;
+interface QuotaCacheMemo {
+  mtimeMs: number;
+  ctimeMs: number;
+  size: number;
+  record: SharedQuotaRecord | null;
+}
+
+const recordsByPath = new Map<string, QuotaCacheMemo>();
+
+export function readSharedQuotaRecord(
+  provider: ProviderId,
+  accountFingerprint: string,
+): SharedQuotaRecord | null {
+  const path = quotaCachePath(provider, accountFingerprint);
   try {
-    const raw = JSON.parse(readFileSync(path, "utf8")) as Partial<SharedQuotaRecord>;
-    if (raw.version !== QUOTA_CACHE_VERSION) return null;
-    return {
-      version: QUOTA_CACHE_VERSION,
-      lastSuccessAtEpochMs: numberOrNull(raw.lastSuccessAtEpochMs),
-      lastErrorAtEpochMs: numberOrNull(raw.lastErrorAtEpochMs),
-      lastError: typeof raw.lastError === "string" ? raw.lastError : null,
-      data: raw.data ?? null,
-    };
+    const { mtimeMs, ctimeMs, size } = statSync(path);
+    const memo = recordsByPath.get(path);
+    if (memo?.mtimeMs === mtimeMs && memo.ctimeMs === ctimeMs && memo.size === size) {
+      return memo.record;
+    }
+    const value: unknown = JSON.parse(readFileSync(path, "utf8"));
+    let record: SharedQuotaRecord | null = null;
+    if (
+      value !== null &&
+      typeof value === "object" &&
+      "version" in value &&
+      value.version === QUOTA_CACHE_VERSION &&
+      "accountFingerprint" in value &&
+      typeof value.accountFingerprint === "string"
+    ) {
+      const raw = value as Record<string, unknown>;
+      record = {
+        accountFingerprint: value.accountFingerprint,
+        lastSuccessAtEpochMs: numberOrNull(raw.lastSuccessAtEpochMs),
+        lastErrorAtEpochMs: numberOrNull(raw.lastErrorAtEpochMs),
+        lastError: typeof raw.lastError === "string" ? raw.lastError : null,
+        data: raw.data ?? null,
+      };
+    }
+    recordsByPath.set(path, { mtimeMs, ctimeMs, size, record });
+    return record;
   } catch {
+    recordsByPath.delete(path);
     return null;
   }
 }
 
 export function writeSharedQuotaRecord(provider: ProviderId, record: SharedQuotaRecord): void {
-  const path = quotaCachePath(provider);
+  const path = quotaCachePath(provider, record.accountFingerprint);
   try {
     mkdirSync(dirname(path), { recursive: true });
     withFileLockSync(path, () => {
+      const existing = readSharedQuotaRecord(provider, record.accountFingerprint);
+      if (
+        existing?.accountFingerprint === record.accountFingerprint &&
+        (existing.lastSuccessAtEpochMs ?? -Infinity) > (record.lastSuccessAtEpochMs ?? -Infinity)
+      )
+        return;
       atomicWriteFileSync(path, serialize(record), 0o600);
+      recordsByPath.delete(path);
     });
   } catch {}
 }
@@ -56,18 +93,27 @@ export function writeSharedQuotaRecord(provider: ProviderId, record: SharedQuota
 /** A failed fetch stamps the shared error so peer processes back off too. */
 export function writeSharedQuotaError(
   provider: ProviderId,
+  accountFingerprint: string,
   lastErrorAtEpochMs: number,
   lastError: string,
 ): void {
-  const path = quotaCachePath(provider);
+  const path = quotaCachePath(provider, accountFingerprint);
   try {
     mkdirSync(dirname(path), { recursive: true });
     withFileLockSync(path, () => {
-      const existing = readSharedQuotaRecord(provider);
+      const cached = readSharedQuotaRecord(provider, accountFingerprint);
+      const existing = cached?.accountFingerprint === accountFingerprint ? cached : null;
+      if (
+        Math.max(
+          existing?.lastSuccessAtEpochMs ?? -Infinity,
+          existing?.lastErrorAtEpochMs ?? -Infinity,
+        ) > lastErrorAtEpochMs
+      )
+        return;
       atomicWriteFileSync(
         path,
         serialize({
-          version: QUOTA_CACHE_VERSION,
+          accountFingerprint,
           lastSuccessAtEpochMs: existing?.lastSuccessAtEpochMs ?? null,
           lastErrorAtEpochMs,
           lastError,
@@ -75,24 +121,29 @@ export function writeSharedQuotaError(
         }),
         0o600,
       );
+      recordsByPath.delete(path);
     });
   } catch {}
 }
 
-export function deleteSharedQuotaRecord(provider: ProviderId): void {
+export function deleteSharedQuotaRecord(provider: ProviderId, accountFingerprint: string): void {
+  const path = quotaCachePath(provider, accountFingerprint);
+  recordsByPath.delete(path);
   try {
-    rmSync(quotaCachePath(provider), { force: true });
+    rmSync(path, { force: true });
   } catch {}
 }
 
-function quotaCachePath(provider: ProviderId): string {
-  return join(quotaCacheRoot(), `${encodeURIComponent(provider)}.json`);
+function quotaCachePath(provider: ProviderId, accountFingerprint: string): string {
+  const account = createHash("sha256").update(accountFingerprint).digest("hex");
+  return join(quotaCacheRoot(), `${encodeURIComponent(provider)}-${account}.json`);
 }
 
 function serialize(record: SharedQuotaRecord): string {
   return `${JSON.stringify(
     {
       version: QUOTA_CACHE_VERSION,
+      accountFingerprint: record.accountFingerprint,
       lastSuccessAtEpochMs: record.lastSuccessAtEpochMs,
       lastErrorAtEpochMs: record.lastErrorAtEpochMs,
       lastError: record.lastError,

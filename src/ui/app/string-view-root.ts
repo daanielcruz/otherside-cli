@@ -1,17 +1,21 @@
 import { subscribe as subscribeBackgroundTasks } from "@/engine/background/tasks/background.ts";
 import { subscribeWorkflowTasks } from "@/engine/background/workflows/runtime/store/store.ts";
 import type { TranscriptEntry } from "@/engine/session/record/types.ts";
+import { letGoOfRemovedSignIns } from "@/engine/session/released-sign-ins.ts";
 import type { UserConfig } from "@/kernel/config/config.ts";
 import { isProviderId, type ProviderId } from "@/kernel/std/types/provider-ids.ts";
 import { appStore, dispatch } from "@/store/app-store/index.ts";
-import { overlayStack, overlayStore } from "@/store/overlay-stack/index.ts";
+import { type OverlayName, overlayStack, overlayStore } from "@/store/overlay-stack/index.ts";
+import { promptStore } from "@/store/prompt/index.ts";
 import { clearStopConfirm, stopConfirmStore } from "@/store/stop-confirm/index.ts";
 import { transcriptActions } from "@/store/transcript/index.ts";
-import { runningRef } from "@/store/turn-run/index.ts";
+import { onSubmitRef, runningRef } from "@/store/turn-run/index.ts";
+import { isVoiceConversationActive } from "@/store/voice-conversation/index.ts";
 import type { KeyEventData } from "@/terminal-runtime/input/key-decoder.js";
 import {
   type CaretPosition,
   type ScrollbackBatch,
+  type ScrollbackResize,
   type StringComponent,
   StringContainer,
   type StringViewContext,
@@ -22,19 +26,19 @@ import {
   navigateBackgroundRows,
   panelRowKeysForView,
   realignPanelFocus,
+  realignPillFocus,
   setPanelRowKeys,
   stopAllRunningAgents,
+  stopBackgroundAgentsOnInterrupt,
   stopOrCloseBackgroundSelection,
 } from "@/ui/app/background-strip-keys.ts";
 import type { StringViewDispatch } from "@/ui/app/dispatch/string-view-dispatch.ts";
+import { PromptGate } from "@/ui/app/prompt-gate.ts";
 import { redrawSurface } from "@/ui/app/redraw.ts";
 import { StringViewAgentDocument } from "@/ui/app/string-view-agent-document.ts";
+import { handleVoiceConversationKey } from "@/ui/app/voice/controller.ts";
 import { StringViewAskPrompt } from "@/ui/ask/string-view.ts";
 import { typedText } from "@/ui/chrome/key-input.ts";
-import {
-  restoreTaskListExpansion,
-  setTaskListExpanded,
-} from "@/ui/chrome/progress/task-list-expansion.ts";
 import {
   cycleStringViewPermissionMode,
   seedStringViewBrokerState,
@@ -44,8 +48,10 @@ import { StringViewProgress } from "@/ui/chrome/string-view-progress.ts";
 import { StringViewPromptDock } from "@/ui/chrome/string-view-prompt-dock.ts";
 import { StringViewQueue } from "@/ui/chrome/string-view-queue.ts";
 import { StringViewRunningAgents } from "@/ui/chrome/string-view-running-agents.ts";
+import { StringViewVoicePanel } from "@/ui/chrome/string-view-voice-panel.ts";
 import {
   armCtrlXChord,
+  CTRL_X_PREFIX,
   continuesCtrlXChord,
   ctrlXChordArmed,
   isCtrlXPrefix,
@@ -56,11 +62,15 @@ import { StringViewAutocomplete } from "@/ui/input/string-view-autocomplete.ts";
 import { StringViewMentionPicker } from "@/ui/input/string-view-mention-picker.ts";
 import { StringViewPrompt } from "@/ui/input/string-view-prompt.js";
 import { voiceCaptureActiveRef } from "@/ui/input/voice-hold.ts";
-import { lookupKey } from "@/ui/keys/resolver.ts";
+import { lookupAfterPrefix, lookupKey } from "@/ui/keys/resolver.ts";
 import { StringViewPermissionPrompt } from "@/ui/panels/permission/string-view.ts";
 import { StringViewOverlayHost } from "@/ui/panels/string-view-overlay-host.ts";
 import { isPortedOverlay } from "@/ui/panels/string-view-registry.ts";
-import { StringViewDetailedTranscript } from "@/ui/transcript/string-view-detailed-transcript.ts";
+import { Glyph } from "@/ui/theme/theme.ts";
+import {
+  type DetailedEntriesSource,
+  StringViewDetailedTranscript,
+} from "@/ui/transcript/string-view-detailed-transcript.ts";
 import { StringViewTranscript } from "@/ui/transcript/string-view-transcript.js";
 import { transcriptInputAction } from "@/ui/transcript/string-view-transcript-input.ts";
 
@@ -77,22 +87,26 @@ export function buildStringViewRoot(
   config: Pick<UserConfig, "verbose"> = {},
   turnDispatch?: StringViewDispatch,
   initialTranscript?: readonly TranscriptEntry[],
-): StringComponent {
+  options: { promptOpensLater?: boolean } = {},
+): StringViewRoot {
   const promptScreen = new StringContainer();
   // The persisted verbose flag opens the session expanded; the store is the live
   // source so /config applies without a restart.
   dispatch({ type: "view/setVerboseTranscript", verbose: config.verbose === true });
   const transcript = new StringViewTranscript();
+  const rewind = turnDispatch?.rewindToTranscriptId;
+  const submitTyped = (text: string): void => {
+    if (openPortedOverlayFromInput(text, turnDispatch, rewind)) return;
+    turnDispatch?.submit(text);
+  };
+  // A panel that hands the session a command sends it as if it had been typed.
+  onSubmitRef.current = async (text) => submitTyped(text);
   const prompt = new StringViewPrompt(
-    (text) => {
-      if (openPortedOverlayFromInput(text, turnDispatch)) return;
-      turnDispatch?.submit(text);
-    },
-    () => openRewindFromEmptyPrompt(turnDispatch?.rewindToTranscriptId),
+    submitTyped,
+    () => openRewindFromEmptyPrompt(rewind),
     turnDispatch?.restoreQueued,
   );
   seedStringViewBrokerState();
-  restoreTaskListExpansion();
   const demoTranscript: readonly TranscriptEntry[] = [
     { id: "u_pitui_demo", kind: "user", text: "oi" },
     {
@@ -155,41 +169,52 @@ export function buildStringViewRoot(
     process.env.OTHERSIDE_PITUI_DEMO === "1" ? demoTranscript : (initialTranscript ?? []),
   );
   promptScreen.addChild(new Spacer(1));
+  // What the prompt will send next sits under the conversation it joins, above the
+  // progress rows of the turn it waits behind.
+  promptScreen.addChild(new StringViewQueue());
   promptScreen.addChild(new StringViewProgress());
+  promptScreen.addChild(new StringViewVoicePanel());
   const overlayHost = new StringViewOverlayHost();
   promptScreen.addChild(overlayHost);
   promptScreen.addChild(new StringViewPermissionPrompt());
   promptScreen.addChild(new StringViewAskPrompt());
   const promptDock = new StringViewPromptDock();
-  promptDock.addChild(new StringViewQueue());
   promptDock.addChild(prompt);
   promptDock.addChild(new StringViewAutocomplete(prompt));
   promptDock.addChild(new StringViewMentionPicker(prompt));
   promptDock.addChild(new StringViewChromeRegion(turnDispatch?.session.messages));
-  // Running agents close the footer, under the status rows — the queue preview stays
-  // above the input because it is about what the prompt will send next.
+  // Running agents close the footer, under the status rows.
   promptDock.addChild(new StringViewRunningAgents());
-  promptScreen.addChild(promptDock);
+  const promptGate = new PromptGate(promptDock, prompt, options.promptOpensLater !== true);
+  promptScreen.addChild(promptGate);
+  const agentDocument = new StringViewAgentDocument();
+  // Ctrl+O details the conversation on screen: an open agent's document, else the main one.
+  const viewed = (): DetailedEntriesSource =>
+    agentDocument.isActive() ? agentDocument : transcript;
+  const viewedConversation: DetailedEntriesSource = {
+    currentEntries: () => viewed().currentEntries(),
+    isGrowing: () => viewed().isGrowing(),
+  };
   return new StringViewRoot(
     promptScreen,
     prompt,
     transcript,
-    new StringViewDetailedTranscript(transcript),
-    new StringViewAgentDocument(),
+    new StringViewDetailedTranscript(viewedConversation),
+    agentDocument,
     overlayHost,
     turnDispatch?.cancel,
     turnDispatch?.backgroundCurrentTool,
     turnDispatch?.cancelLoop,
+    turnDispatch?.sendQueuedNow,
+    promptGate,
   );
 }
 
-type ScrollbackOwner = "main" | "agent" | "none";
+type ScrollbackOwner = "main" | "agent" | "detailed" | "none";
 
-/**
- * The frame-claiming half of the overlay host, which is all the root consults:
- * whether the mounted panel wants the whole screen, and what to draw when it does.
- */
+/** Only mounted panels can borrow footer rows or claim the whole screen. */
 interface FullscreenPanelSource {
+  hasMountedPanel?(): boolean;
   isFullscreen(): boolean;
   render(width: number): string[];
 }
@@ -213,6 +238,8 @@ export class StringViewRoot implements StringComponent {
     private readonly cancelTurn?: () => boolean,
     private readonly backgroundCurrentTool?: () => boolean,
     private readonly cancelLoop?: () => boolean,
+    private readonly sendQueuedNow?: () => boolean,
+    private readonly promptGate?: PromptGate,
   ) {}
 
   mount(ctx: StringViewContext): void {
@@ -226,11 +253,14 @@ export class StringViewRoot implements StringComponent {
     this.agentDocument.mount(ctx);
     // Panel rows leave on their own schedule — a run finishing, an eviction, an
     // armed confirmation expiring — not only under a key press. Focus follows
-    // the rows reactively so the reader is never parked on an empty strip.
+    // the rows reactively so the reader is never parked on an empty strip. The
+    // pill follows the same way, and also yields when the prompt's line takes its row.
     this.panelUnsubs = [
       subscribeBackgroundTasks(realignPanelFocus),
       subscribeWorkflowTasks(realignPanelFocus),
       stopConfirmStore.subscribe(realignPanelFocus),
+      subscribeBackgroundTasks(realignPillFocus),
+      promptStore.subscribe(realignPillFocus),
     ];
   }
 
@@ -245,9 +275,12 @@ export class StringViewRoot implements StringComponent {
   }
 
   render(width: number): string[] {
+    this.promptGate?.noteFrame();
+    // The detailed transcript keeps its document in scrollback; its live frame is the
+    // footer plus any entry still in flight, held to the screen like any live tail.
     if (this.detailedTranscript.isActive()) {
       this.promptScreenRow = null;
-      return this.detailedTranscript.render(width);
+      return this.boundedRows(this.detailedTranscript.render(width), 0);
     }
     // A panel claiming the whole frame takes the conversation's rows and the
     // prompt's with it; closing hands both back through the ownership switch.
@@ -314,6 +347,10 @@ export class StringViewRoot implements StringComponent {
     return { row: start + row, column: own.column };
   }
 
+  transientFooter(): boolean {
+    return this.scrollbackOwnerNow() === "main" && this.overlayHost.hasMountedPanel?.() === true;
+  }
+
   takeScrollbackBatch(width: number): ScrollbackBatch {
     const owner = this.scrollbackOwnerNow();
     if (owner !== this.scrollbackOwner) {
@@ -323,7 +360,15 @@ export class StringViewRoot implements StringComponent {
     }
     if (owner === "main") return this.transcript.takeScrollbackBatch(width);
     if (owner === "agent") return this.agentDocument.takeScrollbackBatch(width);
+    if (owner === "detailed") return this.detailedTranscript.takeScrollbackBatch(width);
     return { mode: "idle" };
+  }
+
+  prepareScrollbackResize(width: number, height: number): ScrollbackResize | undefined {
+    if (this.scrollbackOwner !== "main" || this.scrollbackOwnerNow() !== "main") return;
+    const resize = this.transcript.prepareScrollbackResize(width, height);
+    if (!resize || this.promptScreenRow !== 0 || this.footerClippedRowCount > 0) return resize;
+    return { ...resize, dividerCell: Glyph.boxHLine };
   }
 
   snapshotScrollback(width: number): readonly string[] {
@@ -334,16 +379,49 @@ export class StringViewRoot implements StringComponent {
   private ownedSnapshot(owner: ScrollbackOwner, width: number): readonly string[] {
     if (owner === "main") return this.transcript.snapshotScrollback(width);
     if (owner === "agent") return this.agentDocument.snapshotScrollback(width);
+    if (owner === "detailed") return this.detailedTranscript.snapshotScrollback(width);
     return [];
   }
 
-  /** Which document's settled history scrolls; the full-screen reader owns none. */
+  /** Which document's settled history scrolls; a full-screen panel owns none. */
   private scrollbackOwnerNow(): ScrollbackOwner {
-    if (this.detailedTranscript.isActive() || this.overlayHost.isFullscreen()) return "none";
+    if (this.detailedTranscript.isActive()) return "detailed";
+    if (this.overlayHost.isFullscreen()) return "none";
     return this.agentDocument.isActive() ? "agent" : "main";
   }
 
+  /**
+   * Puts the prompt on screen once the launch's questions are settled, then types
+   * into it what was pressed for it meanwhile, each key routed as if just pressed.
+   */
+  openPrompt(): void {
+    for (const key of this.promptGate?.open() ?? []) {
+      if (!this.handleKey(key)) this.context?.currentFocus?.()?.handleKey(key);
+    }
+  }
+
   handleKey(key: KeyEventData): boolean {
+    if (this.promptGate?.holds(key) === true) return true;
+    // Permissions keep the voice strip; the detailed reader and other full-screen panels replace it.
+    if (isVoiceConversationActive()) {
+      const detailedActive = this.detailedTranscript.isActive();
+      const overlayFullscreen = this.overlayHost.isFullscreen();
+      const stripVisible = !detailedActive && !overlayFullscreen;
+      const currentFocus = this.context?.currentFocus?.();
+      const permissionFocused = currentFocus instanceof StringViewPermissionPrompt;
+      const promptFocused = currentFocus === this.prompt;
+      if (
+        handleVoiceConversationKey({
+          key,
+          stripVisible,
+          permissionFocused,
+          promptFocused,
+        })
+      ) {
+        return true;
+      }
+      if (!stripVisible) return false;
+    }
     // The full-screen reader and any modal surface (permission prompt, overlays)
     // own input through the focus stack. The root must not steal interruption,
     // mode-cycle, or toggle keys from a surface that currently holds focus —
@@ -361,9 +439,18 @@ export class StringViewRoot implements StringComponent {
       armCtrlXChord();
       return true;
     }
-    if (ctrlXChordArmed() && !continuesCtrlXChord(key)) releaseCtrlXChord();
+    const sendsNow = sendsQueuedNow(key);
+    if (ctrlXChordArmed() && !continuesCtrlXChord(key) && !sendsNow) releaseCtrlXChord();
     if (key.ctrl && key.name === "k" && takeCtrlXChord()) {
       stopAllRunningAgents();
+      return true;
+    }
+    // Sending now takes the draft along first, the way Enter would queue it.
+    // An open agent document owns the draft and has no leader queue to send.
+    if (sendsNow) {
+      releaseCtrlXChord();
+      this.prompt.submitDraft();
+      if (!this.agentDocument.isActive()) this.sendQueuedNow?.();
       return true;
     }
     // Escape steps the reader off the rows first; only the next press moves
@@ -373,6 +460,16 @@ export class StringViewRoot implements StringComponent {
       dispatch({ type: "view/setPanelFocused", focused: false });
       return true;
     }
+    if (key.name === "escape" && appStore.getState().view.bgPillFocused) {
+      dispatch({ type: "view/setBgPillFocused", focused: false });
+      return true;
+    }
+    // Typing on the pill is typing into the prompt: the pill lets go and the text
+    // lands there, so the next Enter sends it and the arrows move through it.
+    if (appStore.getState().view.bgPillFocused && (key.isPasted || typedText(key).length > 0)) {
+      dispatch({ type: "view/setBgPillFocused", focused: false });
+      return false;
+    }
     // Escape leaves the agent document before it can reach the turn-interrupt ladder.
     if (key.name === "escape" && this.agentDocument.isActive() && this.prompt.isEmpty()) {
       dispatch({ type: "view/setViewingAgent", id: null });
@@ -380,19 +477,20 @@ export class StringViewRoot implements StringComponent {
       realignPanelFocus();
       return true;
     }
-    // The prompt holds focus: a running turn claims the interruption keys, then
-    // shift+tab cycles the permission mode, then the transcript-screen toggle. A
-    // non-empty prompt clears its edit first (the prompt owns that step), so only an
-    // empty prompt lets Ctrl+C / Esc cancel the running turn.
-    // The key is only consumed when a turn was actually aborted. `runningRef`
-    // outlives the guard whenever a turn is still unwinding, so consuming on it
-    // alone eats every later press in silence and reads as a dead keyboard.
-    // The same gesture also ends a dynamic /loop, running or waiting for its next
-    // wakeup: the user is taking the session back.
+    // A running main turn takes Escape ahead of a plain draft; Ctrl+C clears the draft first.
+    // The guard can already be down while runningRef is still raised during teardown.
     const interruptsTurn = (key.ctrl && key.name === "c") || key.name === "escape";
-    if (interruptsTurn && this.prompt.isEmpty()) {
+    if (interruptsTurn) {
+      const hasDraft = !this.prompt.isEmpty();
+      if (hasDraft && (this.agentDocument.isActive() || this.prompt.ownsDraftInterrupt(key)))
+        return false;
+      const cancelled = runningRef.current && this.cancelTurn?.() === true;
+      if (hasDraft && !cancelled) return false;
       const loopCancelled = this.cancelLoop?.() === true;
-      if (runningRef.current && this.cancelTurn?.() === true) return true;
+      if (cancelled) return true;
+      // With no turn to stop, Ctrl+C stops the background agents. The press is
+      // still left to the exit ladder, so a second one leaves the session.
+      if (key.ctrl && !runningRef.current) stopBackgroundAgentsOnInterrupt();
       if (loopCancelled) return true;
     }
     // The `turn` context is pushed only while a turn runs, and pushed innermost:
@@ -402,7 +500,11 @@ export class StringViewRoot implements StringComponent {
     if (running && lookupKey({ key, contexts: ["turn"] }).kind === "action") {
       if (this.backgroundCurrentTool?.()) return true;
     }
-    if ((key.name === "up" || key.name === "down") && this.prompt.isEmpty()) {
+    // An emptied history entry still has the draft behind it, so the walk takes the
+    // arrows until it is back on the draft; only then may Down step onto the rows.
+    const { panelFocused, bgPillFocused } = appStore.getState().view;
+    const walkHoldsArrows = this.prompt.isWalkingHistory() && !panelFocused && !bgPillFocused;
+    if ((key.name === "up" || key.name === "down") && this.prompt.isEmpty() && !walkHoldsArrows) {
       if (navigateBackgroundRows(key.name)) return true;
     }
     if (key.name === "return" && activateBackgroundSelection()) {
@@ -410,31 +512,16 @@ export class StringViewRoot implements StringComponent {
       return true;
     }
     if (appStore.getState().view.panelFocused) {
-      // A focused row owns the keys: x stops then closes the selection, and typing
-      // never leaks into the prompt while the reader is on the rows — unless a
-      // document is open, where the typed text is a message to the viewed agent and
-      // the reader releases the rows so the prompt can take it.
-      if (key.name === "x" && !key.ctrl && !key.meta && stopOrCloseBackgroundSelection()) {
-        return true;
-      }
-      // Only bare typing is held back. A modified key carries a gesture, not
-      // text — Ctrl+E finishing the Ctrl+X prefix has to reach the prompt — and
-      // `keyInput` reports a modified key by name, which would read as typed.
-      if (typedText(key).length > 0) {
-        if (appStore.getState().view.viewingAgentId !== null) {
-          clearStopConfirm();
-          dispatch({ type: "view/setPanelFocused", focused: false });
-          return false;
-        }
-        return true;
+      const stopKey = key.name === "x" && !key.shift && !key.ctrl && !key.meta && !key.isPasted;
+      if (stopKey && stopOrCloseBackgroundSelection()) return true;
+      if (key.isPasted || typedText(key).length > 0) {
+        clearStopConfirm();
+        dispatch({ type: "view/setPanelFocused", focused: false });
+        return false;
       }
     }
     if (key.shift && key.name === "tab") {
       cycleStringViewPermissionMode();
-      return true;
-    }
-    if (key.ctrl && key.name === "t") {
-      setTaskListExpanded(!appStore.getState().view.tasksExpanded);
       return true;
     }
     // Nothing on our side changed, so nothing would repaint on its own: the
@@ -444,6 +531,17 @@ export class StringViewRoot implements StringComponent {
     dispatch({ type: "view/toggleTranscriptScreen" });
     return true;
   }
+}
+
+/**
+ * Whether the press is the send-now key: the table's chord after the Ctrl+X prefix
+ * the prompt shares, or a single-step chord bound to it.
+ */
+function sendsQueuedNow(key: KeyEventData): boolean {
+  const resolution = ctrlXChordArmed()
+    ? lookupAfterPrefix({ prefix: CTRL_X_PREFIX, key, contexts: ["prompt"] })
+    : lookupKey({ key, contexts: ["prompt"] });
+  return resolution.kind === "action" && resolution.action === "prompt:sendNow";
 }
 
 function openRewindFromEmptyPrompt(
@@ -469,14 +567,25 @@ function openResumeOverlay(onResumeSession: StringViewDispatch["resumeSession"] 
   overlayStack.open("resume", { onResumeSession });
 }
 
+/**
+ * Panels only the app opens, with the payload they answer through; a typed name
+ * reaches its command instead of an empty panel.
+ */
+const APP_OPENED_OVERLAYS: ReadonlySet<OverlayName> = new Set(["error", "quota", "exit"]);
+
+function opensFromTypedName(name: string): name is OverlayName {
+  return isPortedOverlay(name) && !APP_OPENED_OVERLAYS.has(name);
+}
+
 export function openPortedOverlayFromInput(
   text: string,
   turnDispatch: StringViewDispatch | undefined,
+  rewind = turnDispatch?.rewindToTranscriptId,
 ): boolean {
   const trimmed = text.trim();
   if (!trimmed.startsWith("/")) return false;
   const [name = "", ...argParts] = trimmed.slice(1).split(/\s+/);
-  if (!isPortedOverlay(name) || name === "error" || name === "quota") return false;
+  if (!opensFromTypedName(name)) return false;
   const args = argParts.join(" ").trim();
 
   if (name === "config" && (args === "details" || args === "config")) {
@@ -489,7 +598,7 @@ export function openPortedOverlayFromInput(
   }
   if (args.length > 0) return false;
   if (name === "rewind") {
-    openRewindOverlay(turnDispatch?.rewindToTranscriptId);
+    openRewindOverlay(rewind);
     return true;
   }
   if (name === "resume") {
@@ -500,15 +609,6 @@ export function openPortedOverlayFromInput(
     openLoginOverlay(turnDispatch);
     return true;
   }
-  if (name === "design") {
-    overlayStack.open(
-      "design",
-      turnDispatch === undefined
-        ? undefined
-        : { session: turnDispatch.session, controller: turnDispatch.designController() },
-    );
-    return true;
-  }
   if (name === "logout") {
     overlayStack.open(
       "logout",
@@ -516,11 +616,18 @@ export function openPortedOverlayFromInput(
     );
     return true;
   }
+  // Another process may have removed the session's sign-in; the picker lists what holds now.
+  if (name === "model" && turnDispatch !== undefined) {
+    const { session, broker } = turnDispatch;
+    void letGoOfRemovedSignIns(session, broker).catch(() => {});
+    overlayStack.open("model", { session, broker });
+    return true;
+  }
   overlayStack.open(name);
   return true;
 }
 
-function openLoginOverlay(
+export function openLoginOverlay(
   turnDispatch: StringViewDispatch | undefined,
   initialProvider?: ProviderId,
 ): void {

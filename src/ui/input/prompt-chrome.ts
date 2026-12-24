@@ -4,7 +4,7 @@ import type { CaretPosition } from "@/terminal-runtime/string-view/component.js"
 import { stringWidth } from "@/terminal-runtime/text/cell-width.js";
 import { renderTextWithStyles } from "@/terminal-runtime/text/color-codes.js";
 import type { TerminalTextStyle } from "@/terminal-runtime/text/style-model.js";
-import { effortStatuslineSuffix } from "@/ui/chrome/status/line-input.ts";
+import { effortStatuslineSuffix, fastModeStatuslineSuffix } from "@/ui/chrome/status/line-input.ts";
 import type { readStringViewBrokerState } from "@/ui/chrome/status/string-view-state.ts";
 import type { PromptDisplayRow } from "@/ui/input/prompt-text.js";
 import type { VimMode } from "@/ui/input/vim/types.ts";
@@ -276,12 +276,29 @@ export function renderPromptHeader(
   );
 }
 
+// The effort level, then a bolt while fast mode is on; either may stand alone.
 function effortTab(route: PromptRouteState): PromptHeaderTab | undefined {
-  if (effortStatuslineSuffix(route) === null || !route.effort) return undefined;
-  const effort = route.effort;
+  const effort = effortStatuslineSuffix(route) !== null ? route.effort : null;
+  const fast = fastModeStatuslineSuffix(route) !== null;
+  if (!effort && !fast) return undefined;
+  const parts: { bytes: string; cells: number }[] = [];
+  if (effort) {
+    parts.push({
+      bytes: renderTextWithStyles(effort, { color: effortColor(effort), bold: true }),
+      cells: stringWidth(effort),
+    });
+  }
+  if (effort && fast)
+    parts.push({ bytes: renderTextWithStyles("·", { color: Color.muted }), cells: 1 });
+  if (fast) {
+    parts.push({
+      bytes: renderTextWithStyles(Glyph.bolt, { color: Color.fastMode, bold: true }),
+      cells: stringWidth(Glyph.bolt),
+    });
+  }
   return {
-    bytes: ` ${renderTextWithStyles(effort, { color: effortColor(effort), bold: true })} `,
-    cells: stringWidth(effort) + 2,
+    bytes: ` ${parts.map((part) => part.bytes).join(" ")} `,
+    cells: parts.reduce((sum, part) => sum + part.cells, 0) + parts.length + 1,
   };
 }
 

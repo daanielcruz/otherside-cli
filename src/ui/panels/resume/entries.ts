@@ -1,11 +1,12 @@
-import { displayTitleFrom, titlesFromHeadTail } from "@/engine/session/index.ts";
-import { LITE_READ_BYTES, readSessionLite } from "@/engine/session/lite.ts";
+import { flattenLine, type SessionSummary, summarizeSession } from "@/engine/session/listing.ts";
+import { LITE_READ_BYTES } from "@/engine/session/lite.ts";
 import type { SessionCwdFilter, SessionFileStat } from "@/engine/session/paths.ts";
 import type { SessionRecord } from "@/engine/session/record/index.ts";
-
-export function flattenLine(value: string): string {
-  return value.replace(/\s+/g, " ").trim();
-}
+import {
+  type SessionRegistryEntry,
+  sessionHeldElsewhere,
+  sessionHolderName,
+} from "@/engine/session/registry.ts";
 
 export function clip(value: string, max: number): string {
   const flat = flattenLine(value);
@@ -32,58 +33,13 @@ export interface EnrichedSessionEntry extends SessionEntryBase {
   preview: string;
   cwd: string | null;
   branch: string | null;
+  /** Another running process that holds the session open. */
+  holder: SessionRegistryEntry | null;
+  archived: boolean;
+  importedFrom: string | null;
 }
 
 export type SessionEntry = LiteSessionEntry | EnrichedSessionEntry;
-
-export interface ParsedSessionLine {
-  type?: string;
-  cwd?: string;
-  gitBranch?: string;
-  isSidechain?: boolean;
-  message?: { content?: Array<{ type?: string; text?: string }> };
-  _os?: { type?: string; content?: string };
-}
-
-export function firstUserText(line: ParsedSessionLine): string | null {
-  const original = line._os;
-  if (original?.type === "user_message" && original.content) return original.content;
-  if (line.type !== "user" || !Array.isArray(line.message?.content)) return null;
-  for (const block of line.message.content) {
-    if (block.type === "text" && block.text) return block.text;
-  }
-  return null;
-}
-
-export interface SessionHeadScan {
-  cwd: string | null;
-  branch: string | null;
-  preview: string;
-}
-
-export function scanSessionHead(head: string): SessionHeadScan {
-  let cwd: string | null = null;
-  let branch: string | null = null;
-  let preview: string | null = null;
-  for (const line of head.split("\n")) {
-    if (line.length === 0) continue;
-    try {
-      const obj = JSON.parse(line) as ParsedSessionLine;
-      if (cwd === null && typeof obj.cwd === "string" && obj.cwd.length > 0) {
-        cwd = obj.cwd;
-      }
-      if (branch === null && typeof obj.gitBranch === "string" && obj.gitBranch.length > 0) {
-        branch = obj.gitBranch;
-      }
-      if (preview === null && !obj.isSidechain) {
-        const userText = firstUserText(obj);
-        if (userText && !userText.trimStart().startsWith("<")) preview = userText;
-      }
-      if (cwd !== null && branch !== null && preview !== null) break;
-    } catch {}
-  }
-  return { cwd, branch, preview: preview ?? "<no messages>" };
-}
 
 export function liteEntryFrom(stat: SessionFileStat): LiteSessionEntry {
   return {
@@ -122,7 +78,8 @@ export async function enrichSlice(input: EnrichSliceInput): Promise<number> {
     const row = input.rows[index];
     index += 1;
     if (!row) continue;
-    const entry = await enrichRow({ row, filter: input.filter, buffer });
+    const summary = await summarizeSession({ row, filter: input.filter, buffer });
+    const entry = summary === undefined ? null : enrichedEntryFrom(summary);
     pending.push({ path: row.path, entry });
     if (entry !== null) produced += 1;
     const firstFlushDue = !flushed && pending.length >= ENRICH_FIRST_FLUSH_COUNT;
@@ -137,62 +94,21 @@ export async function enrichSlice(input: EnrichSliceInput): Promise<number> {
   return index;
 }
 
-export interface EnrichRowInput {
-  row: SessionFileStat;
-  filter: SessionCwdFilter | undefined;
-  buffer: Buffer;
-}
-
-export async function enrichRow(input: EnrichRowInput): Promise<EnrichedSessionEntry | null> {
-  const lite = await readSessionLite({
-    path: input.row.path,
-    sizeBytes: input.row.sizeBytes,
-    buffer: input.buffer,
-  });
-  if (lite === null) {
-    if (!input.row.slugMatched) return null;
-    return enrichedEntryFrom({
-      row: input.row,
-      title: null,
-      preview: "<unreadable>",
-      cwd: null,
-      branch: null,
-    });
-  }
-  const scanned = scanSessionHead(lite.head);
-  const cwdMatched =
-    input.filter !== undefined && scanned.cwd !== null && input.filter.matchSet.has(scanned.cwd);
-  if (input.filter !== undefined && !input.row.slugMatched && !cwdMatched) return null;
-  const title = displayTitleFrom(titlesFromHeadTail(lite));
-  return enrichedEntryFrom({
-    row: input.row,
-    title: title !== undefined ? flattenLine(title) : null,
-    preview: flattenLine(scanned.preview),
-    cwd: scanned.cwd,
-    branch: scanned.branch,
-  });
-}
-
-export interface EnrichedEntryFields {
-  row: SessionFileStat;
-  title: string | null;
-  preview: string;
-  cwd: string | null;
-  branch: string | null;
-}
-
-export function enrichedEntryFrom(fields: EnrichedEntryFields): EnrichedSessionEntry {
+function enrichedEntryFrom(summary: SessionSummary): EnrichedSessionEntry {
   return {
     phase: "enriched",
-    id: fields.row.id,
-    path: fields.row.path,
-    updatedAt: fields.row.mtime,
-    sizeBytes: fields.row.sizeBytes,
-    slugMatched: fields.row.slugMatched,
-    title: fields.title,
-    preview: fields.preview,
-    cwd: fields.cwd,
-    branch: fields.branch,
+    id: summary.stat.id,
+    path: summary.stat.path,
+    updatedAt: summary.stat.mtime,
+    sizeBytes: summary.stat.sizeBytes,
+    slugMatched: summary.stat.slugMatched,
+    title: summary.title,
+    preview: summary.readable ? (summary.preview ?? "<no messages>") : "<unreadable>",
+    cwd: summary.cwd,
+    branch: summary.branch,
+    holder: sessionHeldElsewhere(summary.stat.id),
+    archived: summary.archived,
+    importedFrom: summary.importedFrom,
   };
 }
 
@@ -276,9 +192,24 @@ function trimDecimal(value: number): string {
   return value.toFixed(1).replace(/\.0$/, "");
 }
 
+/**
+ * Time first, then what the user must know before opening it (held elsewhere,
+ * archived, imported), then branch and size, which a narrow row can lose.
+ */
 export function metaTextFor(entry: SessionEntry, now = Date.now()): string {
+  const parts = [formatRelative(entry.updatedAt, now)];
+  if (entry.phase === "enriched" && entry.holder !== null)
+    parts.push(`open in ${sessionHolderName(entry.holder)}`);
+  if (entry.phase === "enriched" && entry.archived) parts.push("archived");
+  if (entry.phase === "enriched" && entry.importedFrom !== null)
+    parts.push(`imported from ${entry.importedFrom}`);
   const branch = entry.phase === "enriched" ? (entry.branch ?? "HEAD") : "HEAD";
-  return `${formatRelative(entry.updatedAt, now)} · ${branch} · ${formatSessionSize(entry.sizeBytes)}`;
+  parts.push(branch, formatSessionSize(entry.sizeBytes));
+  return parts.join(" · ");
+}
+
+export function isArchivedEntry(entry: SessionEntry): boolean {
+  return entry.phase === "enriched" && entry.archived;
 }
 
 export interface PreviewLine {

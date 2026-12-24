@@ -1,17 +1,20 @@
 import { getProviderConfig, listProviderConfigs } from "@/engine/contract/registry.ts";
 import type { ParsedModelId } from "@/engine/model/types.ts";
-import type { EffortLevel } from "@/kernel/std/types/effort.ts";
+import { clampEffortLevel, type EffortLevel } from "@/kernel/std/types/effort.ts";
 import {
-  isProviderId,
+  canonicalProviderId,
   type ProviderId,
   type ProviderModelRoute,
 } from "@/kernel/std/types/provider-ids.ts";
+import type { RequestContext } from "@/kernel/std/types/request.ts";
 import { registerModelCatalogProvider } from "@/kernel/storage/model-catalog.ts";
 
 export type { ParsedModelId };
 
 export type CatalogModel<A = unknown> = {
   id: string;
+  /** Saved ids that resolve here without appearing in the roster. */
+  aliases?: readonly string[];
   displayName: string;
   contextWindow: number;
   provider: ProviderId;
@@ -72,24 +75,30 @@ function passthroughContextWindow(id: string): number {
 export function ensureRuntimeModel(id: string, provider: ProviderId): ModelEntry {
   const found = findModel({ provider, model: id });
   if (found) return found;
-  const entry: ModelEntry = {
+  const config = getProviderConfig(provider);
+  const entry = config?.runtimeModel?.(id, "explicit") ?? {
     id,
     displayName: id,
     contextWindow: passthroughContextWindow(id),
     provider,
-    efforts: getProviderConfig(provider)?.fallbackEfforts?.levels ?? [],
-    defaultEffort: getProviderConfig(provider)?.fallbackEfforts?.default ?? null,
+    efforts: config?.fallbackEfforts?.levels ?? [],
+    defaultEffort: config?.fallbackEfforts?.default ?? null,
   };
   registerRuntimeModel(entry);
   return entry;
 }
 
 function pickByRoute(catalog: ModelEntry[], route: ProviderModelRoute): ModelEntry | undefined {
-  return catalog.find((entry) => entry.id === route.model && entry.provider === route.provider);
+  const scoped = catalog.filter((entry) => entry.provider === route.provider);
+  return (
+    scoped.find((entry) => entry.id === route.model) ??
+    scoped.find((entry) => entry.aliases?.includes(route.model))
+  );
 }
 
 function pickUniqueById(catalog: ModelEntry[], id: string): ModelEntry | undefined {
-  const matches = catalog.filter((entry) => entry.id === id);
+  const exact = catalog.filter((entry) => entry.id === id);
+  const matches = exact.length > 0 ? exact : catalog.filter((entry) => entry.aliases?.includes(id));
   return matches.length === 1 ? matches[0] : undefined;
 }
 
@@ -125,6 +134,8 @@ export function findModel(route: ProviderModelRoute): ModelEntry | undefined {
   const base = parseModelId(route.model).base;
   const baseMatch = pickByRoute(catalog, { ...route, model: base });
   if (baseMatch) return baseMatch;
+  const profile = getProviderConfig(route.provider)?.runtimeModel?.(route.model, "lookup");
+  if (profile) return profile;
   return findFamilyMatch(
     catalog.filter((entry) => entry.provider === route.provider),
     base,
@@ -148,9 +159,9 @@ export function parseQualifiedRoute(raw: string): ProviderModelRoute | null {
   if (separators.length === 0) return null;
   const sep = Math.min(...separators);
   if (sep === raw.length - 1) return null;
-  const provider = raw.slice(0, sep).trim();
+  const provider = canonicalProviderId(raw.slice(0, sep).trim());
   const model = raw.slice(sep + 1).trim();
-  if (!isProviderId(provider) || model.length === 0) return null;
+  if (!provider || model.length === 0) return null;
   return { provider, model };
 }
 
@@ -189,14 +200,17 @@ export function defaultEffortForModel(route: ProviderModelRoute): EffortLevel | 
 
 /**
  * The effort a route runs at when asked for `requested`: the level itself when
- * the model offers it, otherwise the model's own default.
+ * the model offers it, otherwise the highest supported level below it (falling
+ * back to the model's default when none sits lower).
  */
 export function settleEffortForModel(
   route: ProviderModelRoute,
   requested: EffortLevel | null,
 ): EffortLevel | null {
-  if (requested === null || effortLevelsForModel(route).includes(requested)) return requested;
-  return defaultEffortForModel(route);
+  if (requested === null) return null;
+  const levels = effortLevelsForModel(route);
+  if (levels.length === 0) return defaultEffortForModel(route);
+  return clampEffortLevel(levels, requested) ?? defaultEffortForModel(route);
 }
 
 export function modelsForProvider(provider: ProviderId): ModelEntry[] {
@@ -204,10 +218,20 @@ export function modelsForProvider(provider: ProviderId): ModelEntry[] {
 }
 
 export function availableModelsForProvider(provider: ProviderId): ModelEntry[] {
-  const all = modelsForProvider(provider);
-  const cfg = getProviderConfig(provider);
-  const gate = cfg?.modelAvailable ?? (() => true);
-  return all.filter((m) => gate(m.id));
+  return modelsForProvider(provider).filter((m) => providerOffersModel(provider, m.id));
+}
+
+/**
+ * Whether the provider's sign-in in use offers a catalog model: the session's own
+ * sign-in when `session` is given, else the standard one. A provider that does not
+ * say offers all.
+ */
+export function providerOffersModel(
+  provider: ProviderId,
+  modelId: string,
+  session: RequestContext | null = null,
+): boolean {
+  return getProviderConfig(provider)?.modelAvailable?.(modelId, session) ?? true;
 }
 
 export function defaultModelForProvider(provider: ProviderId): string {
@@ -252,6 +276,9 @@ registerModelCatalogProvider({
   catalogProviderConfig: getProviderConfig,
 });
 
+export const EFFORT_MAX_WARNING =
+  "May use excessive tokens resulting in long response times or overthinking. Use sparingly for the hardest tasks.";
+
 export function effortLevelDescription(level: EffortLevel): string {
   switch (level) {
     case "low":
@@ -261,8 +288,8 @@ export function effortLevelDescription(level: EffortLevel): string {
     case "high":
       return "Comprehensive implementation with extensive testing and documentation";
     case "xhigh":
-      return "Deeper reasoning than high, just below maximum";
+      return "Deeper reasoning than high, just below maximum (on supported models)";
     case "max":
-      return "Maximum capability with deepest reasoning.";
+      return `Maximum capability with deepest reasoning. ${EFFORT_MAX_WARNING}`;
   }
 }

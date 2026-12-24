@@ -1,9 +1,10 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { loadRules } from "@/kernel/permissions/persist.ts";
 import { canonicalizeCwd } from "@/kernel/std/fs/paths.ts";
+import { removeScratch } from "@/kernel/std/testing/remove-scratch.ts";
 
 let root: string;
 let previousConfigDir: string | undefined;
@@ -22,7 +23,7 @@ describe("file rules saved before anchoring", () => {
   afterEach(() => {
     if (previousConfigDir === undefined) delete process.env.OTHERSIDE_CONFIG_DIR;
     else process.env.OTHERSIDE_CONFIG_DIR = previousConfigDir;
-    rmSync(root, { recursive: true, force: true });
+    removeScratch(root);
   });
 
   test("are rewritten once to the absolute form they meant, leaving every other rule", async () => {

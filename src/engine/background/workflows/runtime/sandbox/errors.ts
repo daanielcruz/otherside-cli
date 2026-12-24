@@ -1,3 +1,5 @@
+import { isWorkflowAgentFailure, type WorkflowFailureCategory } from "../failures.ts";
+
 export function formatWorkflowError(error: unknown): string {
   if (error instanceof Error && error.message.length > 0) return error.message;
   if (typeof error === "string" && error.length > 0) return error;
@@ -38,6 +40,9 @@ export interface SandboxError {
   name: string;
   message: string;
   stack: string;
+  category?: WorkflowFailureCategory;
+  attemptId?: string;
+  retryable?: boolean;
   toString(): string;
 }
 
@@ -48,6 +53,11 @@ export function toSandboxError(error: unknown): SandboxError {
   safe.name = name;
   safe.message = message;
   safe.stack = stackOf(error) ?? `${name}: ${message}`;
+  if (isWorkflowAgentFailure(error)) {
+    safe.category = error.category;
+    safe.attemptId = error.attemptId;
+    safe.retryable = error.retryable === true;
+  }
   const stringify = () => `${safe.name}: ${safe.message}`;
   Object.setPrototypeOf(stringify, null);
   safe.toString = stringify;

@@ -48,3 +48,8 @@ declare module "qrcode-terminal/vendor/QRCode/QRMode.js" {
   const QRMode: Record<string, number>;
   export default QRMode;
 }
+
+declare module "*.bin" {
+  const path: string;
+  export default path;
+}

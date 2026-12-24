@@ -1,13 +1,16 @@
 import { afterEach, beforeEach, describe, expect, mock, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { xaiStream } from "@/engine/providers/xai/stream.ts";
+import { type IsolatedTestEnv, isolateTestEnv } from "@/kernel/std/testing/isolate-env.ts";
+import { removeScratch } from "@/kernel/std/testing/remove-scratch.ts";
 import type { RequestContext } from "@/kernel/std/types/request.ts";
 import { saveFor } from "@/kernel/storage/credentials.ts";
 
 const originalFetch = globalThis.fetch;
 let configDir: string;
+let isolatedEnv: IsolatedTestEnv | undefined;
 
 function ctx(): RequestContext {
   return {
@@ -22,7 +25,7 @@ function ctx(): RequestContext {
 describe("xai stream 401 refresh-then-retry", () => {
   beforeEach(async () => {
     configDir = mkdtempSync(join(tmpdir(), "xai-stream-auth-test-"));
-    process.env.OTHERSIDE_CONFIG_DIR = configDir;
+    isolatedEnv = isolateTestEnv({ root: configDir, configDir, remoteHomeDir: configDir });
     await saveFor("xai", {
       accessToken: "stale_access",
       refreshToken: "stale_refresh",
@@ -32,8 +35,9 @@ describe("xai stream 401 refresh-then-retry", () => {
 
   afterEach(() => {
     globalThis.fetch = originalFetch;
-    delete process.env.OTHERSIDE_CONFIG_DIR;
-    rmSync(configDir, { recursive: true, force: true });
+    isolatedEnv?.restore();
+    isolatedEnv = undefined;
+    removeScratch(configDir);
   });
 
   test("adopts the persisted winner after invalid_grant and retries once", async () => {
@@ -71,6 +75,43 @@ describe("xai stream 401 refresh-then-retry", () => {
     expect(responseCalls).toBe(2);
     expect(lastAuthorization).toBe("Bearer winner_access");
     expect(chunks.join("")).toContain("data: ok");
+  });
+
+  test("keeps conversation affinity and prompt identity across auth retries and tool requests", async () => {
+    const headers: Record<string, string>[] = [];
+    globalThis.fetch = mock(async (input, init) => {
+      if (String(input).includes("/oauth2/token")) {
+        return new Response(
+          JSON.stringify({
+            access_token: "fresh_access",
+            refresh_token: "fresh_refresh",
+            expires_in: 3600,
+          }),
+        );
+      }
+      headers.push(init?.headers as Record<string, string>);
+      if (headers.length === 1) return new Response("unauthorized", { status: 401 });
+      return new Response("data: ok\n\n");
+    }) as unknown as typeof fetch;
+
+    for (const turnId of ["prompt-one", "prompt-one", "prompt-two"]) {
+      await Array.fromAsync(
+        xaiStream({ ...ctx(), turnId }, { model: "grok-4.6" }, new AbortController().signal),
+      );
+    }
+    expect(headers).toHaveLength(4);
+    expect(headers.map((header) => header["x-grok-conv-id"])).toEqual(
+      Array(4).fill("xai-401-stream"),
+    );
+    expect(headers.map((header) => header["x-grok-session-id"])).toEqual(
+      Array(4).fill("xai-401-stream"),
+    );
+    expect(headers.map((header) => header["x-grok-req-id"])).toEqual([
+      "prompt-one",
+      "prompt-one",
+      "prompt-one",
+      "prompt-two",
+    ]);
   });
 
   test("treats a second 401 as terminal", async () => {

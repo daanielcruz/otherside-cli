@@ -90,6 +90,7 @@ class SkillsPanel implements StringViewPanel {
       title: "Skills",
       subtitle: this.countLabel(all.length, visible.length),
       footerHints: this.hints(visible.length),
+      maxRows: this.ctx?.terminalRows?.() ?? FALLBACK_TERMINAL_ROWS,
       search: {
         query: this.query,
         placeholder: "Search skills…",
@@ -177,6 +178,7 @@ class SkillsPanel implements StringViewPanel {
       command: "/skills",
       title: "Skills",
       footerHints: EMPTY_HINTS,
+      maxRows: this.ctx?.terminalRows?.() ?? FALLBACK_TERMINAL_ROWS,
       body: [
         renderTextWithStyles("No skills found", { color: Color.muted }),
         renderTextWithStyles("Create skills in .otherside/skills/ or ~/.otherside/skills/", {

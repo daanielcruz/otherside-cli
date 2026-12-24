@@ -118,7 +118,7 @@ describe("discarded history aggregates", () => {
         { input: 7, output: 3 },
         {
           provider: "codex",
-          model: "gpt-5.6-terra",
+          model: "gpt-6.1-terra",
         },
       ),
       assistantLine("2026-07-31T00:00:03.000Z", { input: 10, output: 5 }),

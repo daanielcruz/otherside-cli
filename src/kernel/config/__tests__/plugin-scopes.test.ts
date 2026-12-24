@@ -1,12 +1,20 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ManagedPolicyError, resolveConfig } from "@/kernel/config/resolver.ts";
+import {
+  type IsolatedTestEnv,
+  isolateTestEnv,
+  restoreEnvVar,
+} from "@/kernel/std/testing/isolate-env.ts";
+import { removeScratch } from "@/kernel/std/testing/remove-scratch.ts";
 
 let root = "";
 let userDirectory = "";
 let projectDirectory = "";
+let isolatedEnv: IsolatedTestEnv | undefined;
+let previousPolicyDir: string | undefined;
 
 beforeEach(() => {
   root = mkdtempSync(join(tmpdir(), "otherside-config-scopes-"));
@@ -15,14 +23,21 @@ beforeEach(() => {
   mkdirSync(userDirectory, { recursive: true });
   mkdirSync(join(projectDirectory, ".otherside"), { recursive: true });
   mkdirSync(join(root, "policy"), { recursive: true });
-  process.env.OTHERSIDE_CONFIG_DIR = userDirectory;
+  previousPolicyDir = process.env.OTHERSIDE_POLICY_DIR;
+  isolatedEnv = isolateTestEnv({
+    root,
+    homeDir: join(root, "home"),
+    configDir: userDirectory,
+    remoteHomeDir: userDirectory,
+  });
   process.env.OTHERSIDE_POLICY_DIR = join(root, "policy");
 });
 
 afterEach(() => {
-  delete process.env.OTHERSIDE_CONFIG_DIR;
-  delete process.env.OTHERSIDE_POLICY_DIR;
-  rmSync(root, { recursive: true, force: true });
+  isolatedEnv?.restore();
+  isolatedEnv = undefined;
+  restoreEnvVar("OTHERSIDE_POLICY_DIR", previousPolicyDir);
+  removeScratch(root);
 });
 
 function writeJson(path: string, value: unknown): void {

@@ -1,17 +1,22 @@
 import { afterEach, describe, expect, spyOn, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { runWithPermissionResolver } from "@/engine/agents/agent-context.ts";
 import type { SubagentDef } from "@/engine/agents/registry.ts";
 import { clearForkLifecyclesForTests } from "@/engine/background/subagents/lifecycle.ts";
-import { clear as clearBackgroundTasks } from "@/engine/background/tasks/background.ts";
+import {
+  type BackgroundTask,
+  clear as clearBackgroundTasks,
+  list as listBackgroundTasks,
+} from "@/engine/background/tasks/background.ts";
 import type { Provider } from "@/engine/contract/types.ts";
 import { registerAllProviders } from "@/engine/providers/bootstrap.ts";
 import * as providers from "@/engine/providers/registry.ts";
 import { clear as clearSkills, register as registerSkill } from "@/engine/skills/registry.ts";
 import * as skillUsage from "@/engine/skills/usage.ts";
 import { registerAllBuiltins } from "@/engine/tools/register-builtins.ts";
+import { removeScratch } from "@/kernel/std/testing/remove-scratch.ts";
 import type { ForkEvent, ProviderEvent } from "@/kernel/std/types/events.ts";
 import type { Message } from "@/kernel/std/types/message.ts";
 import type { RequestContext } from "@/kernel/std/types/request.ts";
@@ -61,6 +66,15 @@ afterEach(() => {
   clearSkills();
 });
 
+/** The command's background run once it has settled, or nothing when none was started. */
+async function settledBackgroundRun(commandName: string): Promise<BackgroundTask | undefined> {
+  const find = () => listBackgroundTasks().find((task) => task.commandName === commandName);
+  for (let attempt = 0; attempt < 200 && find()?.status === "running"; attempt++) {
+    await Bun.sleep(5);
+  }
+  return find();
+}
+
 describe("skillMessagesForDef", () => {
   test("injects a message per resolved skill and reports no warnings", () => {
     registerSkill(skill("review", "inline"));
@@ -98,12 +112,16 @@ describe("skillMessagesForDef", () => {
 describe("loaded skill fork messages", () => {
   test.each([
     "slash",
-    "tool",
+    "foreground tool",
+    "background tool",
   ] as const)("marks the %s invocation in the request sent to the provider", async (source) => {
     registerAllProviders();
     const root = mkdtempSync(join(tmpdir(), "loaded-skill-"));
     const priorConfig = process.env.OTHERSIDE_CONFIG_DIR;
     const priorSessions = process.env.OTHERSIDE_EPHEMERAL_SESSIONS_DIR;
+    const priorForeground = process.env.OTHERSIDE_DISABLE_AGENT_AUTO_BACKGROUND;
+    if (source === "foreground tool") process.env.OTHERSIDE_DISABLE_AGENT_AUTO_BACKGROUND = "1";
+    else delete process.env.OTHERSIDE_DISABLE_AGENT_AUTO_BACKGROUND;
     process.env.OTHERSIDE_CONFIG_DIR = join(root, "config");
     process.env.OTHERSIDE_EPHEMERAL_SESSIONS_DIR = join(root, "sessions");
     const captures: Message[][] = [];
@@ -151,7 +169,7 @@ describe("loaded skill fork messages", () => {
           ctx,
           name: definition.name,
           body,
-          prompt,
+          args: prompt,
           permissionResolver,
         });
         expect(result.isError).toBe(false);
@@ -168,8 +186,15 @@ describe("loaded skill fork messages", () => {
         );
         expect(result.is_error).not.toBe(true);
       }
+      // A background run reports to its own task row, not to the caller's event stream.
+      const backgroundRun = await settledBackgroundRun(definition.name);
+      if (source === "background tool") {
+        expect(backgroundRun).toMatchObject({ status: "completed", actions: [] });
+      } else {
+        expect(backgroundRun).toBeUndefined();
+        expect(events.filter((event) => event.kind === "fork_start")).toHaveLength(1);
+      }
       expect(captures).toHaveLength(1);
-      expect(events.filter((event) => event.kind === "fork_start")).toHaveLength(1);
       const messages = captures[0] ?? [];
       const sent = JSON.stringify(messages);
       const marker = "<command-name>loaded-fixture</command-name>";
@@ -177,7 +202,7 @@ describe("loaded skill fork messages", () => {
       expect(sent.split(body)).toHaveLength(2);
       expect(messages.filter((message) => message.role === "user").at(-1)?.content).toContainEqual({
         type: "text",
-        text: `${marker}\n${prompt}`,
+        text: `${marker}\n<command-args>${prompt}</command-args>`,
       });
       expect(events.filter((event) => event.kind === "fork_tool_dispatch_start")).toHaveLength(0);
     } finally {
@@ -189,7 +214,9 @@ describe("loaded skill fork messages", () => {
       else process.env.OTHERSIDE_CONFIG_DIR = priorConfig;
       if (priorSessions === undefined) delete process.env.OTHERSIDE_EPHEMERAL_SESSIONS_DIR;
       else process.env.OTHERSIDE_EPHEMERAL_SESSIONS_DIR = priorSessions;
-      rmSync(root, { recursive: true, force: true });
+      if (priorForeground === undefined) delete process.env.OTHERSIDE_DISABLE_AGENT_AUTO_BACKGROUND;
+      else process.env.OTHERSIDE_DISABLE_AGENT_AUTO_BACKGROUND = priorForeground;
+      removeScratch(root);
     }
   });
 });

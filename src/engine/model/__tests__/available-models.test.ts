@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
-import { availableModelListing } from "@/engine/model/tier/available-models.ts";
-import { setCredentialsLoaderForTests } from "@/engine/model/tier/usability.ts";
+import { availableModelListing } from "@/engine/model/facts/available-models.ts";
+import { setCredentialsLoaderForTests } from "@/engine/model/facts/provider-usability.ts";
 import { registerAllProviders } from "@/engine/providers/bootstrap.ts";
 import {
   clearRoutingUsage,
@@ -16,17 +16,17 @@ registerAllProviders();
 const codexAndAnthropicCreds = (): CredentialsBundle =>
   ({
     codex: { accessToken: "x" },
-    anthropic: { accessToken: "x" },
+    anthropic: { accessToken: "x", refreshToken: "fixture-refresh", expiresAt: 4_000_000_000_000 },
   }) as unknown as CredentialsBundle;
 
-const glmOnlyCreds = (): CredentialsBundle =>
+const zaiOnlyCreds = (): CredentialsBundle =>
   ({
-    glm: { zcodeJwtToken: "x" },
+    zai: { zcodeJwtToken: "x" },
   }) as unknown as CredentialsBundle;
 
 const anthropicOnlyCreds = (): CredentialsBundle =>
   ({
-    anthropic: { accessToken: "x" },
+    anthropic: { accessToken: "x", refreshToken: "fixture-refresh", expiresAt: 4_000_000_000_000 },
   }) as unknown as CredentialsBundle;
 
 beforeEach(() => {
@@ -48,15 +48,24 @@ describe("availableModelListing", () => {
     const listing = availableModelListing();
     expect(listing.map((row) => row.provider)).toEqual(["anthropic", "codex"]);
     expect(listing.find((row) => row.provider === "codex")?.models.map((m) => m.id)).toEqual([
-      "gpt-6-astra",
+      "gpt-6.3-astra",
+      "gpt-6.2-sol",
+      "gpt-6.2-astra",
       "gpt-6.1-sol",
-      "gpt-daybreak-blue-latest",
-      "gpt-5.6-terra",
-      "gpt-5.6-luna",
+      "gpt-6-astra",
+      "gpt-6-sol-daybreak",
+      "gpt-6.1-terra",
+      "gpt-6-luna",
     ]);
     expect(listing.find((row) => row.provider === "anthropic")?.models.map((m) => m.id)).toEqual([
+      "claude-opus-5-6",
       "claude-opus-5-5",
-      "claude-fable-5-1",
+      "claude-opus-4-8",
+      "claude-opus-4-7",
+      "claude-opus-4-6",
+      "claude-fable-5-2",
+      "claude-mythos-5-2",
+      "claude-sonnet-5-6",
       "claude-sonnet-5-5",
       "claude-haiku-5-5",
     ]);
@@ -68,19 +77,18 @@ describe("availableModelListing", () => {
     expect(listing.find((row) => row.provider === "anthropic")?.models.length).toBeGreaterThan(0);
   });
 
-  it("includes catalog models that belong to no tier roster", () => {
+  it("lists catalog models beyond the ones that order the providers", () => {
     const listing = availableModelListing();
     const codexIds = listing.find((row) => row.provider === "codex")?.models.map((m) => m.id);
-    // gpt-5.6-terra is not a tier member; the listing must still surface it.
-    expect(codexIds).toContain("gpt-5.6-terra");
+    expect(codexIds).toContain("gpt-6.1-terra");
   });
 
-  it("dedupes the same base model id across tiers (glm-5-turbo once)", () => {
-    setCredentialsLoaderForTests(glmOnlyCreds);
+  it("lists a base model id once (glm-5-turbo)", () => {
+    setCredentialsLoaderForTests(zaiOnlyCreds);
     const listing = availableModelListing();
-    const glm = listing.find((row) => row.provider === "glm");
-    expect(glm).toBeDefined();
-    const turboHits = glm?.models.filter((m) => m.id === "glm-5-turbo") ?? [];
+    const zai = listing.find((row) => row.provider === "zai");
+    expect(zai).toBeDefined();
+    const turboHits = zai?.models.filter((m) => m.id === "glm-5-turbo") ?? [];
     expect(turboHits).toHaveLength(1);
   });
 
@@ -111,7 +119,7 @@ describe("availableModelListing", () => {
     const anthropic = listing.find((row) => row.provider === "anthropic");
     expect(anthropic).toBeDefined();
     const ids = anthropic?.models.map((m) => m.id) ?? [];
-    expect(ids).not.toContain("claude-fable-5-1");
+    expect(ids).not.toContain("claude-fable-5-2");
     expect(ids).toContain("claude-opus-5-5");
   });
 });

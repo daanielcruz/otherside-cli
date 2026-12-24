@@ -1,8 +1,9 @@
 import { describe, expect, test } from "bun:test";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { EventCtx } from "@/kernel/hooks/events.ts";
+import { removeScratch } from "@/kernel/std/testing/remove-scratch.ts";
 import type { ToolCall } from "@/kernel/std/types/message.ts";
 import type { RequestContext } from "@/kernel/std/types/request.ts";
 import { envFor } from "../events.ts";
@@ -61,15 +62,124 @@ describe("stdin JSON payload", () => {
   });
 
   test("stop_hook_active is a boolean, not the env string", () => {
+    const base = { sessionId: "s", transcriptPath: "/fictional/s.jsonl", cwd: "/fictional" };
+    expect(payloadFor({ kind: "stop", ctx: { ...base, stopHookActive: true } })).toMatchObject({
+      stop_hook_active: true,
+    });
+    expect(payloadFor({ kind: "stop", ctx: base })).toMatchObject({ stop_hook_active: false });
+  });
+
+  test("a PreCompact input carries its trigger and the custom instructions", () => {
     expect(
-      payloadFor({ kind: "stop", ctx: { sessionId: "s", stopHookActive: true } }),
-    ).toMatchObject({ stop_hook_active: true });
-    expect(payloadFor({ kind: "stop", ctx: { sessionId: "s" } })).toMatchObject({
-      stop_hook_active: false,
+      payloadFor({
+        kind: "preCompact",
+        ctx: {
+          sessionId: "session-1",
+          transcriptPath: "/fictional/session-1.jsonl",
+          trigger: "manual",
+          customInstructions: "Keep the API notes",
+        },
+      }),
+    ).toEqual({
+      hook_event_name: "PreCompact",
+      session_id: "session-1",
+      transcript_path: "/fictional/session-1.jsonl",
+      trigger: "manual",
+      custom_instructions: "Keep the API notes",
     });
   });
 
-  test("emits the reference field names for the added event roster", () => {
+  test("a Stop input carries the session base and the last assistant message", () => {
+    expect(
+      payloadFor({
+        kind: "stop",
+        ctx: {
+          sessionId: "session-1",
+          transcriptPath: "/fictional/project/session-1.jsonl",
+          cwd: "/fictional/project",
+          permissionMode: "acceptEdits",
+          stopHookActive: false,
+          lastAssistantMessage: "Done.",
+          backgroundTasks: [
+            { id: "b1", type: "shell", status: "running", description: "watch", command: "watch" },
+          ],
+          sessionCrons: [{ id: "c1", schedule: "*/5 * * * *", recurring: true, prompt: "check" }],
+        },
+      }),
+    ).toEqual({
+      hook_event_name: "Stop",
+      session_id: "session-1",
+      transcript_path: "/fictional/project/session-1.jsonl",
+      cwd: "/fictional/project",
+      permission_mode: "acceptEdits",
+      stop_hook_active: false,
+      last_assistant_message: "Done.",
+      background_tasks: [
+        { id: "b1", type: "shell", status: "running", description: "watch", command: "watch" },
+      ],
+      session_crons: [{ id: "c1", schedule: "*/5 * * * *", recurring: true, prompt: "check" }],
+    });
+  });
+
+  test("a SubagentStop input names the agent, its type and its own transcript", () => {
+    expect(
+      payloadFor({
+        kind: "subagentStop",
+        ctx: {
+          sessionId: "session-1",
+          transcriptPath: "/fictional/project/session-1.jsonl",
+          cwd: "/fictional/project",
+          permissionMode: "default",
+          agentId: "fork-1",
+          agentType: "reviewer",
+          agentTranscriptPath: "/fictional/project/session-1/subagents/agent-fork-1.jsonl",
+          stopHookActive: false,
+          lastAssistantMessage: "Reviewed.",
+          backgroundTasks: [],
+          sessionCrons: [],
+        },
+      }),
+    ).toEqual({
+      hook_event_name: "SubagentStop",
+      session_id: "session-1",
+      transcript_path: "/fictional/project/session-1.jsonl",
+      cwd: "/fictional/project",
+      permission_mode: "default",
+      agent_id: "fork-1",
+      agent_type: "reviewer",
+      agent_transcript_path: "/fictional/project/session-1/subagents/agent-fork-1.jsonl",
+      stop_hook_active: false,
+      last_assistant_message: "Reviewed.",
+      background_tasks: [],
+      session_crons: [],
+    });
+  });
+
+  test("a StopFailure input carries the session base, the error and the error text", () => {
+    expect(
+      payloadFor({
+        kind: "stopFailure",
+        ctx: {
+          sessionId: "session-1",
+          transcriptPath: "/fictional/project/session-1.jsonl",
+          cwd: "/fictional/project",
+          error: "server_error",
+          errorDetails: "The provider is unavailable.",
+          lastAssistantMessage: "The provider is unavailable.",
+        },
+      }),
+    ).toEqual({
+      hook_event_name: "StopFailure",
+      session_id: "session-1",
+      transcript_path: "/fictional/project/session-1.jsonl",
+      cwd: "/fictional/project",
+      error: "server_error",
+      error_details: "The provider is unavailable.",
+      last_assistant_message: "The provider is unavailable.",
+    });
+  });
+
+  test("emits the documented field names for the added event roster", () => {
     const cases: Array<{ event: EventCtx; expected: Record<string, unknown> }> = [
       {
         event: {
@@ -128,6 +238,7 @@ describe("stdin JSON payload", () => {
           kind: "stopFailure",
           ctx: {
             sessionId: "session-1",
+            transcriptPath: "/workspace/session-1.jsonl",
             cwd: "/workspace",
             error: "server_error",
             errorDetails: "unavailable",
@@ -326,7 +437,7 @@ describe("stdin JSON payload", () => {
         source: "startup",
       });
     } finally {
-      rmSync(dir, { recursive: true, force: true });
+      removeScratch(dir);
     }
   });
 
@@ -339,7 +450,7 @@ describe("stdin JSON payload", () => {
     expect(outcome.kind).toBe("ok");
   });
 
-  test("a tool hook receives the session id and cwd the request context carries", async () => {
+  test("a tool hook receives the session, cwd, permission mode and call the request carries", async () => {
     const dir = mkdtempSync(join(tmpdir(), "hook-stdin-tool-"));
     const out = join(dir, "payload.json");
     try {
@@ -351,16 +462,19 @@ describe("stdin JSON payload", () => {
       await handlers[0]?.preToolUse?.(call, {
         sessionId: "sess-ctx",
         cwd: "/work/project",
+        permissionMode: "yolo",
       } as RequestContext);
 
       expect(JSON.parse(readFileSync(out, "utf8"))).toMatchObject({
         hook_event_name: "PreToolUse",
         tool_name: "Bash",
+        tool_use_id: "bash-1",
         session_id: "sess-ctx",
         cwd: "/work/project",
+        permission_mode: "bypassPermissions",
       });
     } finally {
-      rmSync(dir, { recursive: true, force: true });
+      removeScratch(dir);
     }
   });
 });

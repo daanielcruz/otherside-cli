@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from "bun:test";
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import {
   codexRawReplayHasRequestRole,
@@ -10,6 +10,7 @@ import {
   releaseCodexRawPrimaryReplayTurn,
   waitForCodexRawPrimaryReplayTurn,
 } from "@/devtools/codex-raw-stream.ts";
+import { removeScratch } from "@/kernel/std/testing/remove-scratch.ts";
 
 const roots: string[] = [];
 const savedCapturePath = process.env.OTHERSIDE_CODEX_RAW_STREAM_CAPTURE;
@@ -27,7 +28,7 @@ afterEach(() => {
   else process.env.OTHERSIDE_CODEX_RAW_STREAM_CAPTURE = savedCapturePath;
   if (savedReplayPath === undefined) delete process.env.OTHERSIDE_CODEX_RAW_STREAM_REPLAY;
   else process.env.OTHERSIDE_CODEX_RAW_STREAM_REPLAY = savedReplayPath;
-  for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
+  for (const root of roots.splice(0)) removeScratch(root);
 });
 
 describe("Codex raw stream capture", () => {

@@ -3,26 +3,18 @@ import { get as getAgentDef } from "@/engine/agents/registry.ts";
 import { readDurableForkSpec } from "@/engine/background/subagents/fork/durable-spec.ts";
 import { acquireResumedWorktreeLease } from "@/engine/background/subagents/worktree.ts";
 import {
-  addUsage,
-  appendAction,
-  appendAssistantText,
   type BackgroundTask,
   cancelTaskTree,
-  completeAction,
   completeTaskForRun,
-  discardAssistantText,
-  failAction,
   get as getBackgroundTask,
   reopenTask,
-  setRoute,
-  setUsageSnapshot,
   type TaskRunRef,
   taskRunRef,
 } from "@/engine/background/tasks/background.ts";
 import * as bgControllers from "@/engine/background/tasks/background-controllers.ts";
+import { agentRunRoute } from "@/engine/background/tasks/progress.ts";
 import { findModel } from "@/engine/model/catalog.ts";
 import type { Agent } from "@/engine/queue/index.ts";
-import { previewArgs } from "@/engine/queue/runtime/args-preview.ts";
 import { makeRequestContext } from "@/engine/queue/runtime/request-context.ts";
 import { appendAgentRecordRaw } from "@/engine/session/append.ts";
 import { loadSubagentTranscript } from "@/engine/session/transcript/subagent-transcript.ts";
@@ -33,12 +25,14 @@ import type { ForkEvent } from "@/kernel/std/types/events.ts";
 import type { ContentBlock } from "@/kernel/std/types/message.ts";
 import type { RequestContext } from "@/kernel/std/types/request.ts";
 import { mcpDeclarationsForDef } from "./fork/declarations.ts";
+import { definitionForRun } from "./fork/folder-trust.ts";
 import { runForkLoopExternal } from "./fork/loop.ts";
 import { computeAllowedAgentTypes, resolveAllowSetForFork } from "./fork/profile.ts";
 import { injectQueuedUserInput } from "./fork/queued-input.ts";
 import { skillMessagesForDef } from "./fork/skill-messages.ts";
 import { drainAgentSteers, queueAgentSteer } from "./fork/steering.ts";
 import type { ForkSpec, SidechainRecord } from "./fork/types.ts";
+import { routeResumedEvent } from "./resume-events.ts";
 
 export interface ViewedAgentInput {
   task: BackgroundTask;
@@ -56,42 +50,6 @@ export async function steerViewedAgent(input: ViewedAgentInput): Promise<boolean
     blocks: input.blocks,
   });
   return true;
-}
-
-function routeResumedAgentEvent(
-  run: TaskRunRef,
-  event: ForkEvent,
-  sink: (event: ForkEvent) => void,
-): void {
-  const current = getBackgroundTask(run.taskId);
-  if (
-    current?.runGeneration !== run.generation ||
-    current.runToken !== run.token ||
-    current.status !== "running"
-  ) {
-    return;
-  }
-  const taskId = run.taskId;
-  sink(event);
-  if (event.kind === "fork_tool_dispatch_start") {
-    appendAction(taskId, {
-      id: event.toolCallId,
-      toolName: event.toolName,
-      argsLabel: previewArgs(event.input),
-      running: true,
-      ts: Date.now(),
-    });
-  } else if (event.kind === "fork_tool_dispatch_complete") {
-    event.isError ? failAction(taskId, event.toolCallId) : completeAction(taskId, event.toolCallId);
-  } else if (event.kind === "fork_start") {
-    setRoute(taskId, { provider: event.provider, model: event.model }, event.effort);
-  } else if (event.kind === "fork_usage") {
-    event.isSnapshot ? setUsageSnapshot(taskId, event) : addUsage(taskId, event);
-  } else if (event.kind === "fork_text_delta") {
-    appendAssistantText(taskId, event.text);
-  } else if (event.kind === "fork_stream_reset") {
-    discardAssistantText(taskId, event.discardedChars);
-  }
 }
 
 // Text submitted from the agent view after the agent finished: rebuild the
@@ -112,7 +70,9 @@ export async function resumeViewedAgent(
     sessionId: transcriptSessionId,
     forkId,
   });
-  const rebuilt = sanitizeMessages(sessionRecordsToMessages(records));
+  const rebuilt = sanitizeMessages(
+    sessionRecordsToMessages(records, { readScope: null, taskOwnerId: null }),
+  );
   if (rebuilt.length === 0) return false;
 
   // An agent isolated in a worktree recorded where it lives; resuming it anywhere
@@ -127,6 +87,11 @@ export async function resumeViewedAgent(
       ? durable.worktreeRoot
       : undefined;
   const runCwd = worktreeRoot ?? taskCwd;
+  // A run the user resumes still answers the agent that spawned it, not main.
+  const spawningAgentId =
+    durable?.parentAgentId !== undefined && durable.parentAgentId !== durable.sessionId
+      ? durable.parentAgentId
+      : undefined;
 
   const baseCtx = makeRequestContext(input.agent.deps);
   const taskRoute =
@@ -135,12 +100,13 @@ export async function resumeViewedAgent(
       ? { provider: task.provider, model: task.model }
       : null);
   const modelEntry = taskRoute === null ? undefined : findModel(taskRoute);
-  const def = getAgentDef(task.agentId ?? task.agentName);
-  if (def === undefined) return false;
+  const registered = getAgentDef(task.agentId ?? task.agentName);
+  if (registered === undefined) return false;
+  const def = definitionForRun(registered);
   const abort = new AbortController();
   let resumedRun: TaskRunRef | undefined;
   const eventSink = (event: ForkEvent): void => {
-    if (resumedRun !== undefined) routeResumedAgentEvent(resumedRun, event, input.eventSink);
+    if (resumedRun !== undefined) routeResumedEvent(resumedRun, event, input.eventSink);
   };
   const ctx: RequestContext = {
     ...baseCtx,
@@ -154,6 +120,7 @@ export async function resumeViewedAgent(
     eventSink,
     abortSignal: abort.signal,
     ...(task.ownerId !== undefined ? { agentOwnerId: task.ownerId } : {}),
+    ...(spawningAgentId !== undefined ? { parentAgentOwnerId: spawningAgentId } : {}),
   };
   const allowSet = resolveAllowSetForFork(def, "subagent", ctx);
   const skills = skillMessagesForDef(def);
@@ -180,7 +147,7 @@ export async function resumeViewedAgent(
     ...(def.maxTurns !== undefined ? { maxTurns: def.maxTurns } : {}),
     ...(def.permissionMode !== undefined ? { permissionMode: def.permissionMode } : {}),
   };
-  const reopened = reopenTask(task.id);
+  const reopened = reopenTask(task.id, agentRunRoute(ctx));
   if (reopened === undefined) {
     const current = getBackgroundTask(task.id);
     if (current?.status !== "running") return false;

@@ -1,16 +1,21 @@
 import { hasLoadedCredential } from "@/boot/startup-broker.ts";
 import { OTHERSIDE_VERSION } from "@/boot/version.ts";
 import { devtoolBoolean } from "@/devtools/settings.ts";
+import { sessionHasCredential } from "@/engine/accounts/session-sign-in.ts";
+import { notSignedInMessage } from "@/engine/accounts/sign-in-guidance.ts";
 import { pricingFor } from "@/engine/contract/pricing.ts";
 import { findModel } from "@/engine/model/catalog.ts";
 import type { Agent } from "@/engine/queue/index.ts";
 import { drainPendingAsyncRewakeHooks } from "@/engine/queue/runtime/stop-hook-rewake.ts";
 import type { Session } from "@/engine/session/index.ts";
+import { letGoOfRemovedSignIns } from "@/engine/session/released-sign-ins.ts";
 import * as tools from "@/engine/tools/registry.ts";
 import { resolveConfig } from "@/kernel/config/resolver.ts";
 import { fireConfiguredHooks } from "@/kernel/hooks/handler.ts";
+import { claimInterrupt } from "@/kernel/std/proc/interrupt-claim.ts";
+import { requestProcessExit } from "@/kernel/std/proc/process-shutdown.ts";
 import type { ProviderId } from "@/kernel/std/types/provider-ids.ts";
-import { loadFor as loadCredentialsFor, type ProviderSlug } from "@/kernel/storage/credentials.ts";
+import { credentialSlugFor, loadFor as loadCredentialsFor } from "@/kernel/storage/credentials.ts";
 import type { CliMode } from "@/modes/args.ts";
 import { runPrintMode } from "@/modes/print/index.ts";
 import type { Broker } from "@/store/app-store/broker.ts";
@@ -29,22 +34,29 @@ export async function runPrintEntrypoint(args: {
   const trace = (msg: string): void => {
     if (traceOn) process.stderr.write(`[print-trace] ${msg}\n`);
   };
+  // A resumed session fixed to an extra sign-in that is gone runs on the standard one.
+  await letGoOfRemovedSignIns(session, broker);
   trace("checking credentials");
-  const activeProvider = initialProvider as ProviderSlug;
+  const activeProvider = initialProvider as ProviderId;
   const activeCreds =
-    activeProvider === "openai" ? customCreds : await loadCredentialsFor(activeProvider);
-  if (!hasLoadedCredential(activeProvider, activeCreds)) {
-    process.stderr.write(
-      `otherside: no credentials for provider ${initialProvider}; launch \`otherside\` and sign in via /login first\n`,
-    );
-    process.exit(2);
+    activeProvider === "openai"
+      ? customCreds
+      : await loadCredentialsFor(credentialSlugFor(activeProvider));
+  if (
+    !sessionHasCredential({ sessionId: session.id }, activeProvider, () =>
+      hasLoadedCredential(activeProvider, activeCreds),
+    )
+  ) {
+    process.stderr.write(`otherside: ${notSignedInMessage(activeProvider)}\n`);
+    await requestProcessExit(2);
+    return;
   }
   trace(`credentials ok, provider=${initialProvider} model=${initialModel}`);
   // SIGINT in headless mode aborts the in-flight turn and exits cleanly (0),
   // rather than the default ~130 — a Ctrl-C in a script is not a failure.
-  process.once("SIGINT", () => {
+  claimInterrupt(() => {
     agent.cancel();
-    process.exit(0);
+    void requestProcessExit(0);
   });
   trace("running print mode");
   const agentRegistry = await import("@/engine/agents/registry.ts");
@@ -87,5 +99,5 @@ export async function runPrintEntrypoint(args: {
     kind: "sessionEnd",
     ctx: { sessionId: session.id, cwd: session.cwd, reason: "other" },
   });
-  process.exit(exitCode);
+  await requestProcessExit(exitCode);
 }

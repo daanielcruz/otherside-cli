@@ -7,7 +7,7 @@ import {
   type TokenTotals,
   type UsageByProvider,
 } from "@/engine/session/usage/provider.ts";
-import type { ContextUsageSnapshot } from "@/engine/session/usage/snapshot.ts";
+import { type ContextUsageSnapshot, mainContextSnapshot } from "@/engine/session/usage/snapshot.ts";
 import { usageRecordFromDelta } from "@/engine/session/usage/store.ts";
 import type { ProviderId } from "@/kernel/std/types/provider-ids.ts";
 
@@ -23,7 +23,10 @@ export interface RecordProviderUsageDeps {
 export interface RecordProviderUsageOptions {
   countRequest?: boolean;
   estimated?: boolean;
+  /** A delegated agent's request: its own run already wrote the spend into the session file. */
   isFork?: boolean;
+  /** A side question: outside the conversation, and written here as sidechain spend. */
+  isSideQuestion?: boolean;
   contextUsage?: ContextUsageSnapshot;
 }
 
@@ -59,7 +62,7 @@ export function createRecordProviderUsage(deps: RecordProviderUsageDeps): Record
     options?: RecordProviderUsageOptions,
   ): void {
     const countRequest = options?.countRequest ?? true;
-    const isFork = options?.isFork ?? false;
+    const isSidechain = options?.isFork === true || options?.isSideQuestion === true;
     const usage: TokenTotals = {
       inputTokens: Math.max(0, Math.floor(inputTokens)),
       outputTokens: Math.max(0, Math.floor(outputTokens)),
@@ -67,7 +70,7 @@ export function createRecordProviderUsage(deps: RecordProviderUsageDeps): Record
       cacheCreationInputTokens: Math.max(0, Math.floor(cacheCreationInputTokens)),
       cacheReadInputTokens: Math.max(0, Math.floor(cacheReadInputTokens)),
     };
-    if (!isFork && hasTokenUsage(usage)) {
+    if (!isSidechain && hasTokenUsage(usage)) {
       setMainTokenTotals((current) => ({
         inputTokens: current.inputTokens + usage.inputTokens,
         outputTokens: current.outputTokens + usage.outputTokens,
@@ -78,22 +81,16 @@ export function createRecordProviderUsage(deps: RecordProviderUsageDeps): Record
     }
     const contextUsage: ContextUsageSnapshot = options?.contextUsage ?? usage;
     if (
-      !isFork &&
+      !isSidechain &&
       (contextUsage.contextTokens !== undefined ||
         usage.inputTokens > 0 ||
         usage.cacheReadInputTokens > 0 ||
         usage.cacheCreationInputTokens > 0)
     ) {
-      const snapshot: ContextUsageSnapshot = {
-        inputTokens: contextUsage.inputTokens,
-        outputTokens: contextUsage.outputTokens,
-        cacheCreationInputTokens: contextUsage.cacheCreationInputTokens,
-        cacheReadInputTokens: contextUsage.cacheReadInputTokens,
-        ...(contextUsage.contextTokens !== undefined
-          ? { contextTokens: contextUsage.contextTokens }
-          : {}),
-      };
-      setMainLastContext(snapshot);
+      const snapshot = mainContextSnapshot(contextUsage);
+      setMainLastContext(
+        options?.estimated ? snapshot : { ...snapshot, measuredFor: { provider, model } },
+      );
       setLastUsage(snapshot);
       if (!options?.estimated) setContextWarningSuppressed(false);
     }
@@ -116,25 +113,27 @@ export function createRecordProviderUsage(deps: RecordProviderUsageDeps): Record
       };
     };
     setUsageByProvider(addToProviderMap);
-    const persistsOnAssistantRecord = !isFork && options?.estimated !== true;
+    const persistsOnAssistantRecord = !isSidechain && options?.estimated !== true;
     if (persistsOnAssistantRecord) {
       setOfflineUsageByProvider(addToProviderMap);
       return;
     }
-    const at = nowIso();
-    void appendUsageRecord(
-      session,
-      usageRecordFromDelta({
-        provider,
-        model,
-        sessionId: session.id,
-        usage,
-        requestCount,
-        at,
-        estimated: options?.estimated,
-        isSidechain: isFork,
-      }),
-    )
+    const record = usageRecordFromDelta({
+      provider,
+      model,
+      sessionId: session.id,
+      usage,
+      requestCount,
+      at: nowIso(),
+      estimated: options?.estimated,
+      isSidechain,
+    });
+    if (options?.isFork === true) {
+      session.pushUsageRecord(record);
+      setOfflineUsageByProvider(addToProviderMap);
+      return;
+    }
+    void appendUsageRecord(session, record)
       .then(() => {
         setOfflineUsageByProvider(addToProviderMap);
       })

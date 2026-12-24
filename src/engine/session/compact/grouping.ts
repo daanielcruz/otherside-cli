@@ -5,18 +5,17 @@ export function groupByApiRound(messages: Message[]): Message[][] {
   let current: Message[] = [];
   let lastAssistantId: string | undefined;
   for (const msg of messages) {
-    if (
+    const startsNewRound =
       msg.role === "assistant" &&
-      msg.id !== undefined &&
-      msg.id !== lastAssistantId &&
-      current.length > 0
-    ) {
+      current.length > 0 &&
+      (msg.id === undefined || msg.id !== lastAssistantId);
+    if (startsNewRound) {
       groups.push(current);
       current = [msg];
     } else {
       current.push(msg);
     }
-    if (msg.role === "assistant" && msg.id !== undefined) {
+    if (msg.role === "assistant") {
       lastAssistantId = msg.id;
     }
   }

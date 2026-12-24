@@ -1,16 +1,9 @@
 import {
   computeInterruptionResult,
-  computeRestoreUnansweredResult,
   type InterruptionResult,
   type InterruptionSnapshot,
-  type RestoreUnansweredResult,
-  type RestoreUnansweredSnapshot,
 } from "@/engine/queue/runtime/cancellation.ts";
-import {
-  appendRecord,
-  revokeLastUnansweredUserMessage,
-  type Session,
-} from "@/engine/session/index.ts";
+import { appendRecord, type Session } from "@/engine/session/index.ts";
 import type { TranscriptEntry } from "@/ui/transcript/types.ts";
 
 export interface ApplyInterruptionDeps {
@@ -33,11 +26,16 @@ export function applyInterruptionResult(
   if (result.assistantMessageToPush !== null) {
     deps.session.messages.push(result.assistantMessageToPush);
   }
-  if (result.userMessageToPush !== null) {
-    deps.session.messages.push(result.userMessageToPush);
-  }
+  const marker = result.userMessageToPush;
+  if (marker !== null) deps.session.messages.push(marker);
   if (result.userRecordToAppend !== null) {
-    void appendRecord(deps.session, result.userRecordToAppend).catch(() => {});
+    // Settlement can revoke this exact marker before its append commits.
+    const sessionId = deps.session.id;
+    void appendRecord(deps.session, result.userRecordToAppend, {
+      accept: () =>
+        deps.session.id === sessionId &&
+        (marker === null || deps.session.messages.includes(marker)),
+    }).catch(() => {});
   }
   deps.setStreamingId(null);
   deps.setStreamingText("");
@@ -45,38 +43,5 @@ export function applyInterruptionResult(
   deps.setStreamingCommittedLen(0);
 }
 
-export interface ApplyRestoreUnansweredDeps {
-  session: Session;
-  entries: readonly TranscriptEntry[];
-  setTranscript: (value: readonly TranscriptEntry[]) => void;
-  setStreamingId: (value: string | null) => void;
-  setStreamingText: (value: string) => void;
-  setStreamingThinking: (value: string) => void;
-  setStreamingCommittedLen: (value: number) => void;
-  setPromptText: (value: string) => void;
-  resetRenderSurface: () => void;
-}
-
-export function applyRestoreUnansweredResult(
-  result: RestoreUnansweredResult,
-  deps: ApplyRestoreUnansweredDeps,
-): boolean {
-  if (!result.shouldRestore) return false;
-  revokeLastUnansweredUserMessage(deps.session);
-  deps.setTranscript(deps.entries.filter((entry) => entry.id !== result.userIdToRemove));
-  deps.setStreamingId(null);
-  deps.setStreamingText("");
-  deps.setStreamingThinking("");
-  deps.setStreamingCommittedLen(0);
-  if (result.resetRenderSurface) deps.resetRenderSurface();
-  deps.setPromptText(result.promptToRestore);
-  return true;
-}
-
-export type {
-  InterruptionResult,
-  InterruptionSnapshot,
-  RestoreUnansweredResult,
-  RestoreUnansweredSnapshot,
-};
-export { computeInterruptionResult, computeRestoreUnansweredResult };
+export type { InterruptionResult, InterruptionSnapshot };
+export { computeInterruptionResult };

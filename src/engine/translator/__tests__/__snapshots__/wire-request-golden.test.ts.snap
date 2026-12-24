@@ -23,9 +23,9 @@ memory body line
 # directoryStructure
 - foo/
 - bar/
-      IMPORTANT: this context may or may not be relevant to your tasks. You should not respond to this context unless it is highly relevant to your task.
-</system-reminder>
-"
+
+otherside attached this context automatically; it isn't part of the user's message. It describes the user's own account and workspace, so they don't need it reported back.
+</system-reminder>"
 ,
             "type": "text",
           },
@@ -63,11 +63,6 @@ memory body line
             "tool_use_id": "toolu_fixture",
             "type": "tool_result",
           },
-        ],
-        "role": "user",
-      },
-      {
-        "content": [
           {
             "cache_control": {
               "ttl": "1h",
@@ -90,7 +85,7 @@ memory body line
     "stream": true,
     "system": [
       {
-        "text": "x-anthropic-billing-header: cc_version=2.1.296.44d; cc_entrypoint=cli; cch=1cb9a;",
+        "text": "x-anthropic-billing-header: cc_version=2.1.354.9cb; cc_entrypoint=cli; cch=0e88f;",
         "type": "text",
       },
       {
@@ -115,7 +110,10 @@ FIXED-STATIC-B"
           "ttl": "1h",
           "type": "ephemeral",
         },
-        "text": "FIXED-DYNAMIC-ENV",
+        "text": 
+"
+FIXED-DYNAMIC-ENV"
+,
         "type": "text",
       },
     ],
@@ -158,12 +156,12 @@ FIXED-STATIC-B"
       },
     ],
   },
-  "bodyHash": "6b3bb85fb957612d99422df88013659d44a37644db97458b78b8fcf256cea693",
+  "bodyHash": "10d1a578fc3760d490eda101734ab61f3d9a7366c031d5da5be0773608840f3f",
   "headers": {
     "Accept": "application/json",
     "Authorization": "<authorization>",
     "Content-Type": "application/json",
-    "User-Agent": "claude-cli/2.1.296 (external, cli)",
+    "User-Agent": "claude-cli/2.1.354 (external, cli)",
     "X-Claude-Code-Session-Id": "sess-fixture-00000000-0000-0000-0000-000000000000",
     "X-Stainless-Arch": "<x-stainless-arch>",
     "X-Stainless-Lang": "js",
@@ -171,12 +169,13 @@ FIXED-STATIC-B"
     "X-Stainless-Package-Version": "0.128.0",
     "X-Stainless-Retry-Count": "0",
     "X-Stainless-Runtime": "node",
-    "X-Stainless-Runtime-Version": "v26.3.0",
+    "X-Stainless-Runtime-Version": "v26.12.1",
     "X-Stainless-Timeout": "600",
-    "anthropic-beta": "claude-code-20250219,oauth-2025-04-20,interleaved-thinking-2025-05-14,thinking-token-count-2026-05-13,context-management-2025-06-27,prompt-caching-scope-2026-01-05,mid-conversation-system-2026-04-07,effort-2025-11-24,thinking-binding-controls-2026-08-01,extended-cache-ttl-2025-04-11",
+    "anthropic-beta": "claude-code-20250219,oauth-2025-04-20,interleaved-thinking-2025-05-14,context-management-2025-06-27,prompt-caching-scope-2026-01-05,thinking-token-count-2026-05-13,effort-2025-11-24,thinking-binding-controls-2026-08-01,extended-cache-ttl-2025-04-11",
     "anthropic-dangerous-direct-browser-access": "true",
     "anthropic-version": "2023-06-01",
     "x-app": "cli",
+    "x-claude-1p-request-class": "main",
     "x-claude-code-request-class": "main",
     "x-client-request-id": "<x-client-request-id>",
   },
@@ -207,9 +206,9 @@ memory body line
 # directoryStructure
 - foo/
 - bar/
-      IMPORTANT: this context may or may not be relevant to your tasks. You should not respond to this context unless it is highly relevant to your task.
-</system-reminder>
-"
+
+otherside attached this context automatically; it isn't part of the user's message. It describes the user's own account and workspace, so they don't need it reported back.
+</system-reminder>"
 ,
             "type": "text",
           },
@@ -247,11 +246,6 @@ memory body line
             "tool_use_id": "toolu_fixture",
             "type": "tool_result",
           },
-        ],
-        "role": "user",
-      },
-      {
-        "content": [
           {
             "cache_control": {
               "ttl": "1h",
@@ -274,7 +268,7 @@ memory body line
     "stream": true,
     "system": [
       {
-        "text": "x-anthropic-billing-header: cc_version=2.1.296.44d; cc_entrypoint=cli; cch=1cb9a;",
+        "text": "x-anthropic-billing-header: cc_version=2.1.354.9cb; cc_entrypoint=cli; cch=0e88f;",
         "type": "text",
       },
       {
@@ -299,7 +293,10 @@ FIXED-STATIC-B"
           "ttl": "1h",
           "type": "ephemeral",
         },
-        "text": "FIXED-DYNAMIC-ENV",
+        "text": 
+"
+FIXED-DYNAMIC-ENV"
+,
         "type": "text",
       },
     ],
@@ -342,12 +339,12 @@ FIXED-STATIC-B"
       },
     ],
   },
-  "bodyHash": "6b3bb85fb957612d99422df88013659d44a37644db97458b78b8fcf256cea693",
+  "bodyHash": "10d1a578fc3760d490eda101734ab61f3d9a7366c031d5da5be0773608840f3f",
   "headers": {
     "Accept": "application/json",
     "Authorization": "<authorization>",
     "Content-Type": "application/json",
-    "User-Agent": "claude-cli/2.1.296 (external, cli)",
+    "User-Agent": "claude-cli/2.1.354 (external, cli)",
     "X-Claude-Code-Session-Id": "sess-fixture-00000000-0000-0000-0000-000000000000",
     "X-Stainless-Arch": "<x-stainless-arch>",
     "X-Stainless-Lang": "js",
@@ -355,12 +352,13 @@ FIXED-STATIC-B"
     "X-Stainless-Package-Version": "0.128.0",
     "X-Stainless-Retry-Count": "0",
     "X-Stainless-Runtime": "node",
-    "X-Stainless-Runtime-Version": "v26.3.0",
+    "X-Stainless-Runtime-Version": "v26.12.1",
     "X-Stainless-Timeout": "600",
-    "anthropic-beta": "claude-code-20250219,oauth-2025-04-20,interleaved-thinking-2025-05-14,thinking-token-count-2026-05-13,context-management-2025-06-27,prompt-caching-scope-2026-01-05,mid-conversation-system-2026-04-07,effort-2025-11-24,thinking-binding-controls-2026-08-01,extended-cache-ttl-2025-04-11",
+    "anthropic-beta": "claude-code-20250219,oauth-2025-04-20,interleaved-thinking-2025-05-14,context-management-2025-06-27,prompt-caching-scope-2026-01-05,thinking-token-count-2026-05-13,effort-2025-11-24,thinking-binding-controls-2026-08-01,extended-cache-ttl-2025-04-11",
     "anthropic-dangerous-direct-browser-access": "true",
     "anthropic-version": "2023-06-01",
     "x-app": "cli",
+    "x-claude-1p-request-class": "main",
     "x-claude-code-request-class": "main",
     "x-client-request-id": "<x-client-request-id>",
   },
@@ -391,9 +389,9 @@ memory body line
 # directoryStructure
 - foo/
 - bar/
-      IMPORTANT: this context may or may not be relevant to your tasks. You should not respond to this context unless it is highly relevant to your task.
-</system-reminder>
-"
+
+otherside attached this context automatically; it isn't part of the user's message. It describes the user's own account and workspace, so they don't need it reported back.
+</system-reminder>"
 ,
             "type": "text",
           },
@@ -431,11 +429,6 @@ memory body line
             "tool_use_id": "toolu_fixture",
             "type": "tool_result",
           },
-        ],
-        "role": "user",
-      },
-      {
-        "content": [
           {
             "cache_control": {
               "ttl": "1h",
@@ -458,7 +451,7 @@ memory body line
     "stream": true,
     "system": [
       {
-        "text": "x-anthropic-billing-header: cc_version=2.1.296.44d; cc_entrypoint=cli; cch=1cb9a;",
+        "text": "x-anthropic-billing-header: cc_version=2.1.354.9cb; cc_entrypoint=cli; cch=0e88f;",
         "type": "text",
       },
       {
@@ -483,7 +476,10 @@ FIXED-STATIC-B"
           "ttl": "1h",
           "type": "ephemeral",
         },
-        "text": "FIXED-DYNAMIC-ENV",
+        "text": 
+"
+FIXED-DYNAMIC-ENV"
+,
         "type": "text",
       },
     ],
@@ -526,12 +522,12 @@ FIXED-STATIC-B"
       },
     ],
   },
-  "bodyHash": "6b3bb85fb957612d99422df88013659d44a37644db97458b78b8fcf256cea693",
+  "bodyHash": "10d1a578fc3760d490eda101734ab61f3d9a7366c031d5da5be0773608840f3f",
   "headers": {
     "Accept": "application/json",
     "Authorization": "<authorization>",
     "Content-Type": "application/json",
-    "User-Agent": "claude-cli/2.1.296 (external, cli)",
+    "User-Agent": "claude-cli/2.1.354 (external, cli)",
     "X-Claude-Code-Session-Id": "sess-fixture-00000000-0000-0000-0000-000000000000",
     "X-Stainless-Arch": "<x-stainless-arch>",
     "X-Stainless-Lang": "js",
@@ -539,12 +535,13 @@ FIXED-STATIC-B"
     "X-Stainless-Package-Version": "0.128.0",
     "X-Stainless-Retry-Count": "0",
     "X-Stainless-Runtime": "node",
-    "X-Stainless-Runtime-Version": "v26.3.0",
+    "X-Stainless-Runtime-Version": "v26.12.1",
     "X-Stainless-Timeout": "600",
-    "anthropic-beta": "claude-code-20250219,oauth-2025-04-20,context-1m-2025-08-07,interleaved-thinking-2025-05-14,thinking-token-count-2026-05-13,context-management-2025-06-27,prompt-caching-scope-2026-01-05,mid-conversation-system-2026-04-07,effort-2025-11-24,thinking-binding-controls-2026-08-01,extended-cache-ttl-2025-04-11",
+    "anthropic-beta": "claude-code-20250219,oauth-2025-04-20,context-1m-2025-08-07,interleaved-thinking-2025-05-14,context-management-2025-06-27,prompt-caching-scope-2026-01-05,thinking-token-count-2026-05-13,effort-2025-11-24,thinking-binding-controls-2026-08-01,extended-cache-ttl-2025-04-11",
     "anthropic-dangerous-direct-browser-access": "true",
     "anthropic-version": "2023-06-01",
     "x-app": "cli",
+    "x-claude-1p-request-class": "main",
     "x-claude-code-request-class": "main",
     "x-client-request-id": "<x-client-request-id>",
   },
@@ -575,9 +572,9 @@ memory body line
 # directoryStructure
 - foo/
 - bar/
-      IMPORTANT: this context may or may not be relevant to your tasks. You should not respond to this context unless it is highly relevant to your task.
-</system-reminder>
-"
+
+otherside attached this context automatically; it isn't part of the user's message. It describes the user's own account and workspace, so they don't need it reported back.
+</system-reminder>"
 ,
             "type": "text",
           },
@@ -611,11 +608,6 @@ memory body line
             "tool_use_id": "toolu_fixture",
             "type": "tool_result",
           },
-        ],
-        "role": "user",
-      },
-      {
-        "content": [
           {
             "cache_control": {
               "ttl": "1h",
@@ -638,7 +630,7 @@ memory body line
     "stream": true,
     "system": [
       {
-        "text": "x-anthropic-billing-header: cc_version=2.1.296.44d; cc_entrypoint=cli; cch=08d9f;",
+        "text": "x-anthropic-billing-header: cc_version=2.1.354.9cb; cc_entrypoint=cli; cch=2e9c5;",
         "type": "text",
       },
       {
@@ -663,7 +655,10 @@ FIXED-STATIC-B"
           "ttl": "1h",
           "type": "ephemeral",
         },
-        "text": "FIXED-DYNAMIC-ENV",
+        "text": 
+"
+FIXED-DYNAMIC-ENV"
+,
         "type": "text",
       },
     ],
@@ -706,12 +701,12 @@ FIXED-STATIC-B"
       },
     ],
   },
-  "bodyHash": "ce4f6ad79c0045d15c65c24571308f54233e9c82aa5493a84d34a699c9ed19ce",
+  "bodyHash": "29869c0639a44211b05b5cb9a02a6cf9bd059068cadf955a8a489509f9e40092",
   "headers": {
     "Accept": "application/json",
     "Authorization": "<authorization>",
     "Content-Type": "application/json",
-    "User-Agent": "claude-cli/2.1.296 (external, cli)",
+    "User-Agent": "claude-cli/2.1.354 (external, cli)",
     "X-Claude-Code-Session-Id": "sess-fixture-00000000-0000-0000-0000-000000000000",
     "X-Stainless-Arch": "<x-stainless-arch>",
     "X-Stainless-Lang": "js",
@@ -719,12 +714,13 @@ FIXED-STATIC-B"
     "X-Stainless-Package-Version": "0.128.0",
     "X-Stainless-Retry-Count": "0",
     "X-Stainless-Runtime": "node",
-    "X-Stainless-Runtime-Version": "v26.3.0",
+    "X-Stainless-Runtime-Version": "v26.12.1",
     "X-Stainless-Timeout": "600",
-    "anthropic-beta": "claude-code-20250219,oauth-2025-04-20,interleaved-thinking-2025-05-14,thinking-token-count-2026-05-13,context-management-2025-06-27,prompt-caching-scope-2026-01-05,mid-conversation-system-2026-04-07,effort-2025-11-24,thinking-binding-controls-2026-08-01,extended-cache-ttl-2025-04-11",
+    "anthropic-beta": "claude-code-20250219,oauth-2025-04-20,interleaved-thinking-2025-05-14,context-management-2025-06-27,prompt-caching-scope-2026-01-05,thinking-token-count-2026-05-13,effort-2025-11-24,thinking-binding-controls-2026-08-01,extended-cache-ttl-2025-04-11",
     "anthropic-dangerous-direct-browser-access": "true",
     "anthropic-version": "2023-06-01",
     "x-app": "cli",
+    "x-claude-1p-request-class": "main",
     "x-claude-code-request-class": "main",
     "x-client-request-id": "<x-client-request-id>",
   },
@@ -755,9 +751,9 @@ memory body line
 # directoryStructure
 - foo/
 - bar/
-      IMPORTANT: this context may or may not be relevant to your tasks. You should not respond to this context unless it is highly relevant to your task.
-</system-reminder>
-"
+
+otherside attached this context automatically; it isn't part of the user's message. It describes the user's own account and workspace, so they don't need it reported back.
+</system-reminder>"
 ,
             "type": "text",
           },
@@ -791,11 +787,6 @@ memory body line
             "tool_use_id": "toolu_fixture",
             "type": "tool_result",
           },
-        ],
-        "role": "user",
-      },
-      {
-        "content": [
           {
             "cache_control": {
               "ttl": "1h",
@@ -818,7 +809,7 @@ memory body line
     "stream": true,
     "system": [
       {
-        "text": "x-anthropic-billing-header: cc_version=2.1.296.44d; cc_entrypoint=cli; cch=08d9f;",
+        "text": "x-anthropic-billing-header: cc_version=2.1.354.9cb; cc_entrypoint=cli; cch=2e9c5;",
         "type": "text",
       },
       {
@@ -843,7 +834,10 @@ FIXED-STATIC-B"
           "ttl": "1h",
           "type": "ephemeral",
         },
-        "text": "FIXED-DYNAMIC-ENV",
+        "text": 
+"
+FIXED-DYNAMIC-ENV"
+,
         "type": "text",
       },
     ],
@@ -886,12 +880,12 @@ FIXED-STATIC-B"
       },
     ],
   },
-  "bodyHash": "ef89430e487592783bd97dc37c1548b820f3ec2bbc6d1aa4b168f7faa30ddd80",
+  "bodyHash": "537611dd5a81d1a2a52202735e5b59066fbdd76c0a6c92e5e7b964b4db733b01",
   "headers": {
     "Accept": "application/json",
     "Authorization": "<authorization>",
     "Content-Type": "application/json",
-    "User-Agent": "claude-cli/2.1.296 (external, cli)",
+    "User-Agent": "claude-cli/2.1.354 (external, cli)",
     "X-Claude-Code-Session-Id": "sess-fixture-00000000-0000-0000-0000-000000000000",
     "X-Stainless-Arch": "<x-stainless-arch>",
     "X-Stainless-Lang": "js",
@@ -899,12 +893,13 @@ FIXED-STATIC-B"
     "X-Stainless-Package-Version": "0.128.0",
     "X-Stainless-Retry-Count": "0",
     "X-Stainless-Runtime": "node",
-    "X-Stainless-Runtime-Version": "v26.3.0",
+    "X-Stainless-Runtime-Version": "v26.12.1",
     "X-Stainless-Timeout": "600",
-    "anthropic-beta": "oauth-2025-04-20,interleaved-thinking-2025-05-14,thinking-token-count-2026-05-13,context-management-2025-06-27,prompt-caching-scope-2026-01-05,mid-conversation-system-2026-04-07,claude-code-20250219,effort-2025-11-24,thinking-binding-controls-2026-08-01,extended-cache-ttl-2025-04-11",
+    "anthropic-beta": "oauth-2025-04-20,interleaved-thinking-2025-05-14,context-management-2025-06-27,prompt-caching-scope-2026-01-05,claude-code-20250219,thinking-token-count-2026-05-13,effort-2025-11-24,thinking-binding-controls-2026-08-01,extended-cache-ttl-2025-04-11",
     "anthropic-dangerous-direct-browser-access": "true",
     "anthropic-version": "2023-06-01",
     "x-app": "cli",
+    "x-claude-1p-request-class": "main",
     "x-claude-code-request-class": "main",
     "x-client-request-id": "<x-client-request-id>",
   },
@@ -935,9 +930,9 @@ memory body line
 # directoryStructure
 - foo/
 - bar/
-      IMPORTANT: this context may or may not be relevant to your tasks. You should not respond to this context unless it is highly relevant to your task.
-</system-reminder>
-"
+
+otherside attached this context automatically; it isn't part of the user's message. It describes the user's own account and workspace, so they don't need it reported back.
+</system-reminder>"
 ,
             "type": "text",
           },
@@ -971,11 +966,6 @@ memory body line
             "tool_use_id": "toolu_fixture",
             "type": "tool_result",
           },
-        ],
-        "role": "user",
-      },
-      {
-        "content": [
           {
             "cache_control": {
               "ttl": "1h",
@@ -998,7 +988,7 @@ memory body line
     "stream": true,
     "system": [
       {
-        "text": "x-anthropic-billing-header: cc_version=2.1.296.44d; cc_entrypoint=cli; cch=08d9f;",
+        "text": "x-anthropic-billing-header: cc_version=2.1.354.9cb; cc_entrypoint=cli; cch=2e9c5;",
         "type": "text",
       },
       {
@@ -1023,7 +1013,10 @@ FIXED-STATIC-B"
           "ttl": "1h",
           "type": "ephemeral",
         },
-        "text": "FIXED-DYNAMIC-ENV",
+        "text": 
+"
+FIXED-DYNAMIC-ENV"
+,
         "type": "text",
       },
     ],
@@ -1066,12 +1059,12 @@ FIXED-STATIC-B"
       },
     ],
   },
-  "bodyHash": "ef89430e487592783bd97dc37c1548b820f3ec2bbc6d1aa4b168f7faa30ddd80",
+  "bodyHash": "537611dd5a81d1a2a52202735e5b59066fbdd76c0a6c92e5e7b964b4db733b01",
   "headers": {
     "Accept": "application/json",
     "Authorization": "<authorization>",
     "Content-Type": "application/json",
-    "User-Agent": "claude-cli/2.1.296 (external, cli)",
+    "User-Agent": "claude-cli/2.1.354 (external, cli)",
     "X-Claude-Code-Session-Id": "sess-fixture-00000000-0000-0000-0000-000000000000",
     "X-Stainless-Arch": "<x-stainless-arch>",
     "X-Stainless-Lang": "js",
@@ -1079,12 +1072,13 @@ FIXED-STATIC-B"
     "X-Stainless-Package-Version": "0.128.0",
     "X-Stainless-Retry-Count": "0",
     "X-Stainless-Runtime": "node",
-    "X-Stainless-Runtime-Version": "v26.3.0",
+    "X-Stainless-Runtime-Version": "v26.12.1",
     "X-Stainless-Timeout": "600",
-    "anthropic-beta": "oauth-2025-04-20,interleaved-thinking-2025-05-14,thinking-token-count-2026-05-13,context-management-2025-06-27,prompt-caching-scope-2026-01-05,mid-conversation-system-2026-04-07,claude-code-20250219,effort-2025-11-24,thinking-binding-controls-2026-08-01,extended-cache-ttl-2025-04-11",
+    "anthropic-beta": "oauth-2025-04-20,interleaved-thinking-2025-05-14,context-management-2025-06-27,prompt-caching-scope-2026-01-05,claude-code-20250219,thinking-token-count-2026-05-13,effort-2025-11-24,thinking-binding-controls-2026-08-01,extended-cache-ttl-2025-04-11",
     "anthropic-dangerous-direct-browser-access": "true",
     "anthropic-version": "2023-06-01",
     "x-app": "cli",
+    "x-claude-1p-request-class": "main",
     "x-claude-code-request-class": "main",
     "x-client-request-id": "<x-client-request-id>",
   },
@@ -1107,9 +1101,9 @@ memory body line
 # directoryStructure
 - foo/
 - bar/
-      IMPORTANT: this context may or may not be relevant to your tasks. You should not respond to this context unless it is highly relevant to your task.
-</system-reminder>
-"
+
+otherside attached this context automatically; it isn't part of the user's message. It describes the user's own account and workspace, so they don't need it reported back.
+</system-reminder>"
 ,
             "type": "text",
           },
@@ -1143,11 +1137,6 @@ memory body line
             "tool_use_id": "toolu_fixture",
             "type": "tool_result",
           },
-        ],
-        "role": "user",
-      },
-      {
-        "content": [
           {
             "text": "now ship it",
             "type": "text",
@@ -1160,11 +1149,10 @@ memory body line
       "user_id": "{"device_id":"0000000000000000000000000000000000000000000000000000000000000000","account_uuid":"acct-fixture","session_id":"sess-fixture-00000000-0000-0000-0000-000000000000"}",
     },
     "model": "claude-haiku-5-5",
-    "output_config": {},
     "stream": true,
     "system": [
       {
-        "text": "x-anthropic-billing-header: cc_version=2.1.296.44d; cc_entrypoint=cli; cch=a4ab3;",
+        "text": "x-anthropic-billing-header: cc_version=2.1.354.9cb; cc_entrypoint=cli; cch=da33e;",
         "type": "text",
       },
       {
@@ -1180,7 +1168,10 @@ FIXED-STATIC-B"
         "type": "text",
       },
       {
-        "text": "FIXED-DYNAMIC-ENV",
+        "text": 
+"
+FIXED-DYNAMIC-ENV"
+,
         "type": "text",
       },
     ],
@@ -1219,12 +1210,12 @@ FIXED-STATIC-B"
       },
     ],
   },
-  "bodyHash": "94b8279d6eddc2def5ec79d20cbd7afc34cc8a34fc2bf87912bffebcb6dbd978",
+  "bodyHash": "7e8352177487bca3357b8cc073113e8dd75a8d63fa4183617e161562035f5499",
   "headers": {
     "Accept": "application/json",
     "Authorization": "<authorization>",
     "Content-Type": "application/json",
-    "User-Agent": "claude-cli/2.1.296 (external, cli)",
+    "User-Agent": "claude-cli/2.1.354 (external, cli)",
     "X-Claude-Code-Session-Id": "sess-fixture-00000000-0000-0000-0000-000000000000",
     "X-Stainless-Arch": "<x-stainless-arch>",
     "X-Stainless-Lang": "js",
@@ -1232,12 +1223,13 @@ FIXED-STATIC-B"
     "X-Stainless-Package-Version": "0.128.0",
     "X-Stainless-Retry-Count": "0",
     "X-Stainless-Runtime": "node",
-    "X-Stainless-Runtime-Version": "v26.3.0",
+    "X-Stainless-Runtime-Version": "v26.12.1",
     "X-Stainless-Timeout": "600",
-    "anthropic-beta": "oauth-2025-04-20,interleaved-thinking-2025-05-14,thinking-token-count-2026-05-13,context-management-2025-06-27,prompt-caching-scope-2026-01-05,mid-conversation-system-2026-04-07,structured-outputs-2025-12-15",
+    "anthropic-beta": "oauth-2025-04-20,interleaved-thinking-2025-05-14,context-management-2025-06-27,prompt-caching-scope-2026-01-05,thinking-token-count-2026-05-13,claude-code-side-query-2026-09-29,structured-outputs-2025-12-15",
     "anthropic-dangerous-direct-browser-access": "true",
     "anthropic-version": "2023-06-01",
     "x-app": "cli",
+    "x-claude-1p-request-class": "summary-extraction",
     "x-claude-code-request-class": "auxiliary",
     "x-client-request-id": "<x-client-request-id>",
   },
@@ -1256,7 +1248,7 @@ exports[`anthropic wire-request golden (gates #1/#2/#5 final assembly) fable / a
         },
       ],
     },
-    "max_tokens": 64000,
+    "max_tokens": 128000,
     "messages": [
       {
         "content": [
@@ -1268,9 +1260,9 @@ memory body line
 # directoryStructure
 - foo/
 - bar/
-      IMPORTANT: this context may or may not be relevant to your tasks. You should not respond to this context unless it is highly relevant to your task.
-</system-reminder>
-"
+
+otherside attached this context automatically; it isn't part of the user's message. It describes the user's own account and workspace, so they don't need it reported back.
+</system-reminder>"
 ,
             "type": "text",
           },
@@ -1308,11 +1300,6 @@ memory body line
             "tool_use_id": "toolu_fixture",
             "type": "tool_result",
           },
-        ],
-        "role": "user",
-      },
-      {
-        "content": [
           {
             "cache_control": {
               "ttl": "1h",
@@ -1328,14 +1315,14 @@ memory body line
     "metadata": {
       "user_id": "{"device_id":"0000000000000000000000000000000000000000000000000000000000000000","account_uuid":"acct-fixture","session_id":"sess-fixture-00000000-0000-0000-0000-000000000000"}",
     },
-    "model": "claude-fable-5-1",
+    "model": "claude-fable-5-2",
     "output_config": {
-      "effort": "high",
+      "effort": "medium",
     },
     "stream": true,
     "system": [
       {
-        "text": "x-anthropic-billing-header: cc_version=2.1.296.44d; cc_entrypoint=cli; cch=1cb9a;",
+        "text": "x-anthropic-billing-header: cc_version=2.1.354.9cb; cc_entrypoint=cli; cch=7dfa5;",
         "type": "text",
       },
       {
@@ -1360,7 +1347,10 @@ FIXED-STATIC-B"
           "ttl": "1h",
           "type": "ephemeral",
         },
-        "text": "FIXED-DYNAMIC-ENV",
+        "text": 
+"
+FIXED-DYNAMIC-ENV"
+,
         "type": "text",
       },
     ],
@@ -1403,12 +1393,12 @@ FIXED-STATIC-B"
       },
     ],
   },
-  "bodyHash": "f48bbafc6680e69b048c547446ac7b3974c4ebf9b645f7a1022c0614085738e8",
+  "bodyHash": "03d0ee810aa40b0cbc01589ecae6cc076944cc39600c65df423b62e5533eefc3",
   "headers": {
     "Accept": "application/json",
     "Authorization": "<authorization>",
     "Content-Type": "application/json",
-    "User-Agent": "claude-cli/2.1.296 (external, cli)",
+    "User-Agent": "claude-cli/2.1.354 (external, cli)",
     "X-Claude-Code-Session-Id": "sess-fixture-00000000-0000-0000-0000-000000000000",
     "X-Stainless-Arch": "<x-stainless-arch>",
     "X-Stainless-Lang": "js",
@@ -1416,12 +1406,13 @@ FIXED-STATIC-B"
     "X-Stainless-Package-Version": "0.128.0",
     "X-Stainless-Retry-Count": "0",
     "X-Stainless-Runtime": "node",
-    "X-Stainless-Runtime-Version": "v26.3.0",
+    "X-Stainless-Runtime-Version": "v26.12.1",
     "X-Stainless-Timeout": "600",
-    "anthropic-beta": "claude-code-20250219,oauth-2025-04-20,interleaved-thinking-2025-05-14,thinking-token-count-2026-05-13,context-management-2025-06-27,prompt-caching-scope-2026-01-05,mid-conversation-system-2026-04-07,effort-2025-11-24,thinking-binding-controls-2026-08-01,extended-cache-ttl-2025-04-11",
+    "anthropic-beta": "claude-code-20250219,oauth-2025-04-20,interleaved-thinking-2025-05-14,context-management-2025-06-27,prompt-caching-scope-2026-01-05,thinking-token-count-2026-05-13,effort-2025-11-24,thinking-binding-controls-2026-08-01,extended-cache-ttl-2025-04-11",
     "anthropic-dangerous-direct-browser-access": "true",
     "anthropic-version": "2023-06-01",
     "x-app": "cli",
+    "x-claude-1p-request-class": "main",
     "x-claude-code-request-class": "main",
     "x-client-request-id": "<x-client-request-id>",
   },
@@ -1444,9 +1435,9 @@ memory body line
 # directoryStructure
 - foo/
 - bar/
-      IMPORTANT: this context may or may not be relevant to your tasks. You should not respond to this context unless it is highly relevant to your task.
-</system-reminder>
-"
+
+otherside attached this context automatically; it isn't part of the user's message. It describes the user's own account and workspace, so they don't need it reported back.
+</system-reminder>"
 ,
             "type": "text",
           },
@@ -1484,11 +1475,6 @@ memory body line
             "tool_use_id": "toolu_fixture",
             "type": "tool_result",
           },
-        ],
-        "role": "user",
-      },
-      {
-        "content": [
           {
             "cache_control": {
               "ttl": "1h",
@@ -1505,11 +1491,10 @@ memory body line
       "user_id": "{"device_id":"0000000000000000000000000000000000000000000000000000000000000000","account_uuid":"acct-fixture","session_id":"sess-fixture-00000000-0000-0000-0000-000000000000"}",
     },
     "model": "claude-opus-5-5",
-    "output_config": {},
     "stream": true,
     "system": [
       {
-        "text": "x-anthropic-billing-header: cc_version=2.1.296.44d; cc_entrypoint=cli; cch=3a68a;",
+        "text": "x-anthropic-billing-header: cc_version=2.1.354.9cb; cc_entrypoint=cli; cch=3b17d;",
         "type": "text",
       },
       {
@@ -1534,7 +1519,10 @@ FIXED-STATIC-B"
           "ttl": "1h",
           "type": "ephemeral",
         },
-        "text": "FIXED-DYNAMIC-ENV",
+        "text": 
+"
+FIXED-DYNAMIC-ENV"
+,
         "type": "text",
       },
     ],
@@ -1573,12 +1561,12 @@ FIXED-STATIC-B"
       },
     ],
   },
-  "bodyHash": "06a4c7331f89086258c6b51aebd6d8057b8cfb66094e117c1b5f595bac7de0a4",
+  "bodyHash": "b007bc78cbb7082626b06ca8e579f23bc1470936bc47cd7406c1c0d2f2a872e1",
   "headers": {
     "Accept": "application/json",
     "Authorization": "<authorization>",
     "Content-Type": "application/json",
-    "User-Agent": "claude-cli/2.1.296 (external, cli)",
+    "User-Agent": "claude-cli/2.1.354 (external, cli)",
     "X-Claude-Code-Session-Id": "sess-fixture-00000000-0000-0000-0000-000000000000",
     "X-Stainless-Arch": "<x-stainless-arch>",
     "X-Stainless-Lang": "js",
@@ -1586,12 +1574,13 @@ FIXED-STATIC-B"
     "X-Stainless-Package-Version": "0.128.0",
     "X-Stainless-Retry-Count": "0",
     "X-Stainless-Runtime": "node",
-    "X-Stainless-Runtime-Version": "v26.3.0",
+    "X-Stainless-Runtime-Version": "v26.12.1",
     "X-Stainless-Timeout": "600",
-    "anthropic-beta": "claude-code-20250219,oauth-2025-04-20,interleaved-thinking-2025-05-14,thinking-token-count-2026-05-13,context-management-2025-06-27,prompt-caching-scope-2026-01-05,mid-conversation-system-2026-04-07,effort-2025-11-24,extended-cache-ttl-2025-04-11",
+    "anthropic-beta": "claude-code-20250219,oauth-2025-04-20,interleaved-thinking-2025-05-14,context-management-2025-06-27,prompt-caching-scope-2026-01-05,thinking-token-count-2026-05-13,effort-2025-11-24,extended-cache-ttl-2025-04-11",
     "anthropic-dangerous-direct-browser-access": "true",
     "anthropic-version": "2023-06-01",
     "x-app": "cli",
+    "x-claude-1p-request-class": "main",
     "x-claude-code-request-class": "main",
     "x-client-request-id": "<x-client-request-id>",
   },
@@ -1602,7 +1591,7 @@ FIXED-STATIC-B"
 exports[`anthropic-compat wire-request golden kimi / k3 / max 1`] = `
 {
   "body": {
-    "max_tokens": 32000,
+    "max_tokens": 1048479,
     "messages": [
       {
         "content": [
@@ -1650,6 +1639,9 @@ exports[`anthropic-compat wire-request golden kimi / k3 / max 1`] = `
       "user_id": "{"device_id":"","account_uuid":"","session_id":"sess-fixture-00000000-0000-0000-0000-000000000000"}",
     },
     "model": "k3",
+    "output_config": {
+      "effort": "max",
+    },
     "stream": true,
     "system": [
       {
@@ -1658,7 +1650,6 @@ exports[`anthropic-compat wire-request golden kimi / k3 / max 1`] = `
       },
     ],
     "thinking": {
-      "effort": "max",
       "type": "enabled",
     },
     "tools": [
@@ -1698,11 +1689,11 @@ exports[`anthropic-compat wire-request golden kimi / k3 / max 1`] = `
       },
     ],
   },
-  "bodyHash": "7c591ad922a16ea3be7f0b8b0fb789103e9427cb768afd7112fe58a17ecc524d",
+  "bodyHash": "d26bb0dc6f659509a292e27e681d48668da85d393a91ee136df9ba3e2c9072b7",
   "headers": {
     "Accept": "application/json",
     "Content-Type": "application/json",
-    "User-Agent": "claude-cli/2.1.296 (external, sdk-cli)",
+    "User-Agent": "claude-cli/2.1.354 (external, sdk-cli)",
     "anthropic-beta": "claude-code-20250219,oauth-2025-04-20,interleaved-thinking-2025-05-14,context-management-2025-06-27,prompt-caching-scope-2026-01-05,advanced-tool-use-2025-11-20,effort-2025-11-24",
     "anthropic-dangerous-direct-browser-access": "true",
     "anthropic-version": "2023-06-01",
@@ -1716,7 +1707,7 @@ exports[`anthropic-compat wire-request golden kimi / k3 / max 1`] = `
     "x-stainless-package-version": "0.128.0",
     "x-stainless-retry-count": "0",
     "x-stainless-runtime": "node",
-    "x-stainless-runtime-version": "v26.3.0",
+    "x-stainless-runtime-version": "v26.12.1",
     "x-stainless-timeout": "600",
   },
   "url": "https://api.kimi.com/coding/v1/messages",
@@ -1726,7 +1717,7 @@ exports[`anthropic-compat wire-request golden kimi / k3 / max 1`] = `
 exports[`anthropic-compat wire-request golden kimi / kimi-for-coding 1`] = `
 {
   "body": {
-    "max_tokens": 32000,
+    "max_tokens": 262047,
     "messages": [
       {
         "content": [
@@ -1821,11 +1812,11 @@ exports[`anthropic-compat wire-request golden kimi / kimi-for-coding 1`] = `
       },
     ],
   },
-  "bodyHash": "b0569ab4c6ffdabb386aef61bae0446ab7a91aa55265e598295633370fcefefb",
+  "bodyHash": "74b68dc9b9e2d297ac936707e7df852f96a2b756eac6612ff4c1c0c1e92f7991",
   "headers": {
     "Accept": "application/json",
     "Content-Type": "application/json",
-    "User-Agent": "claude-cli/2.1.296 (external, sdk-cli)",
+    "User-Agent": "claude-cli/2.1.354 (external, sdk-cli)",
     "anthropic-beta": "claude-code-20250219,oauth-2025-04-20,interleaved-thinking-2025-05-14,context-management-2025-06-27,prompt-caching-scope-2026-01-05,advanced-tool-use-2025-11-20,effort-2025-11-24",
     "anthropic-dangerous-direct-browser-access": "true",
     "anthropic-version": "2023-06-01",
@@ -1839,14 +1830,14 @@ exports[`anthropic-compat wire-request golden kimi / kimi-for-coding 1`] = `
     "x-stainless-package-version": "0.128.0",
     "x-stainless-retry-count": "0",
     "x-stainless-runtime": "node",
-    "x-stainless-runtime-version": "v26.3.0",
+    "x-stainless-runtime-version": "v26.12.1",
     "x-stainless-timeout": "600",
   },
   "url": "https://api.kimi.com/coding/v1/messages",
 }
 `;
 
-exports[`anthropic-compat wire-request golden glm / glm-5.2 1`] = `
+exports[`anthropic-compat wire-request golden zai / glm-5.2 1`] = `
 {
   "body": {
     "max_tokens": 64000,
@@ -1893,6 +1884,9 @@ exports[`anthropic-compat wire-request golden glm / glm-5.2 1`] = `
         "role": "user",
       },
     ],
+    "metadata": {
+      "user_id": "{"device_id":"00000000-0000-4000-8000-000000000000","account_uuid":"","session_id":"sess-fixture-00000000-0000-0000-0000-000000000000"}",
+    },
     "model": "GLM-5.2",
     "output_config": {
       "effort": "high",
@@ -1944,7 +1938,7 @@ exports[`anthropic-compat wire-request golden glm / glm-5.2 1`] = `
       },
     ],
   },
-  "bodyHash": "0dde90c611a69328582a7c4baf68151e046d8ccfe591ca6868eceb1a2e2b85b7",
+  "bodyHash": "d2c4dd47776729a95800bf820dd4b1779db5d6ef6a0e6b69352f0c72506fdb53",
   "headers": {
     "Connection": "close",
     "anthropic-beta": "mid-conversation-system-2026-04-07",
@@ -1952,17 +1946,22 @@ exports[`anthropic-compat wire-request golden glm / glm-5.2 1`] = `
     "authorization": "<authorization>",
     "content-type": "application/json",
     "http-referer": "https://zcode.z.ai",
-    "user-agent": "ZCode/3.2.5 ai-sdk/provider-utils/4.0.27 runtime/node.js/24",
+    "user-agent": "ZCode/4.2.0 ai-sdk/provider-utils/4.0.27 runtime/node.js/24",
     "x-api-key": "<x-api-key>",
+    "x-client-language": "<x-client-language>",
+    "x-client-timezone": "<x-client-timezone>",
     "x-os-category": "<x-os-category>",
     "x-os-version": "<x-os-version>",
     "x-platform": "<x-platform>",
     "x-query-id": "<x-query-id>",
+    "x-release-channel": "production",
     "x-request-id": "<x-request-id>",
     "x-session-id": "sess-fixture-00000000-0000-0000-0000-000000000000",
-    "x-title": "Z Code@electron",
+    "x-title": "Z Code@cli",
     "x-zcode-agent": "glm",
-    "x-zcode-app-version": "3.2.5",
+    "x-zcode-app-version": "4.2.0",
+    "x-zcode-query-source": "main_turn",
+    "x-zcode-session-type": "main",
     "x-zcode-trace-id": "<x-zcode-trace-id>",
   },
   "url": "https://api.z.ai/api/anthropic/v1/messages",
@@ -2069,7 +2068,7 @@ exports[`anthropic-compat wire-request golden minimax / minimax-m2.7 1`] = `
     "Accept": "application/json",
     "Authorization": "<authorization>",
     "Content-Type": "application/json",
-    "User-Agent": "claude-cli/2.1.296 (external, cli)",
+    "User-Agent": "claude-cli/2.1.354 (external, cli)",
     "anthropic-version": "2023-06-01",
     "x-client-request-id": "<x-client-request-id>",
   },
@@ -2080,7 +2079,7 @@ exports[`anthropic-compat wire-request golden minimax / minimax-m2.7 1`] = `
 exports[`anthropic-compat wire-request golden deepseek / deepseek-v4-pro 1`] = `
 {
   "body": {
-    "max_tokens": 32000,
+    "max_tokens": 393216,
     "messages": [
       {
         "content": [
@@ -2093,6 +2092,10 @@ exports[`anthropic-compat wire-request golden deepseek / deepseek-v4-pro 1`] = `
       },
       {
         "content": [
+          {
+            "thinking": "",
+            "type": "thinking",
+          },
           {
             "caller": {
               "type": "direct",
@@ -2114,11 +2117,6 @@ exports[`anthropic-compat wire-request golden deepseek / deepseek-v4-pro 1`] = `
             "tool_use_id": "toolu_fixture",
             "type": "tool_result",
           },
-        ],
-        "role": "user",
-      },
-      {
-        "content": [
           {
             "text": "now ship it",
             "type": "text",
@@ -2178,12 +2176,12 @@ exports[`anthropic-compat wire-request golden deepseek / deepseek-v4-pro 1`] = `
       },
     ],
   },
-  "bodyHash": "ad7adf5f829c368854b6a9a7429883917b25fed0d04fa8b20518da2deee5f501",
+  "bodyHash": "b1215972c902c39d08c73b73b0908f8640657c7da661bfa88e8fdf6c198a8d54",
   "headers": {
     "Accept": "application/json",
     "Authorization": "<authorization>",
     "Content-Type": "application/json",
-    "User-Agent": "claude-cli/2.1.296 (external, cli)",
+    "User-Agent": "claude-cli/2.1.354 (external, cli)",
     "anthropic-version": "2023-06-01",
     "x-client-request-id": "<x-client-request-id>",
   },
@@ -2194,7 +2192,7 @@ exports[`anthropic-compat wire-request golden deepseek / deepseek-v4-pro 1`] = `
 exports[`anthropic-compat wire-request golden deepseek / deepseek-v4-pro / disableThinking 1`] = `
 {
   "body": {
-    "max_tokens": 32000,
+    "max_tokens": 393216,
     "messages": [
       {
         "content": [
@@ -2228,11 +2226,6 @@ exports[`anthropic-compat wire-request golden deepseek / deepseek-v4-pro / disab
             "tool_use_id": "toolu_fixture",
             "type": "tool_result",
           },
-        ],
-        "role": "user",
-      },
-      {
-        "content": [
           {
             "text": "now ship it",
             "type": "text",
@@ -2245,7 +2238,6 @@ exports[`anthropic-compat wire-request golden deepseek / deepseek-v4-pro / disab
       "user_id": "{"device_id":"0000000000000000000000000000000000000000000000000000000000000000","account_uuid":"acct-fixture","session_id":"sess-fixture-00000000-0000-0000-0000-000000000000"}",
     },
     "model": "deepseek-v4-pro",
-    "output_config": {},
     "stream": true,
     "system": [
       {
@@ -2289,12 +2281,12 @@ exports[`anthropic-compat wire-request golden deepseek / deepseek-v4-pro / disab
       },
     ],
   },
-  "bodyHash": "49fe4067280b679210b82607f90c9d42701e9aea394468d4c02b6d2dcec2cc5c",
+  "bodyHash": "ef5351292688ff77f50a4d8237ae5c5fae073bde07ebad1d2fc2132929096f9c",
   "headers": {
     "Accept": "application/json",
     "Authorization": "<authorization>",
     "Content-Type": "application/json",
-    "User-Agent": "claude-cli/2.1.296 (external, cli)",
+    "User-Agent": "claude-cli/2.1.354 (external, cli)",
     "anthropic-version": "2023-06-01",
     "x-client-request-id": "<x-client-request-id>",
   },
@@ -2401,7 +2393,7 @@ exports[`Antigravity wire-request golden captures the Gemini-family wire envelop
     "enabledCreditTypes": [
       "GOOGLE_ONE_AI",
     ],
-    "model": "gemini-3.8-flash-medium",
+    "model": "gemini-4-hydrogen-medium",
     "project": "project-fixture",
     "request": {
       "contents": [
@@ -2455,22 +2447,22 @@ exports[`Antigravity wire-request golden captures the Gemini-family wire envelop
         "maxOutputTokens": 65536,
         "thinkingConfig": {
           "includeThoughts": true,
-          "thinkingBudget": 4000,
+          "thinkingLevel": "MEDIUM",
         },
       },
       "labels": {
-        "cascade_id": "f7800240-06c9-5354-bd61-8c630a93154f",
-        "last_execution_id": "98a82813-fdd3-54b6-bb16-13521d3f9680",
+        "cascade_id": "f7800240-06c9-4354-bd61-8c630a93154f",
+        "last_execution_id": "98a82813-fdd3-44b6-bb16-13521d3f9680",
         "last_step_index": "3",
-        "model_enum": "MODEL_PLACEHOLDER_M319",
-        "request_id": "3dc3323c-b36b-54b9-b7c6-9879603a57a6-1",
-        "root_cascade_id": "f7800240-06c9-5354-bd61-8c630a93154f",
-        "trajectory_id": "3dc3323c-b36b-54b9-b7c6-9879603a57a6",
+        "model_enum": "MODEL_PLACEHOLDER_M526",
+        "request_id": "3dc3323c-b36b-44b9-b7c6-9879603a57a6-1",
+        "root_cascade_id": "f7800240-06c9-4354-bd61-8c630a93154f",
+        "trajectory_id": "3dc3323c-b36b-44b9-b7c6-9879603a57a6",
         "used_claude": "false",
         "used_claude_conservative": "false",
         "used_non_gemini_model": "false",
       },
-      "sessionId": "-3750763034362895579",
+      "sessionId": "-3159128321908184154",
       "systemInstruction": {
         "parts": [
           {
@@ -2488,32 +2480,28 @@ exports[`Antigravity wire-request golden captures the Gemini-family wire envelop
               "parameters": {
                 "properties": {
                   "command": {
-                    "type": "string",
+                    "type": "STRING",
                   },
                 },
                 "required": [
                   "command",
                 ],
-                "type": "object",
+                "type": "OBJECT",
               },
             },
-          ],
-        },
-        {
-          "functionDeclarations": [
             {
               "description": "Read a file.",
               "name": "Read",
               "parameters": {
                 "properties": {
                   "file_path": {
-                    "type": "string",
+                    "type": "STRING",
                   },
                 },
                 "required": [
                   "file_path",
                 ],
-                "type": "object",
+                "type": "OBJECT",
               },
             },
           ],
@@ -2524,13 +2512,13 @@ exports[`Antigravity wire-request golden captures the Gemini-family wire envelop
     "requestType": "agent",
     "userAgent": "antigravity",
   },
-  "bodyHash": "7877a8ea759545034500918d1110e1ab2042aa60295c8acf3fb40c105b7670af",
+  "bodyHash": "69a13b5a003e0c3e0ee690395d4a3ae81579b301d30b0801ab74eda571d16180",
   "headers": {
     "Accept-Encoding": "gzip",
     "Authorization": "<authorization>",
     "Content-Type": "application/json",
     "Transfer-Encoding": "chunked",
-    "User-Agent": "antigravity/cli/1.3.4 (aidev_client; os_type=<os>; arch=<arch>; cl=998275202; auth_method=consumer)",
+    "User-Agent": "antigravity/cli/1.5.14 (aidev_client; os_type=<os>; arch=<arch>; cl=1026970498; auth_method=consumer)",
   },
   "url": "https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse",
 }
@@ -2542,7 +2530,7 @@ exports[`Antigravity wire-request golden suppresses thinking summaries for a for
     "enabledCreditTypes": [
       "GOOGLE_ONE_AI",
     ],
-    "model": "gemini-3.8-flash-medium",
+    "model": "gemini-4-hydrogen-medium",
     "project": "project-fixture",
     "request": {
       "contents": [
@@ -2596,22 +2584,22 @@ exports[`Antigravity wire-request golden suppresses thinking summaries for a for
         "maxOutputTokens": 65536,
         "thinkingConfig": {
           "includeThoughts": false,
-          "thinkingBudget": 4000,
+          "thinkingLevel": "MEDIUM",
         },
       },
       "labels": {
-        "cascade_id": "839cc27d-41a7-58f7-8cad-c2897da1b6f0",
-        "last_execution_id": "3b8316a7-d243-5930-9872-17c82173af16",
+        "cascade_id": "839cc27d-41a7-48f7-8cad-c2897da1b6f0",
+        "last_execution_id": "3b8316a7-d243-4930-9872-17c82173af16",
         "last_step_index": "3",
-        "model_enum": "MODEL_PLACEHOLDER_M319",
-        "request_id": "7fd259ab-a884-52a2-8d24-16c77b9e34ca-1",
-        "root_cascade_id": "f7800240-06c9-5354-bd61-8c630a93154f",
-        "trajectory_id": "7fd259ab-a884-52a2-8d24-16c77b9e34ca",
+        "model_enum": "MODEL_PLACEHOLDER_M526",
+        "request_id": "7fd259ab-a884-42a2-8d24-16c77b9e34ca-1",
+        "root_cascade_id": "f7800240-06c9-4354-bd61-8c630a93154f",
+        "trajectory_id": "7fd259ab-a884-42a2-8d24-16c77b9e34ca",
         "used_claude": "false",
         "used_claude_conservative": "false",
         "used_non_gemini_model": "false",
       },
-      "sessionId": "-3750763034362895579",
+      "sessionId": "-5340138015039265251",
       "systemInstruction": {
         "parts": [
           {
@@ -2629,32 +2617,28 @@ exports[`Antigravity wire-request golden suppresses thinking summaries for a for
               "parameters": {
                 "properties": {
                   "command": {
-                    "type": "string",
+                    "type": "STRING",
                   },
                 },
                 "required": [
                   "command",
                 ],
-                "type": "object",
+                "type": "OBJECT",
               },
             },
-          ],
-        },
-        {
-          "functionDeclarations": [
             {
               "description": "Read a file.",
               "name": "Read",
               "parameters": {
                 "properties": {
                   "file_path": {
-                    "type": "string",
+                    "type": "STRING",
                   },
                 },
                 "required": [
                   "file_path",
                 ],
-                "type": "object",
+                "type": "OBJECT",
               },
             },
           ],
@@ -2665,13 +2649,13 @@ exports[`Antigravity wire-request golden suppresses thinking summaries for a for
     "requestType": "agent",
     "userAgent": "antigravity",
   },
-  "bodyHash": "0bd227506e91ed4de306495e18ba68a9563a42d90b15032583145f0205a972e4",
+  "bodyHash": "bf6544be6c48c45b150007f7073ef686fd86471fa2f104bc1d9aa327adf9d734",
   "headers": {
     "Accept-Encoding": "gzip",
     "Authorization": "<authorization>",
     "Content-Type": "application/json",
     "Transfer-Encoding": "chunked",
-    "User-Agent": "antigravity/cli/1.3.4 (aidev_client; os_type=<os>; arch=<arch>; cl=998275202; auth_method=consumer)",
+    "User-Agent": "antigravity/cli/1.5.14 (aidev_client; os_type=<os>; arch=<arch>; cl=1026970498; auth_method=consumer)",
   },
   "url": "https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse",
 }

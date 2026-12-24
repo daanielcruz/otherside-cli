@@ -1,42 +1,49 @@
 import { join } from "node:path";
-import { getPermissionResolver } from "@/engine/agents/agent-context.ts";
+import { getPermissionResolver, type PermissionResolver } from "@/engine/agents/agent-context.ts";
+import { startCommandFork } from "@/engine/background/subagents/command-fork.ts";
+import {
+  skillForkBusyResult,
+  skillForkLaunchResult,
+} from "@/engine/background/subagents/command-fork-launch.ts";
 import { dispatchSkillFork } from "@/engine/background/subagents/dispatcher.ts";
-import { recordPluginUse } from "@/engine/plugins/usage.ts";
+import { isRootAgentRun } from "@/engine/background/subagents/fork/spawn-depth.ts";
+import { recordPluginPartUse } from "@/engine/plugins/usage.ts";
+import { commandInvocationHeader } from "@/engine/session/command-invocation.ts";
 import { modelMayInvokeSkill } from "@/engine/skills/overrides.ts";
 import {
   availableNames,
   get as getSkill,
+  hasRequiredTool,
   promptBody,
+  promptSegments,
   type Skill as SkillDefinition,
 } from "@/engine/skills/registry.ts";
 import { recordSkillUse } from "@/engine/skills/usage.ts";
 import type { ToolHandler } from "@/engine/tools/contract.ts";
+import { SkillSchema } from "@/engine/tools/dynamic/Skill.ts";
 import {
   MEMORY_CONSOLIDATION_RULE,
   MEMORY_DATES_RULE,
   MEMORY_FRONTMATTER_TEMPLATE,
 } from "@/harness/core/memory-guidance/format.ts";
-import SkillSchema from "@/harness/tools/Skill/tool.json" with { type: "json" };
+import { isAgentAutoBackgroundEnabled } from "@/kernel/config/agent-auto-background.ts";
 import { ephemeralAwareProjectPath } from "@/kernel/std/fs/paths.ts";
-import { expandShellPrefix, hasShellPrefix } from "@/kernel/std/proc/shell-prefix.ts";
+import {
+  hasShellPrefix,
+  type PromptSegment,
+  runShellCommands,
+} from "@/kernel/std/proc/shell-prefix.ts";
 import type { ToolCall, ToolResult } from "@/kernel/std/types/message.ts";
 import type { RequestContext } from "@/kernel/std/types/request.ts";
+import { getActiveRewindTurn } from "@/kernel/storage/file-history.ts";
 
 interface SkillInput {
   skill?: unknown;
   args?: unknown;
 }
 
-export function getSkillToolDescription(opts: { lean?: boolean } = {}): string {
-  return opts.lean ? SkillSchema.description.lean : SkillSchema.description.full;
-}
-
 export const Skill: ToolHandler = {
-  schema: {
-    name: SkillSchema.name,
-    description: getSkillToolDescription({ lean: true }),
-    inputSchema: SkillSchema.inputSchema,
-  },
+  schema: SkillSchema,
   // A skill hands the model instructions, so it runs without a prompt. One whose body
   // runs shell commands as it expands asks first: nothing else checks those commands.
   isPermissionFree(input: unknown): boolean {
@@ -58,8 +65,8 @@ export const Skill: ToolHandler = {
       };
     }
     const skill = getSkill(name);
-    if (!skill) {
-      const available = availableNames();
+    if (!skill || !hasRequiredTool(skill, ctx.declaredToolNames)) {
+      const available = availableNames(ctx.declaredToolNames);
       return {
         tool_use_id: call.id,
         content: `unknown skill: ${name}\n\nAvailable: ${available.join(", ") || "(none registered)"}`,
@@ -74,12 +81,10 @@ export const Skill: ToolHandler = {
       };
     }
     recordSkillUse(skill.name);
-    if (skill.source === "plugin")
-      recordPluginUse(skill.name.slice(0, skill.name.lastIndexOf(":")));
+    if (skill.source === "plugin") recordPluginPartUse(skill.name);
 
     const userArgs = typeof args.args === "string" ? args.args : "";
-    const rendered = skillInstructions(skill, userArgs);
-    const body = await expandShellPrefix(rendered);
+    const body = await runShellCommands(renderSegments(promptSegments(skill, userArgs, ctx)));
 
     if (skill.context === "fork") {
       const permissionResolver = getPermissionResolver();
@@ -90,11 +95,18 @@ export const Skill: ToolHandler = {
           is_error: true,
         };
       }
+      // The same switch that keeps Agent calls in the foreground keeps a forked
+      // skill there too; a nested agent cannot fork, and the dispatch says so.
+      if (isAgentAutoBackgroundEnabled() && isRootAgentRun(ctx)) {
+        return launchSkillInBackground(call.id, skill, userArgs, body, ctx, permissionResolver);
+      }
       const result = await dispatchSkillFork({
         ctx,
         name: skill.name,
         body,
-        prompt: userArgs.length > 0 ? userArgs : `Run the ${skill.name} skill.`,
+        args: userArgs,
+        forkStart: skill.forkStart,
+        conversation: ctx.parentMessages,
         permissionResolver,
       });
       const summary = renderSkillSummaryReminder(skill.name, result.output);
@@ -105,14 +117,65 @@ export const Skill: ToolHandler = {
       };
     }
 
-    const header = `<command-name>${skill.name}</command-name>`;
-    const argsBlock = userArgs.length > 0 ? `<command-args>${userArgs}</command-args>\n` : "";
     return {
       tool_use_id: call.id,
-      content: `${header}\n${argsBlock}${body}`,
+      content: `${commandInvocationHeader({ name: skill.name, args: userArgs })}${body}`,
     };
   },
 };
+
+/**
+ * The skill runs as a background agent labelled with its name, through the same
+ * launch a user's slash command takes, and the call returns at once with its
+ * agent id; the outcome arrives later as the agent's task notification.
+ */
+function launchSkillInBackground(
+  callId: string,
+  skill: SkillDefinition,
+  args: string,
+  body: string,
+  ctx: RequestContext,
+  permissionResolver: PermissionResolver,
+): ToolResult {
+  const started = startCommandFork({
+    commandName: skill.name,
+    args,
+    body,
+    forkStart: skill.forkStart,
+    // The run outlives this call, so it takes the conversation as it stands now.
+    conversation: [...(ctx.parentMessages ?? [])],
+    ctx: detachedSkillContext(ctx),
+    permissionResolver,
+    callId,
+  });
+  if (!started.started) {
+    return { tool_use_id: callId, content: skillForkBusyResult(started.running), is_error: true };
+  }
+  return { tool_use_id: callId, content: skillForkLaunchResult(started.launch) };
+}
+
+/**
+ * The run outlives this call, so it keeps the session's settings but none of the
+ * call's own plumbing: its stop signal, its event stream, its task row, its read
+ * budget. Its file changes stay with the turn that ran the skill.
+ */
+function detachedSkillContext(ctx: RequestContext): RequestContext {
+  const {
+    abortSignal: _abortSignal,
+    eventSink: _eventSink,
+    progressSink: _progressSink,
+    backgroundController: _backgroundController,
+    bgTaskId: _bgTaskId,
+    childTaskIdMap: _childTaskIdMap,
+    parentMessages: _parentMessages,
+    contextRoom: _contextRoom,
+    declaredToolNames: _declaredToolNames,
+    responseRequestId: _responseRequestId,
+    ...session
+  } = ctx;
+  const rewindTurnId = ctx.rewindTurnId ?? getActiveRewindTurn(ctx.sessionId);
+  return { ...session, ...(rewindTurnId !== undefined ? { rewindTurnId } : {}) };
+}
 
 export function renderSkillSummaryReminder(skillName: string, output: string): string {
   const reportMatch = output.match(/Report:\s*(\/[^\s\n)]+)/);
@@ -129,17 +192,33 @@ export function skillInstructions(skill: SkillDefinition, args: string): string 
 }
 
 export function renderSkillBody(body: string): string {
+  return skillBodyRenderer()(body);
+}
+
+/** Every segment rendered with the same paths and timestamp, as one body would be. */
+function renderSegments(segments: readonly PromptSegment[]): PromptSegment[] {
+  const render = skillBodyRenderer();
+  return segments.map((segment) =>
+    segment.kind === "text"
+      ? { kind: "text", text: render(segment.text) }
+      : { ...segment, command: render(segment.command) },
+  );
+}
+
+function skillBodyRenderer(): (body: string) => string {
   const project = ephemeralAwareProjectPath(process.cwd());
   const memoryDir = join(project, "memory");
   const transcriptDir = project;
   const reportsDir = join(project, "reports");
   const timestamp = new Date().toISOString().replace(/[:.]/g, "-");
-  return body
-    .replaceAll("{{MEMORY_ROOT}}", memoryDir)
-    .replaceAll("{{TRANSCRIPT_DIR}}", transcriptDir)
-    .replaceAll("{{REPORTS_DIR}}", reportsDir)
-    .replaceAll("{{REPORT_TIMESTAMP}}", timestamp)
-    .replaceAll("{{MEMORY_FORMAT}}", MEMORY_FRONTMATTER_TEMPLATE)
-    .replaceAll("{{MEMORY_DATES_RULE}}", MEMORY_DATES_RULE)
-    .replaceAll("{{MEMORY_CONSOLIDATION_RULE}}", MEMORY_CONSOLIDATION_RULE);
+  return (body) => {
+    return body
+      .replaceAll("{{MEMORY_ROOT}}", memoryDir)
+      .replaceAll("{{TRANSCRIPT_DIR}}", transcriptDir)
+      .replaceAll("{{REPORTS_DIR}}", reportsDir)
+      .replaceAll("{{REPORT_TIMESTAMP}}", timestamp)
+      .replaceAll("{{MEMORY_FORMAT}}", MEMORY_FRONTMATTER_TEMPLATE)
+      .replaceAll("{{MEMORY_DATES_RULE}}", MEMORY_DATES_RULE)
+      .replaceAll("{{MEMORY_CONSOLIDATION_RULE}}", MEMORY_CONSOLIDATION_RULE);
+  };
 }

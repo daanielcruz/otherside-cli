@@ -1,10 +1,10 @@
-import { computeRowBudgetWindow, terminalRowBudget } from "@/kernel/std/list-window.ts";
 import { renderTextWithStyles } from "@/terminal-runtime/text/color-codes.js";
-import { hintLines, type PanelHint } from "@/ui/chrome/panel-hints.ts";
+import { hintFor, hintLines, type PanelHint } from "@/ui/chrome/panel-hints.ts";
 import {
   type FooterPanelSpec,
   footerPanelBodyBudget,
   renderFooterPanel,
+  windowedListBody,
 } from "@/ui/chrome/string-view-panel.ts";
 import type { ResumeMode } from "@/ui/panels/resume/controller.ts";
 import {
@@ -14,6 +14,7 @@ import {
   type SessionEntry,
 } from "@/ui/panels/resume/entries.ts";
 import {
+  type ArchivedView,
   basenameOfCwd,
   listHints,
   RENAME_HINTS,
@@ -32,8 +33,11 @@ export interface ResumeListInput {
   query: string;
   mode: ResumeMode;
   rename: { id: string; value: string } | null;
+  /** The question the user answers before a copy or a delete goes ahead. */
+  confirm: ResumeConfirmPrompt | null;
   showAllProjects: boolean;
   branchFilterEnabled: boolean;
+  archived: ArchivedView;
   loading: boolean;
   resumeError: string | null;
   /** Where the window started last paint, so the anchor scroll stays stable. */
@@ -41,6 +45,12 @@ export interface ResumeListInput {
   /** The page size the last paint resolved; an empty list leaves it untouched. */
   previousVisibleCount: number;
   terminalRows: number;
+}
+
+export interface ResumeConfirmPrompt {
+  question: string;
+  /** What Enter does, as a hint label. */
+  action: string;
 }
 
 /** The window this paint settled on — the key layer pages by what was drawn. */
@@ -66,23 +76,19 @@ export function renderResumeList(input: ResumeListInput, width: number): ResumeL
     maxRows: terminalRows,
     body: [],
   };
-  if (input.resumeError !== null) spec.subtitle = input.resumeError;
+  const subtitle = input.confirm?.question ?? input.resumeError;
+  if (subtitle !== null) spec.subtitle = subtitle;
 
-  const body: string[] = [];
+  const headerRows: string[] = [];
   const filterLabels = input.showAllProjects ? [] : [basenameOfCwd(process.cwd())];
   if (input.branchFilterEnabled && branch !== null) filterLabels.push(branch);
   const filters = filterLabels.filter((label): label is string => label !== null);
   if (filters.length > 0) {
-    body.push("  " + renderTextWithStyles(filters.join(" · "), { color: Color.muted }));
+    headerRows.push("  " + renderTextWithStyles(filters.join(" · "), { color: Color.muted }));
   }
-  body.push("");
+  headerRows.push("");
 
-  const hints =
-    input.mode === "rename"
-      ? RENAME_HINTS
-      : input.mode === "search"
-        ? SEARCH_HINTS
-        : listHints(branch, input.branchFilterEnabled, input.showAllProjects, sessions.length > 0);
+  const hints = modeHints(input, branch);
   // The blank separates the hints from the list's overflow marker; it rides in
   // hintRows so the window budget reserves it.
   const hintRows = ["", ...mutedHintLines(hints, width)];
@@ -90,6 +96,13 @@ export function renderResumeList(input: ResumeListInput, width: number): ResumeL
   let listStart = input.previousStart;
   let visibleSessionCount = input.previousVisibleCount;
 
+  const bodyBudget = footerPanelBodyBudget(spec, terminalRows, width);
+  // Shed folder heading and spacers before squeezing out the selected session.
+  const body: string[] =
+    sessions.length === 0 || bodyBudget - headerRows.length >= ROWS_PER_SESSION
+      ? [...headerRows]
+      : [];
+  const usedHints = bodyBudget - body.length - hintRows.length >= ROWS_PER_SESSION ? hintRows : [];
   if (sessions.length === 0) {
     const emptyLabel =
       input.query.length > 0
@@ -99,56 +112,63 @@ export function renderResumeList(input: ResumeListInput, width: number): ResumeL
           : "No conversations found in this project.";
     body.push(renderTextWithStyles(emptyLabel, { color: Color.muted }));
   } else {
-    // Rows the window may spend: the body budget of this frame, minus the body
-    // rows already claimed above and by the hints, compact-capped.
-    const chromeAndShellRows = terminalRows - footerPanelBodyBudget(spec, terminalRows, width);
-    const window = computeRowBudgetWindow({
+    const listBudget = Math.min(
+      SESSION_LIST_CAP,
+      Math.max(1, bodyBudget - body.length - usedHints.length),
+    );
+    const rowsPerItem = listBudget < ROWS_PER_SESSION ? 1 : ROWS_PER_SESSION;
+    const windowed = windowedListBody({
+      items: sessions,
       cursor,
-      itemRows: sessions.map(() => ROWS_PER_SESSION),
-      budgetRows: terminalRowBudget({
-        terminalRows,
-        reservedRows: chromeAndShellRows + body.length + hintRows.length,
-        floorRows: ROWS_PER_SESSION,
-        capRows: SESSION_LIST_CAP,
-      }),
+      budgetRows: listBudget,
       previousStart: input.previousStart,
+      listFocused: input.mode !== "search",
+      maxWidth: width - 4,
+      renderItem: (session, _index, selected) => {
+        const renaming =
+          input.rename?.id === session.id && input.mode === "rename" ? input.rename.value : null;
+        const baseLabel = labelFor(session);
+        const label =
+          renaming === null ? baseLabel : `${renaming.length > 0 ? renaming : baseLabel}▏`;
+        const meta = metaTextFor(session);
+        const project =
+          input.showAllProjects && session.phase === "enriched" && session.cwd !== null
+            ? ` · ${session.cwd}`
+            : "";
+        return renderResumeRowLines(
+          {
+            label,
+            description: meta + project,
+            selected,
+            rows: rowsPerItem,
+            labelBold: false,
+          },
+          width,
+        );
+      },
     });
-    listStart = window.from;
-    visibleSessionCount = Math.max(1, window.to - window.from);
-    if (window.markerAbove !== undefined) {
-      body.push(renderTextWithStyles(window.markerAbove, { color: Color.muted }));
-    }
-    for (let index = window.from; index < window.to; index += 1) {
-      const session = sessions[index]!;
-      // The selection pointer belongs to the focused list; search owns focus.
-      const selected = index === cursor && input.mode !== "search";
-      const renaming =
-        input.rename?.id === session.id && input.mode === "rename" ? input.rename.value : null;
-      const baseLabel = labelFor(session);
-      const label =
-        renaming === null ? baseLabel : `${renaming.length > 0 ? renaming : baseLabel}▏`;
-      const meta = metaTextFor(session);
-      const project =
-        input.showAllProjects && session.phase === "enriched" && session.cwd !== null
-          ? ` · ${session.cwd}`
-          : "";
-      const row = {
-        label,
-        description: meta + project,
-        selected,
-        rows: ROWS_PER_SESSION,
-        labelBold: false,
-      };
-      body.push(...renderResumeRowLines(row, width));
-    }
-    if (window.markerBelow !== undefined) {
-      body.push(renderTextWithStyles(window.markerBelow, { color: Color.muted }));
-    }
+    listStart = windowed.from;
+    visibleSessionCount = Math.max(1, windowed.to - windowed.from);
+    body.push(...windowed.lines);
   }
 
-  body.push(...hintRows);
+  body.push(...usedHints);
   spec.body = body;
   return { rows: renderFooterPanel(spec, width), listStart, visibleSessionCount };
+}
+
+function modeHints(input: ResumeListInput, branch: string | null): readonly PanelHint[] {
+  if (input.mode === "rename") return RENAME_HINTS;
+  if (input.mode === "search") return SEARCH_HINTS;
+  if (input.mode === "confirm" && input.confirm !== null)
+    return [{ keys: ["Enter"], label: input.confirm.action }, hintFor("cancel")];
+  return listHints({
+    branch,
+    branchFilterEnabled: input.branchFilterEnabled,
+    showAllProjects: input.showAllProjects,
+    hasSelection: input.sessions.length > 0,
+    archived: input.archived,
+  });
 }
 
 /** Hint lines wrapped to the panel content width, rendered muted for the body. */

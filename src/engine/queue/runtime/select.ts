@@ -1,5 +1,5 @@
 import { recordCodexRawReplayDiagnostic } from "@/devtools/codex-raw-stream.ts";
-import { auxiliaryModelFor } from "@/engine/model/tier/tiers.ts";
+import { shortTextRoute } from "@/engine/model/facts/cheapest-strongest.ts";
 import {
   KEPT_THINKING_HEADROOM_TOKENS,
   requestNoThinking,
@@ -129,10 +129,9 @@ async function runSelectionQuery(
     sessionId: ctx.sessionId,
   });
   try {
-    const auxModel = auxiliaryModelFor(ctx.provider);
     const selectCtx: RequestContext = {
       ...ctx,
-      model: auxModel === "inherit" ? ctx.model : auxModel,
+      ...shortTextRoute(ctx),
       agentic: false,
       effort: null,
       disableThinking: true,
@@ -151,7 +150,7 @@ async function runSelectionQuery(
       ...conversation.messages,
       { role: "user", content: [{ type: "text", text: userText }] },
     ];
-    const composed = provider.composeMessages(harness, sanitizeMessages(messages));
+    const composed = provider.composeMessages(harness, sanitizeMessages(messages), selectCtx);
     const body = clampSelectionRequest(provider.translateRequest(selectCtx, composed, []));
     recordCodexRawReplayDiagnostic({
       event: "memory_select_request",

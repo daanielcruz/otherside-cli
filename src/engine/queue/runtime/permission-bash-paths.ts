@@ -1,6 +1,6 @@
 import { realpathSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, isAbsolute, resolve } from "node:path";
+import { dirname, isAbsolute, posix, resolve } from "node:path";
 import { isReadOnlyBashCommand } from "@/engine/tools/_infra/command-analysis/read-only.ts";
 import {
   containsUnsafeRedirect,
@@ -9,10 +9,10 @@ import {
   tokenizeRespectingQuotes,
 } from "@/kernel/permissions/bash-matcher.ts";
 import { isSensitiveFilePath, splitBashSubcommands } from "@/kernel/permissions/sensitive-paths.ts";
-import { startsWithDir } from "@/kernel/std/fs/paths.ts";
+import { directoryForPath, startsWithDir } from "@/kernel/std/fs/paths.ts";
+import { pathFromShell } from "@/kernel/std/fs/shell-path.ts";
 import {
   absoluteFilePath,
-  directoryForPath,
   expandHome,
   filePathRepresentations,
   pathWithinWorkspace,
@@ -21,16 +21,17 @@ import {
 type BashWriteCommand = "mkdir" | "touch" | "rm" | "rmdir" | "mv" | "cp" | "sed";
 
 type BashReadCommand =
+  | "base64"
   | "cat"
   | "column"
   | "comm"
   | "cmp"
   | "cut"
-  | "df"
   | "diff"
-  | "du"
+  | "expand"
   | "file"
   | "find"
+  | "fmt"
   | "fold"
   | "grep"
   | "egrep"
@@ -55,8 +56,8 @@ type BashReadCommand =
   | "strings"
   | "tac"
   | "tail"
-  | "tree"
   | "tr"
+  | "tsort"
   | "unexpand"
   | "uniq"
   | "wc";
@@ -72,16 +73,17 @@ const BASH_WRITE_COMMANDS = new Set<BashWriteCommand>([
 ]);
 
 const BASH_READ_COMMANDS = new Set<BashReadCommand>([
+  "base64",
   "cat",
   "column",
   "comm",
   "cmp",
   "cut",
-  "df",
   "diff",
-  "du",
+  "expand",
   "file",
   "find",
+  "fmt",
   "fold",
   "grep",
   "egrep",
@@ -106,8 +108,8 @@ const BASH_READ_COMMANDS = new Set<BashReadCommand>([
   "strings",
   "tac",
   "tail",
-  "tree",
   "tr",
+  "tsort",
   "unexpand",
   "uniq",
   "wc",
@@ -157,73 +159,190 @@ function sedWritePaths(args: string[]): string[] {
   return paths;
 }
 
-function patternReadPaths(
-  args: string[],
-  flagsWithArgs: ReadonlySet<string>,
+/**
+ * The operands a reader receives: every word from its first one that is no
+ * option on, and everything after `--`.
+ */
+function pathOperands(args: readonly string[]): string[] {
+  const operands: string[] = [];
+  let seenOperand = false;
+  for (let at = 0; at < args.length; at++) {
+    const arg = args[at] ?? "";
+    if (seenOperand) operands.push(arg);
+    else if (arg === "--") return [...operands, ...args.slice(at + 1)];
+    else if (arg === "-" || !arg.startsWith("-")) {
+      operands.push(arg);
+      seenOperand = true;
+    }
+  }
+  return operands;
+}
+
+/** The value glued to a short flag (`-fFILE`) or given as `--flag=VALUE`. */
+function attachedFlagValue(arg: string, flags: readonly string[]): string | undefined {
+  if (!arg.startsWith("-")) return undefined;
+  const equals = arg.indexOf("=");
+  if (equals >= 0) return flags.includes(arg.slice(0, equals)) ? arg.slice(equals + 1) : undefined;
+  const short = flags.find((flag) => flag.length === 2 && arg.startsWith(flag) && arg !== flag);
+  return short === undefined ? undefined : arg.slice(2);
+}
+
+const PATTERN_FLAGS = ["-e", "--regexp", "-f", "--file"];
+const FILE_FLAGS = ["-f", "--file"];
+const LIST_FILE_FLAGS = ["--exclude-from", "--include-from", "--ignore-file"];
+
+/**
+ * What a search reads: the operands after its pattern (none is the pattern when
+ * -e or -f gives it), the pattern and ignore-list files its options name, or
+ * `defaults` when that is nothing.
+ */
+function searchReadPaths(
+  args: readonly string[],
+  valueFlags: ReadonlySet<string>,
   defaults: string[] = [],
 ): string[] {
   const paths: string[] = [];
   let patternFound = false;
   let afterDoubleDash = false;
-  for (let i = 0; i < args.length; i++) {
-    const arg = args[i];
-    if (arg === undefined) continue;
-    if (!afterDoubleDash && arg === "--") {
+  let seenOperand = false;
+  for (let at = 0; at < args.length; at++) {
+    const arg = args[at] ?? "";
+    if (!afterDoubleDash && !seenOperand && arg === "--") {
       afterDoubleDash = true;
       continue;
     }
-    if (!afterDoubleDash && arg.startsWith("-")) {
-      const flag = arg.split("=")[0] ?? arg;
-      if (flag === "-e" || flag === "--regexp" || flag === "-f" || flag === "--file") {
+    if (!afterDoubleDash && !seenOperand && arg !== "-" && arg.startsWith("-")) {
+      const equals = arg.indexOf("=");
+      const flag = equals >= 0 ? arg.slice(0, equals) : arg;
+      if (PATTERN_FLAGS.includes(flag)) {
         patternFound = true;
+        if (FILE_FLAGS.includes(flag)) {
+          const file = equals >= 0 ? arg.slice(equals + 1) : args[at + 1];
+          if (file) paths.push(file);
+        }
       }
-      if (flagsWithArgs.has(flag) && !arg.includes("=")) i++;
+      if (/^-[a-zA-Z]*f$/.test(flag) && flag !== "-f" && equals < 0 && args[at + 1] !== undefined) {
+        patternFound = true;
+        paths.push(args[at + 1] ?? "");
+        at++;
+        continue;
+      }
+      if (LIST_FILE_FLAGS.includes(flag)) {
+        const file = equals >= 0 ? arg.slice(equals + 1) : args[at + 1];
+        if (file) paths.push(file);
+        if (equals < 0) at++;
+        continue;
+      }
+      if (equals < 0) {
+        const file = attachedFlagValue(arg, FILE_FLAGS);
+        if (file !== undefined) {
+          patternFound = true;
+          paths.push(file);
+          continue;
+        }
+        if (arg.length > 2 && arg.startsWith("-e")) {
+          patternFound = true;
+          continue;
+        }
+      }
+      if (valueFlags.has(flag) && equals < 0) at++;
       continue;
     }
-    if (!patternFound) patternFound = true;
-    else paths.push(arg);
+    if (seenOperand && !afterDoubleDash) {
+      const file = attachedFlagValue(arg, FILE_FLAGS);
+      if (file !== undefined) paths.push(file);
+    }
+    seenOperand = true;
+    if (!patternFound) {
+      patternFound = true;
+      continue;
+    }
+    paths.push(arg);
   }
   return paths.length > 0 ? paths : defaults;
 }
 
-function findReadPaths(args: string[]): string[] {
+const GREP_VALUE_FLAGS: ReadonlySet<string> = new Set([
+  "-e",
+  "--regexp",
+  "-f",
+  "--file",
+  "--exclude",
+  "--include",
+  "--exclude-dir",
+  "--include-dir",
+  "-m",
+  "--max-count",
+  "-A",
+  "--after-context",
+  "-B",
+  "--before-context",
+  "-C",
+  "--context",
+]);
+
+const RG_VALUE_FLAGS: ReadonlySet<string> = new Set([
+  "-e",
+  "--regexp",
+  "-f",
+  "--file",
+  "-t",
+  "--type",
+  "-T",
+  "--type-not",
+  "-g",
+  "--glob",
+  "-m",
+  "--max-count",
+  "--max-depth",
+  "-r",
+  "--replace",
+  "-A",
+  "--after-context",
+  "-B",
+  "--before-context",
+  "-C",
+  "--context",
+]);
+
+// A recursive grep with no operand searches here.
+function grepReadPaths(args: readonly string[]): string[] {
+  const paths = searchReadPaths(args, GREP_VALUE_FLAGS);
+  const recursive = args.some((arg) => arg === "-r" || arg === "-R" || arg === "--recursive");
+  return paths.length === 0 && recursive ? ["."] : paths;
+}
+
+const FIND_PATH_TESTS: ReadonlySet<string> = new Set([
+  "-newer",
+  "-anewer",
+  "-cnewer",
+  "-mnewer",
+  "-samefile",
+  "-path",
+  "-wholename",
+  "-ilname",
+  "-lname",
+  "-ipath",
+  "-iwholename",
+]);
+
+// Starting points come before the first option other than -H, -L and -P.
+function findReadPaths(args: readonly string[]): string[] {
   const paths: string[] = [];
-  const pathFlags = new Set([
-    "-newer",
-    "-anewer",
-    "-cnewer",
-    "-mnewer",
-    "-samefile",
-    "-path",
-    "-wholename",
-    "-ilname",
-    "-lname",
-    "-ipath",
-    "-iwholename",
-  ]);
-  const newerPattern = /^-newer[acmBt][acmtB]$/;
   let foundNonGlobalFlag = false;
-  let afterDoubleDash = false;
-  for (let i = 0; i < args.length; i++) {
-    const arg = args[i];
-    if (!arg) continue;
-    if (afterDoubleDash) {
-      paths.push(arg);
-      continue;
-    }
+  for (let at = 0; at < args.length; at++) {
+    const arg = args[at] ?? "";
     if (arg === "--") {
-      afterDoubleDash = true;
-      continue;
+      paths.push(...args.slice(at + 1));
+      break;
     }
     if (arg.startsWith("-")) {
       if (arg === "-H" || arg === "-L" || arg === "-P") continue;
       foundNonGlobalFlag = true;
-      if (pathFlags.has(arg) || newerPattern.test(arg)) {
-        const path = args[i + 1];
-        if (path) {
-          paths.push(path);
-          i++;
-        }
+      const path = args[at + 1];
+      if ((FIND_PATH_TESTS.has(arg) || /^-newer[acmBt][acmtB]$/.test(arg)) && path) {
+        paths.push(path);
+        at++;
       }
       continue;
     }
@@ -232,31 +351,91 @@ function findReadPaths(args: string[]): string[] {
   return paths.length > 0 ? paths : ["."];
 }
 
+const GIT_GREP_VALUE_FLAGS: ReadonlySet<string> = new Set([
+  "-e",
+  "--regexp",
+  "-f",
+  "--file",
+  "-A",
+  "--after-context",
+  "-B",
+  "--before-context",
+  "-C",
+  "--context",
+  "-m",
+  "--max-count",
+  "--max-depth",
+  "--threads",
+]);
+
+// What git grep searches, here by default, and what git diff compares: every
+// word after the subcommand that is no option.
+function gitReadPaths(args: readonly string[]): string[] {
+  const [subcommand, ...rest] = args;
+  if (subcommand === "grep") return searchReadPaths(rest, GIT_GREP_VALUE_FLAGS, ["."]);
+  if (subcommand !== "diff") return [];
+  const end = rest.indexOf("--");
+  return rest.filter((arg, at) => (end >= 0 && at > end) || arg === "-" || !arg.startsWith("-"));
+}
+
 function trReadPaths(args: string[]): string[] {
   const hasDelete = args.some(
     (arg) => arg === "-d" || arg === "--delete" || (arg.startsWith("-") && arg.includes("d")),
   );
-  return positionalArgs(args).slice(hasDelete ? 1 : 2);
+  return pathOperands(args).slice(hasDelete ? 1 : 2);
 }
 
-function jqReadPaths(args: string[]): string[] {
-  const flagsWithArgs = new Set([
-    "-e",
-    "--expression",
-    "-f",
-    "--from-file",
-    "--arg",
-    "--argjson",
-    "--slurpfile",
-    "--rawfile",
-    "--args",
-    "--jsonargs",
-    "-L",
-    "--library-path",
-    "--indent",
-    "--tab",
-  ]);
-  return patternReadPaths(args, flagsWithArgs);
+const JQ_VALUE_FLAGS: ReadonlySet<string> = new Set([
+  "-e",
+  "--expression",
+  "--arg",
+  "--argjson",
+  "--args",
+  "--jsonargs",
+  "-L",
+  "--library-path",
+  "--indent",
+  "--tab",
+]);
+
+// jq's first operand is the filter; files come after it, or are named by -f,
+// --slurpfile and --rawfile.
+function jqReadPaths(args: readonly string[]): string[] {
+  const paths: string[] = [];
+  let filterFound = false;
+  let afterDoubleDash = false;
+  for (let at = 0; at < args.length; at++) {
+    const arg = args[at] ?? "";
+    if (!afterDoubleDash && arg === "--") {
+      afterDoubleDash = true;
+      continue;
+    }
+    if (!afterDoubleDash && arg.startsWith("-")) {
+      const equals = arg.indexOf("=");
+      const flag = equals >= 0 ? arg.slice(0, equals) : arg;
+      if (flag === "-e" || flag === "--expression") filterFound = true;
+      if (flag === "-f" || flag === "--from-file") {
+        filterFound = true;
+        const file = equals >= 0 ? arg.slice(equals + 1) : args[++at];
+        if (file !== undefined) paths.push(file);
+        continue;
+      }
+      if (flag === "--slurpfile" || flag === "--rawfile") {
+        const file = args[at + 2];
+        if (file !== undefined) paths.push(file);
+        at += 2;
+        continue;
+      }
+      if (JQ_VALUE_FLAGS.has(flag) && equals < 0) at++;
+      continue;
+    }
+    if (!filterFound) {
+      filterFound = true;
+      continue;
+    }
+    paths.push(arg);
+  }
+  return paths;
 }
 
 function bashReadPaths(segment: string): string[] | null {
@@ -271,70 +450,23 @@ function bashReadPaths(segment: string): string[] | null {
     case "grep":
     case "egrep":
     case "fgrep":
-      return patternReadPaths(
-        args,
-        new Set([
-          "-e",
-          "--regexp",
-          "-f",
-          "--file",
-          "--exclude",
-          "--include",
-          "--exclude-dir",
-          "--include-dir",
-          "-m",
-          "--max-count",
-          "-A",
-          "--after-context",
-          "-B",
-          "--before-context",
-          "-C",
-          "--context",
-        ]),
-        args.some((arg) => arg === "-r" || arg === "-R" || arg === "--recursive") ? ["."] : [],
-      );
+      return grepReadPaths(args);
     case "rg":
-      return patternReadPaths(
-        args,
-        new Set([
-          "-e",
-          "--regexp",
-          "-f",
-          "--file",
-          "-t",
-          "--type",
-          "-T",
-          "--type-not",
-          "-g",
-          "--glob",
-          "-m",
-          "--max-count",
-          "--max-depth",
-          "-r",
-          "--replace",
-          "-A",
-          "--after-context",
-          "-B",
-          "--before-context",
-          "-C",
-          "--context",
-        ]),
-        ["."],
-      );
+      return searchReadPaths(args, RG_VALUE_FLAGS, ["."]);
     case "sed":
       return sedWritePaths(args);
     case "git":
-      return args[0] === "diff" && args.includes("--no-index")
-        ? positionalArgs(args.slice(1)).slice(0, 2)
-        : [];
+      return gitReadPaths(args);
     case "tr":
       return trReadPaths(args);
     case "jq":
       return jqReadPaths(args);
-    case "ls":
-      return positionalArgs(args).length > 0 ? positionalArgs(args) : ["."];
+    case "ls": {
+      const operands = pathOperands(args);
+      return operands.length > 0 ? operands : ["."];
+    }
     default:
-      return positionalArgs(args);
+      return pathOperands(args);
   }
 }
 
@@ -386,6 +518,58 @@ export function bashWritePaths(segment: string): BashWritePaths | null {
   };
 }
 
+const CREATING_WRITE_COMMANDS: ReadonlySet<string> = new Set(["mkdir", "touch", "cp", "mv"]);
+const GIT_OWN_PATH = /^(?:head\/?|(?:objects|refs|hooks)(?:\/.*)?)$/;
+const REDIRECT_TARGET = /(?:&>>?|\d*>>?\|?)\s*("[^"]*"|'[^']*'|[^\s;&|<>()]+)/g;
+
+// Folded the way a case-insensitive file system matches names.
+function isGitOwnPath(path: string): boolean {
+  const folded = posix
+    .normalize(path.replace(/\/+/g, "/"))
+    .replace(/^\.?\//, "")
+    .toLowerCase()
+    .replace(/\u0131/g, "i")
+    .replace(/\u017f/g, "s");
+  return GIT_OWN_PATH.test(folded);
+}
+
+function isCurrentOrParentDirectory(path: string): boolean {
+  return path === "" || path === "." || path === "./" || /^(?:\.\.\/)*\.\.\/?$/.test(path);
+}
+
+function leafName(path: string): string {
+  return path.replace(/\/+$/, "").split("/").pop() ?? "";
+}
+
+// `cp`/`mv` write their destination, and into `.` or a parent each source
+// under its own name; an option may name the destination elsewhere.
+function createdGitOwnPath(segment: string): boolean {
+  const command = unwrapBashPathWrappers(tokenizeRespectingQuotes(segment.trim()))?.[0] ?? "";
+  if (!CREATING_WRITE_COMMANDS.has(command)) return false;
+  const written = bashWritePaths(segment);
+  const paths = written?.paths ?? [];
+  if (command !== "cp" && command !== "mv") return paths.some(isGitOwnPath);
+  if (written?.hasUnsupportedFlags) {
+    return paths.some((path) => isGitOwnPath(path) || isGitOwnPath(leafName(path)));
+  }
+  const destination = paths.at(-1);
+  if (destination === undefined) return false;
+  if (isGitOwnPath(destination)) return true;
+  if (!isCurrentOrParentDirectory(destination)) return false;
+  return paths.slice(0, -1).some((path) => isGitOwnPath(leafName(path)));
+}
+
+/**
+ * Whether `command` creates HEAD, objects, refs or hooks where it runs: files
+ * that make the directory a repository for a Git command after them.
+ */
+export function writesGitOwnFiles(command: string): boolean {
+  if (commandSegments(command).some(createdGitOwnPath)) return true;
+  return [...command.matchAll(REDIRECT_TARGET)].some((match) =>
+    isGitOwnPath((match[1] ?? "").replace(/^(["'])(.*)\1$/, "$2")),
+  );
+}
+
 /** A segment whose command is `cd`. */
 export function isDirectoryChange(segment: string): boolean {
   return /^cd(?:\s|$)/.test(segment.trim());
@@ -416,8 +600,9 @@ export function bashWritePathDecision(
     // Fail closed on cp/mv flags: --target-directory and
     // similar options can carry a destination outside the positional argv.
     if (write.hasUnsupportedFlags || compoundHasCd) return "ask";
-    for (const filePath of write.paths) {
-      if (isUnresolvableWritePath(filePath)) return "ask";
+    for (const written of write.paths) {
+      if (isUnresolvableWritePath(written)) return "ask";
+      const filePath = pathFromShell(written);
       // Check every symlink-chain / best-effort resolved representation, not
       // just the lexical operand — a link into a sensitive directory (e.g.
       // `alias -> .git`) must still trigger a prompt for `touch alias/config`.
@@ -512,11 +697,14 @@ export function bashDangerousRmCriticalPathDecision(
       // `$VAR/` expansions) and, for any resulting non-workspace target, by
       // bashWritePathDecision's mode-gated ask.
       if (arg.includes("$") || arg.includes("%") || /[*?[\]{}]/.test(arg)) continue;
-      const expanded = expandHome(arg);
-      const absoluteTarget = isAbsolute(expanded) ? resolve(expanded) : resolve(cwd, expanded);
-      if (isCriticalSystemDirectory(absoluteTarget, homeDir)) return "ask";
-      if (workingDirectories.some((directory) => startsWithDir(directory, absoluteTarget)))
-        return "ask";
+      // On Windows the shell's `/` is Git's own folder, yet `/`, `/usr` and `/c` are as
+      // catastrophic there as they read, so the path counts both as written and as opened.
+      for (const target of new Set([arg, pathFromShell(arg)])) {
+        const absoluteTarget = absoluteFilePath(target, cwd);
+        if (isCriticalSystemDirectory(absoluteTarget, homeDir)) return "ask";
+        if (workingDirectories.some((directory) => startsWithDir(directory, absoluteTarget)))
+          return "ask";
+      }
     }
   }
   return null;
@@ -540,7 +728,9 @@ function segmentWritesCovered(segment: string, covered: (filePath: string) => bo
   if (containsUnsafeRedirect(segment)) return false;
   const write = bashWritePaths(segment);
   if (write === null || write.hasUnsupportedFlags || write.paths.length === 0) return false;
-  return write.paths.every((filePath) => !isUnresolvableWritePath(filePath) && covered(filePath));
+  return write.paths.every(
+    (filePath) => !isUnresolvableWritePath(filePath) && covered(pathFromShell(filePath)),
+  );
 }
 
 /**
@@ -562,8 +752,9 @@ export function bashWriteGrantDirectories(
     const write = bashWritePaths(segment);
     if (write === null) continue;
     if (write.hasUnsupportedFlags || compoundHasCd) return null;
-    for (const filePath of write.paths) {
-      if (isUnresolvableWritePath(filePath)) return null;
+    for (const written of write.paths) {
+      if (isUnresolvableWritePath(written)) return null;
+      const filePath = pathFromShell(written);
       if (
         filePathRepresentations(filePath, cwd, true).some((path) => isSensitiveFilePath(path, cwd))
       )
@@ -603,14 +794,15 @@ function cdDestinations(command: string, cwd: string): string[] | null {
       /[*?[\]{}]/.test(destination)
     )
       return null;
-    destinations.push(absoluteFilePath(destination, cwd));
+    destinations.push(absoluteFilePath(pathFromShell(destination), cwd));
   }
   return destinations;
 }
 
 /**
  * The paths a command's read-only segments read and its write segments write: each
- * operand as typed, so a rule written the same way matches, plus its absolute forms.
+ * operand as typed (in this system's spelling), so a rule written the same way matches,
+ * plus its absolute forms.
  */
 export interface BashPathOperands {
   reads: string[];
@@ -626,10 +818,12 @@ export interface BashPathOperands {
  */
 export function bashPathOperands(command: string, cwd: string): BashPathOperands {
   const bases = [cwd, ...(cdDestinations(command, cwd) ?? [])];
-  const resolved = (filePath: string): string[] =>
-    isAbsolute(expandHome(filePath))
+  const resolved = (operand: string): string[] => {
+    const filePath = pathFromShell(operand);
+    return isAbsolute(expandHome(filePath))
       ? [filePath, absoluteFilePath(filePath, cwd)]
       : [filePath, ...bases.map((base) => absoluteFilePath(filePath, base))];
+  };
   const reads = new Set<string>();
   const writes = new Set<string>();
   for (const segment of splitBashSubcommands(command)) {
@@ -658,11 +852,10 @@ export function bashBlockedReadPaths(
   additionalWorkingDirectories: Iterable<string>,
   readAllowed: (filePath: string) => boolean,
 ): string[] {
-  return bashPathOperands(command, cwd).reads.filter(
-    (filePath) =>
-      !pathWithinWorkspace(filePath, cwd, realpathSync, additionalWorkingDirectories) &&
-      !readAllowed(filePath),
-  );
+  const allowed = (filePath: string) =>
+    pathWithinWorkspace(filePath, cwd, realpathSync, additionalWorkingDirectories) ||
+    readAllowed(filePath);
+  return bashPathOperands(command, cwd).reads.filter((filePath) => !allowed(filePath));
 }
 
 /**

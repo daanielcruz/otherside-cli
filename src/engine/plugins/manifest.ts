@@ -67,7 +67,14 @@ export const McpServerConfigSchema = z
     env: z.record(z.string(), z.string()).optional(),
     url: z.string().optional(),
     headers: z.record(z.string(), z.string()).optional(),
-    oauth: z.object({ scope: z.string().optional() }).optional(),
+    oauth: z
+      .object({
+        scope: z.string().optional(),
+        scopes: z.array(z.string()).optional(),
+        clientId: z.string().optional(),
+        callbackPort: z.number().int().min(1).max(65535).optional(),
+      })
+      .optional(),
     cwd: z.string().optional(),
   })
   .refine(
@@ -112,7 +119,22 @@ const AuthorSchema = z.object({
 
 const KEBAB_CASE_RE = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
 
+export const UserConfigOptionSchema = z.object({
+  type: z.enum(["string", "number", "boolean", "directory", "file"]),
+  title: z.string(),
+  description: z.string(),
+  required: z.boolean().optional(),
+  default: z.union([z.string(), z.number(), z.boolean(), z.array(z.string())]).optional(),
+  multiple: z.boolean().optional(),
+  sensitive: z.boolean().optional(),
+  min: z.number().optional(),
+  max: z.number().optional(),
+  options: z.array(z.string()).optional(),
+});
+export type UserConfigOption = z.infer<typeof UserConfigOptionSchema>;
+
 const PluginManifestSchema = z.object({
+  userConfig: z.record(z.string(), UserConfigOptionSchema).optional(),
   name: z.string().regex(KEBAB_CASE_RE, "name must be kebab-case with no spaces"),
 
   version: z.string().optional(),

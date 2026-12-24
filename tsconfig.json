@@ -29,5 +29,5 @@
     "noPropertyAccessFromIndexSignature": false
   },
   "include": ["src/**/*", "scripts/**/*"],
-  "exclude": ["node_modules", "dist", "src/design/bridge/web/**"]
+  "exclude": ["node_modules", "dist"]
 }

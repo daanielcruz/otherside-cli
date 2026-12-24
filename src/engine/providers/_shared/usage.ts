@@ -1,13 +1,15 @@
 import type { ProviderEvent } from "@/kernel/std/types/events.ts";
 
+type UsageEvent = Extract<ProviderEvent, { kind: "usage" }>;
+
 export function usageEvent(
   inputTokens?: number,
   outputTokens?: number,
   thoughtTokens?: number,
   cacheCreationInputTokens?: number,
   cacheReadInputTokens?: number,
-): ProviderEvent | null {
-  const event: ProviderEvent = { kind: "usage" };
+): UsageEvent | null {
+  const event: UsageEvent = { kind: "usage" };
   if (validToken(inputTokens)) event.inputTokens = inputTokens;
   if (validToken(outputTokens)) event.outputTokens = outputTokens;
   if (validToken(thoughtTokens)) event.thoughtTokens = thoughtTokens;
@@ -30,13 +32,22 @@ export function usageEvent(
 export function usageFromAnthropic(value: unknown): ProviderEvent | null {
   const obj = objectValue(value);
   if (!obj) return null;
-  return usageEvent(
+  const totals = usageEvent(
     numberValue(obj.input_tokens),
     numberValue(obj.output_tokens),
     undefined,
     numberValue(obj.cache_creation_input_tokens),
     numberValue(obj.cache_read_input_tokens),
   );
+  const cacheCreation = objectValue(obj.cache_creation);
+  const fiveMinuteTokens = numberValue(cacheCreation?.ephemeral_5m_input_tokens);
+  const oneHourTokens = numberValue(cacheCreation?.ephemeral_1h_input_tokens);
+  if (fiveMinuteTokens === undefined && oneHourTokens === undefined) return totals;
+
+  const event: UsageEvent = totals ?? { kind: "usage" };
+  if (fiveMinuteTokens !== undefined) event.cacheCreation5mInputTokens = fiveMinuteTokens;
+  if (oneHourTokens !== undefined) event.cacheCreation1hInputTokens = oneHourTokens;
+  return event;
 }
 
 /**
@@ -67,11 +78,17 @@ export function usageFromOpenAi(value: unknown): ProviderEvent | null {
   const cachedTop = numberValue(obj.cached_input_tokens);
   const cachedNested = numberValue(inputDetails?.cached_tokens);
   const cached = cachedTop !== undefined ? cachedTop : cachedNested;
+  // The prompt total also covers the tokens this request wrote to the cache.
+  const cacheWrite = numberValue(inputDetails?.cache_write_tokens ?? obj.cache_write_tokens);
+  const cachedAndWritten =
+    cached === undefined && cacheWrite === undefined
+      ? undefined
+      : (cached ?? 0) + (cacheWrite ?? 0);
   return usageEvent(
-    freshInputTokens(numberValue(obj.input_tokens ?? obj.prompt_tokens), cached),
+    freshInputTokens(numberValue(obj.input_tokens ?? obj.prompt_tokens), cachedAndWritten),
     numberValue(obj.output_tokens ?? obj.completion_tokens),
     numberValue(outputDetails?.reasoning_tokens),
-    undefined,
+    cacheWrite,
     cached,
   );
 }

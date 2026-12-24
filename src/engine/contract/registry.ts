@@ -1,6 +1,6 @@
 import type { ProviderConfig } from "@/engine/contract/types.ts";
 import type { Api } from "@/engine/translator/dispatch/types.ts";
-import type { ProviderId } from "@/kernel/std/types/provider-ids.ts";
+import { type ProviderId, providerDisplayName } from "@/kernel/std/types/provider-ids.ts";
 
 const configs = new Map<ProviderId, ProviderConfig<Api>>();
 
@@ -24,8 +24,23 @@ export function clearProviderConfigs(): void {
   configs.clear();
 }
 
+export function listProviderChoices(): { id: ProviderId; name: string }[] {
+  return listProviderConfigs()
+    .map((config) => config.provider.id)
+    .sort((a, b) => providerSortRank(a) - providerSortRank(b))
+    .map((id) => ({ id, name: providerDisplayName(id) }));
+}
+
 export function providerSortRank(id: ProviderId): number {
   if (id === "openai") return 2;
-  if (id === "deepseek" || id === "kimi" || id === "glm" || id === "minimax") return 1;
+  if (
+    id === "deepseek" ||
+    id === "kimi" ||
+    id === "zai" ||
+    id === "minimax" ||
+    id === "opencode-go"
+  ) {
+    return 1;
+  }
   return 0;
 }

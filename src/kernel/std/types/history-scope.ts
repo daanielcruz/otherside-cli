@@ -1,7 +1,7 @@
 /**
  * How wide the prompt search looks.
  *
- * The same three the reference offers, and the reader picks: this session's own
+ * The reader picks one of three: this session's own
  * prompts, this project's, or every project's. Which one is in force decides
  * what a query can find, so the chip says it.
  */

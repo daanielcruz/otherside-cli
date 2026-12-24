@@ -8,10 +8,10 @@ const LEXER_CACHE_CAPACITY = 500;
 
 const recentTokenTrees = new Map<string, Token[]>();
 
-export function lexMarkdown(content: string): Token[] {
-  if (isPlainText(content)) return plainParagraph(content);
+export function lexMarkdown(content: string, options: { complete?: boolean } = {}): Token[] {
+  if (!options.complete && isPlainText(content)) return plainParagraph(content);
 
-  const cacheKey = identifyContent(content);
+  const cacheKey = options.complete ? content : identifyContent(content);
   const savedTokens = recentTokenTrees.get(cacheKey);
   if (savedTokens !== undefined) {
     recentTokenTrees.delete(cacheKey);

@@ -1,5 +1,4 @@
 import { asEffortLevel, type EffortLevel } from "@/kernel/std/types/effort.ts";
-import type { OrchestrationMode } from "@/kernel/std/types/orchestration-mode.ts";
 import { trimmedStringOrUndefined } from "@/kernel/std/value-guards.ts";
 
 export interface ParsedAgentInput {
@@ -7,7 +6,6 @@ export interface ParsedAgentInput {
   description?: string;
   prompt: string | null;
   runInBackground: boolean;
-  tier?: string;
   model?: string;
   provider?: string;
   effort?: EffortLevel;
@@ -18,8 +16,8 @@ export interface ParsedAgentInput {
 interface AgentOptionDescriptor {
   /** Wire property name in the Agent tool inputSchema (Agent/tool.json). */
   name: string;
-  /** Modes in which this option is exposed on the provider wire schema. */
-  modes?: readonly OrchestrationMode[];
+  /** Exposed on the provider wire schema only while Multi-provider is on. */
+  multiProviderOnly?: true;
   parse: (raw: Record<string, unknown>, out: ParsedAgentInput) => void;
 }
 
@@ -31,7 +29,7 @@ function firstNonEmptyString(...values: unknown[]): string | null {
 }
 
 // Single source of truth for the Agent tool's option set. Drives the handler
-// parser (parseAgentInput) and the mode-specific fields the translator exposes.
+// parser (parseAgentInput) and the Multi-provider-only fields the translator exposes.
 // The wire schema itself stays in Agent/tool.json — the names here are pinned to
 // its properties by agent.test.ts so the two cannot drift. Adding an option is
 // one entry here plus its schema property, not a parser/schema hunt.
@@ -61,16 +59,7 @@ export const AGENT_OPTIONS: readonly AgentOptionDescriptor[] = [
     },
   },
   {
-    name: "tier",
-    modes: ["feudalism"],
-    parse: (raw, out) => {
-      const tier = trimmedStringOrUndefined(raw.tier);
-      if (tier !== undefined) out.tier = tier;
-    },
-  },
-  {
     name: "model",
-    modes: ["disabled", "default", "feudalism"],
     parse: (raw, out) => {
       const model = trimmedStringOrUndefined(raw.model);
       if (model !== undefined) out.model = model;
@@ -78,7 +67,7 @@ export const AGENT_OPTIONS: readonly AgentOptionDescriptor[] = [
   },
   {
     name: "provider",
-    modes: ["default", "feudalism"],
+    multiProviderOnly: true,
     parse: (raw, out) => {
       const provider = trimmedStringOrUndefined(raw.provider);
       if (provider !== undefined) out.provider = provider;
@@ -101,10 +90,10 @@ export const AGENT_OPTIONS: readonly AgentOptionDescriptor[] = [
   },
 ];
 
-export function orchestrationModeForAgentFields(mode: OrchestrationMode): readonly string[] {
-  return AGENT_OPTIONS.filter(
-    (option) => option.modes !== undefined && !option.modes.includes(mode),
-  ).map((option) => option.name);
+/** The Agent options the provider wire schema leaves out for this Multi-provider state. */
+export function agentFieldsWithheld(multiProvider: boolean): readonly string[] {
+  if (multiProvider) return [];
+  return AGENT_OPTIONS.filter((option) => option.multiProviderOnly).map((option) => option.name);
 }
 
 export function parseAgentInput(raw: unknown): ParsedAgentInput {

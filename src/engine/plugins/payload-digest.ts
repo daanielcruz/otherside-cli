@@ -1,5 +1,5 @@
 import { createHash, type Hash } from "node:crypto";
-import { lstatSync, readdirSync, readFileSync, readlinkSync } from "node:fs";
+import { lstat, open, readdir, readlink } from "node:fs/promises";
 import { join } from "node:path";
 import { ORPHANED_MARKER_FILENAME } from "./prune.ts";
 
@@ -16,28 +16,34 @@ const EXECUTABLE_BITS = 0o111;
  * whether a file is executable, and its bytes. Two payloads with the same digest
  * install the same plugin.
  */
-export function payloadDigest(root: string): string {
+export async function payloadDigest(root: string): Promise<string> {
   const hash = createHash("sha256");
-  hashDirectory(hash, root, "");
+  await hashDirectory(hash, root, "");
   return hash.digest("hex");
 }
 
-function hashDirectory(hash: Hash, root: string, relativeDir: string): void {
-  const names = readdirSync(join(root, relativeDir))
+async function hashDirectory(hash: Hash, root: string, relativeDir: string): Promise<void> {
+  const names = (await readdir(join(root, relativeDir)))
     .filter((name) => !NON_CONTENT_ENTRIES.has(name))
     .sort();
   for (const name of names) {
     const relativePath = join(relativeDir, name);
     const absolutePath = join(root, relativePath);
-    const stats = lstatSync(absolutePath);
+    const stats = await lstat(absolutePath);
     if (stats.isSymbolicLink()) {
-      hashEntry(hash, "link", relativePath, readlinkSync(absolutePath));
+      hashEntry(hash, "link", relativePath, await readlink(absolutePath));
     } else if (stats.isDirectory()) {
       hashEntry(hash, "dir", relativePath, "");
-      hashDirectory(hash, root, relativePath);
+      await hashDirectory(hash, root, relativePath);
     } else if (stats.isFile()) {
       const kind = (stats.mode & EXECUTABLE_BITS) === 0 ? "file" : "exec";
-      hashEntry(hash, kind, relativePath, readFileSync(absolutePath));
+      hash.update(`${kind}\0${relativePath}\0${stats.size}\0`);
+      const file = await open(absolutePath, "r");
+      try {
+        for await (const chunk of file.createReadStream({ autoClose: false })) hash.update(chunk);
+      } finally {
+        await file.close();
+      }
     }
   }
 }

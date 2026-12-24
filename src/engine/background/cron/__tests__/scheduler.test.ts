@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import * as cron from "@/engine/background/cron/index.ts";
@@ -11,6 +11,7 @@ import {
 } from "@/engine/background/cron/scheduler.ts";
 import { resetLoopRuntimeForTests } from "@/engine/background/loop/dynamic.ts";
 import { emitQueue } from "@/engine/queue/emit.ts";
+import { removeScratch } from "@/kernel/std/testing/remove-scratch.ts";
 
 const at = (time: string): number => new Date(`2026-01-15T${time}`).getTime();
 const CREATED = at("12:00:10");
@@ -50,7 +51,7 @@ afterEach(() => {
   cron.useProjectRootForTests(null);
   emitQueue._resetForTests();
   delete process.env.OTHERSIDE_DISABLE_CRON;
-  rmSync(project, { recursive: true, force: true });
+  removeScratch(project);
 });
 
 describe("the cron scheduler", () => {

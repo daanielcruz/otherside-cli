@@ -66,6 +66,7 @@ function emitInteractiveWait(
   emitQueue.emit({
     class: "urgent_output",
     target: "both",
+    ...(task.sessionId !== undefined ? { sessionId: task.sessionId } : {}),
     payload: { kind: "task_notification_xml", text, summary },
     replayKey: `stall:${task.id}:${notificationSequence}`,
   });

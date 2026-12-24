@@ -1,6 +1,21 @@
 import { realpathSync } from "node:fs";
-import { type AgentContext, currentSpawnedAgentScope } from "@/engine/agents/agent-context.ts";
-import { isReadOnlyBashCommand } from "@/engine/tools/_infra/command-analysis/read-only.ts";
+import {
+  type AgentContext,
+  agentPermissionMode,
+  currentSpawnedAgentScope,
+} from "@/engine/agents/agent-context.ts";
+import { bindWindowCall, localWindowTurn, reviewWindow } from "@/engine/computer-use/access.ts";
+import { computerUseSignal } from "@/engine/computer-use/session.ts";
+import {
+  type GitRepositoryConcern,
+  gitRepositoryConcernAt,
+  gitRepositoryConcernReason,
+} from "@/engine/tools/_infra/command-analysis/git-repository.ts";
+import {
+  isReadOnlyBashCommand,
+  runsGit,
+} from "@/engine/tools/_infra/command-analysis/read-only.ts";
+import { computerUseInput, windowInputError } from "@/engine/tools/builtins/computer-use/input.ts";
 import { permissionAbortSignal } from "@/engine/tools/permission-abort-context.ts";
 import type { PermissionDecision } from "@/engine/tools/pipeline.ts";
 import { preToolUseHookPermissionSignal } from "@/engine/tools/pretooluse-hook-permission-context.ts";
@@ -9,6 +24,7 @@ import type { InjectionQueue } from "@/harness/composer/injections.ts";
 import {
   ask as askPermission,
   directoryEditGrant,
+  hasPermissionPrompt,
   notifyPermissionContextChanged,
   PermissionResults,
 } from "@/kernel/channels/permission.ts";
@@ -22,10 +38,11 @@ import {
   permissionTargetFieldFromInput,
   RuleStore,
 } from "@/kernel/permissions/index.ts";
-import { pathRuleRoots } from "@/kernel/permissions/path-rules.ts";
+import { pathRuleRoots, READ_PATH_TOOLS } from "@/kernel/permissions/path-rules.ts";
 import {
   loadRules,
   persistAdditionalDirectoryUpdate,
+  ruleNamesCredential,
   saveRules,
 } from "@/kernel/permissions/persist.ts";
 import { isSensitiveWriteApprovable } from "@/kernel/permissions/sensitive-paths.ts";
@@ -35,7 +52,12 @@ import {
   type PermissionUpdate,
   serializeRuleValue,
 } from "@/kernel/permissions/types.ts";
+import {
+  canonicalizeWorkingDirectory,
+  resolveWorkingDirectory,
+} from "@/kernel/std/fs/working-directories.ts";
 import { getRuntimeKind } from "@/kernel/std/proc/runtime-mode.ts";
+import { getTrackedCwd } from "@/kernel/std/state/cwd-state.ts";
 import type { ToolCall } from "@/kernel/std/types/message.ts";
 import type { PermissionMode } from "@/kernel/std/types/request.ts";
 import { isRecord } from "@/kernel/std/value-guards.ts";
@@ -57,6 +79,7 @@ import {
   bashWritePaths,
   bashWritesCovered,
   isDirectoryChange,
+  writesGitOwnFiles,
 } from "./permission-bash-paths.ts";
 import {
   activeAdditionalWorkingDirectories,
@@ -82,7 +105,6 @@ import {
   USER_REJECTED_TOOL_RESULT,
 } from "./rejection-text.ts";
 import type { AgentDeps } from "./turn/types.ts";
-import { canonicalizeWorkingDirectory, resolveWorkingDirectory } from "./working-directories.ts";
 
 export type { CompoundBashProbes };
 export { activeAdditionalWorkingDirectories, compoundBashDecision, isWorkspaceRead };
@@ -92,11 +114,12 @@ async function headlessAutoDeny(
   deps: PermissionResolutionDeps,
   call: ToolCall,
 ): Promise<PermissionDecision> {
-  recordHeadlessDenial(deps.agentDeps.session.id, {
-    tool_name: call.name,
-    tool_use_id: call.id,
-    tool_input: isRecord(call.input) ? call.input : {},
-  });
+  if (getRuntimeKind() === "print")
+    recordHeadlessDenial(deps.agentDeps.session.id, {
+      tool_name: call.name,
+      tool_use_id: call.id,
+      tool_input: isRecord(call.input) ? call.input : {},
+    });
   return {
     kind: "deny",
     message:
@@ -122,11 +145,6 @@ function backgroundAgentAutoDeny(call: ToolCall): PermissionDecision {
 
 const PERMISSION_FREE_TOOLS = new Set([
   "Agent",
-  "TaskCreate",
-  "TaskUpdate",
-  "TaskGet",
-  "TaskList",
-  "TaskOutput",
   "TaskStop",
   "ReportFindings",
   "ToolSearch",
@@ -138,6 +156,8 @@ const PERMISSION_FREE_TOOLS = new Set([
   "ReadMcpResourceDirTool",
   "ScheduleWakeup",
   "SendMessage",
+  "ListAgents",
+  "EndConversation",
   "StructuredOutput",
   "WaitForMcpServers",
   "Workflow",
@@ -159,6 +179,7 @@ export interface PermissionResolutionDeps {
 interface PermissionCallScope {
   agent: AgentContext | undefined;
   hookPermission: ReturnType<typeof preToolUseHookPermissionSignal>;
+  probe?: true;
 }
 
 /** Everything a permission prompt shows and applies when no rule settles the call. */
@@ -179,28 +200,38 @@ interface PermissionPrompt {
   cwd: string;
   requiresUserInteraction: boolean;
   hasRuleAsk: boolean;
-  /** Only the user can answer: an ask rule or hook, or a tool that owns its dialog. */
+  /** Only the user can answer: no recheck can settle this prompt. */
   userMustAnswer: boolean;
 }
 
-type PermissionEvaluation = { kind: "decided"; decision: PermissionDecision } | PermissionPrompt;
+type PermissionEvaluation =
+  | { kind: "decided"; decision: PermissionDecision }
+  | PermissionPrompt
+  | { kind: "window"; activation: AbortSignal; ask: boolean };
 
 // Read live from the broker on every decision — a mode change (shift+tab to
 // yolo/plan mid-turn, or a remote client) must apply to the very next tool
-// call, never wait for the turn to end. A live yolo/accept-edits beats an
-// agent-definition mode pinned at spawn; in every other live mode the pinned
-// override governs that agent's run.
+// call, never wait for the turn to end.
 function currentPermissionMode(
   deps: PermissionResolutionDeps,
   agent: AgentContext | undefined,
 ): PermissionMode {
-  const live = deps.agentDeps.broker.read().permissionMode;
-  if (live === "yolo" || live === "accept-edits") return live;
-  return agent?.permissionModeOverride ?? live;
+  return agentPermissionMode(deps.agentDeps.broker.read().permissionMode, agent);
 }
 
 function decided(decision: PermissionDecision): PermissionEvaluation {
   return { kind: "decided", decision };
+}
+
+/**
+ * Why a Git command the command line proves read-only still needs the user: it
+ * creates Git's own files first, or the directory the shell is in could make
+ * Git take planted files for a repository.
+ */
+function gitRunConcern(command: string, directory: string): GitRepositoryConcern | null {
+  if (!runsGit(command)) return null;
+  if (writesGitOwnFiles(command)) return { kind: "planted files" };
+  return gitRepositoryConcernAt(directory);
 }
 
 /** Stated above the question when a command asks only because no rule allows it. */
@@ -225,19 +256,49 @@ function bashRulesToOffer(
 }
 
 /**
+ * A Monitor that runs a command is judged as that command: Bash's rules and
+ * checks decide it. A rule naming the whole Monitor tool still holds.
+ */
+function commandCallOf(call: ToolCall): ToolCall {
+  if (call.name !== "Monitor" || !isRecord(call.input)) return call;
+  const { command } = call.input;
+  return typeof command === "string" && command !== ""
+    ? { ...call, name: "Bash", input: { command } }
+    : call;
+}
+
+const RULE_STRENGTH: readonly (PermissionBehavior | null)[] = [null, "allow", "ask", "deny"];
+
+function strongerRule(
+  first: PermissionBehavior | null,
+  second: PermissionBehavior | null,
+): PermissionBehavior | null {
+  return RULE_STRENGTH.indexOf(first) >= RULE_STRENGTH.indexOf(second) ? first : second;
+}
+
+/**
  * Decides a call from rules, grants, mode and hooks alone. A call none of them settles
  * comes back as the prompt the user has to answer.
  */
 async function evaluatePermission(
   deps: PermissionResolutionDeps,
-  call: ToolCall,
+  requested: ToolCall,
   scope: PermissionCallScope,
 ): Promise<PermissionEvaluation> {
+  const call = commandCallOf(requested);
   // Dynamic MCP authenticate/complete_authentication pseudo-tools carry a
   // per-server wire name (mcp__<server>__authenticate), so they can't live in
   // the static PERMISSION_FREE_TOOLS set — matched by wire-name shape
   // instead (MCP-003).
   const handler = registry.get(call.name);
+  const canonicalName = handler?.schema.name ?? call.name;
+  const computerUse = canonicalName === "ComputerUse";
+  if (computerUse && !scope.probe) {
+    if (isRecord(call.input))
+      for (const field of Object.values(call.input)) if (Array.isArray(field)) Object.freeze(field);
+    Object.freeze(call.input);
+    Object.freeze(call);
+  }
   const permissionFree =
     PERMISSION_FREE_TOOLS.has(call.name) ||
     isMcpAuthToolName(call.name) ||
@@ -247,7 +308,6 @@ async function evaluatePermission(
   const cwd = deps.agentDeps.session.cwd;
   const additionalWorkingDirectories = activeAdditionalWorkingDirectories(deps);
   const requiresUserInteraction = handler?.requiresUserInteraction?.() ?? false;
-  const canonicalName = handler?.schema.name ?? call.name;
   const enterWorktreeNeedsAsk =
     canonicalName === "EnterWorktree" && (await enterWorktreeExternalPath(call.input, cwd));
   const workflowName = canonicalName === "Workflow" ? workflowNameFromInput(call.input) : null;
@@ -269,7 +329,11 @@ async function evaluatePermission(
       store.add({ source: "session", ruleBehavior: "allow", ruleValue });
     }
   }
-  const matched = store.match(canonicalName, ruleInput, aliasNames);
+  const wholeToolRule =
+    call === requested
+      ? null
+      : store.match(requested.name, "", registry.aliasNamesFor(requested.name));
+  const matched = strongerRule(store.match(canonicalName, ruleInput, aliasNames), wholeToolRule);
   const primaryField = permissionTargetFieldFromInput(call.input);
   const fieldDenyRule = store.matchInputParam(
     canonicalName,
@@ -285,13 +349,12 @@ async function evaluatePermission(
     "ask",
     aliasNames,
   );
-  const filePath =
-    canonicalName === "Read"
-      ? readFilePathFromInput(call.input)
-      : editFilePathFromInput(canonicalName, call.input);
-  const fileRuleToolName = canonicalName === "Read" ? "Read" : "Edit";
+  const filePath = READ_PATH_TOOLS.has(canonicalName)
+    ? readFilePathFromInput(call.input)
+    : editFilePathFromInput(canonicalName, call.input);
+  const fileRuleToolName = READ_PATH_TOOLS.has(canonicalName) ? "Read" : "Edit";
   const fileRulePaths = filePath === null ? [] : filePathRepresentations(filePath, cwd, true);
-  const matchesFileRule = (behavior: "deny" | "ask") =>
+  const matchesFileRule = (behavior: PermissionBehavior) =>
     fileRulePaths.some(
       (path) => store.match(fileRuleToolName, path, [canonicalName, ...aliasNames]) === behavior,
     );
@@ -317,6 +380,26 @@ async function evaluatePermission(
     return decided("deny");
   }
   const hasRuleAsk = matched === "ask" || fileRuleAsked || fieldAskRule !== null;
+  // Explicit denials come first. Saved allow rules and a hook's allow never apply:
+  // only a local approval for this activation can authorize screen access.
+  if (computerUse) {
+    const sessionId = deps.agentDeps.session.id;
+    const activation = computerUseSignal(sessionId);
+    if (
+      !activation ||
+      scope.agent ||
+      !hasPermissionPrompt() ||
+      getRuntimeKind() !== "interactive" ||
+      deps.agentDeps.userInputAvailable === false ||
+      localWindowTurn.getStore()?.sessionId !== sessionId
+    )
+      return decided("deny");
+    const parsed = computerUseInput.safeParse(call.input);
+    if (!parsed.success) {
+      return decided({ kind: "deny", message: windowInputError(parsed.error.issues[0]?.path) });
+    }
+    return { kind: "window", activation, ask: hasRuleAsk || scope.hookPermission === "ask" };
+  }
   if (!hasRuleAsk && isAutoMemoryEdit(call.name, call.input, cwd)) return decided("allow");
   if (permissionFree && !hasRuleAsk && !requiresUserInteraction) return decided("allow");
   // PERM-HOOK-ALLOW-BYPASS-001: a PreToolUse hook's explicit
@@ -339,6 +422,13 @@ async function evaluatePermission(
   if (hookPermission === "allow" && !hasRuleAsk && !requiresUserInteraction) {
     return decided("allow");
   }
+  const gitConcern = command === null ? null : gitRunConcern(command, getTrackedCwd());
+  const provenReadOnly = (sub: string) =>
+    isReadOnlyBashCommand(sub) && (gitConcern === null || !runsGit(sub));
+  const repositoryReason =
+    gitConcern !== null && command !== null && isReadOnlyBashCommand(command)
+      ? gitRepositoryConcernReason(gitConcern)
+      : null;
   let compound: ReturnType<typeof compoundBashDecision> = null;
   // A single-argument `cd` segment needs no rule of its own: the cd check below asks
   // for any destination outside the workspace before a compound allow applies.
@@ -346,7 +436,7 @@ async function evaluatePermission(
     matchSub: (sub) => store.match(canonicalName, sub, aliasNames),
     subSessionAllowed: () => false,
     subAutoAllowed: (sub) =>
-      isReadOnlyBashCommand(sub) ||
+      provenReadOnly(sub) ||
       (isDirectoryChange(sub) && sub.trim().split(/\s+/).length <= 2) ||
       bashWritesCovered(sub, editAllowed),
   };
@@ -411,8 +501,10 @@ async function evaluatePermission(
   if (!mustAsk) {
     if (isWorkspaceRead(call.name, call.input, cwd, realpathSync, additionalWorkingDirectories))
       return decided("allow");
-    if (call.name === "Bash" && isReadOnlyToolCheck(call.name, call.input)) return decided("allow");
+    if (command !== null && provenReadOnly(command)) return decided("allow");
     if (matched === "allow" && !requiresUserInteraction) return decided("allow");
+    if (READ_PATH_TOOLS.has(canonicalName) && matchesFileRule("allow") && !requiresUserInteraction)
+      return decided("allow");
     if (command !== null && bashWritesCovered(command, editAllowed)) return decided("allow");
     if (mode === "yolo" && !requiresUserInteraction) return decided("allow");
     if (mode === "accept-edits") {
@@ -427,7 +519,7 @@ async function evaluatePermission(
     }
   }
   const readGrant = readDirectoryGrant(
-    canonicalName === "Read"
+    READ_PATH_TOOLS.has(canonicalName)
       ? filePath === null
         ? []
         : [filePath]
@@ -493,13 +585,29 @@ async function evaluatePermission(
         : null,
     reason:
       command !== null && !userMustAnswer && !pathHeld && compound !== "ask" && grants.length === 0
-        ? NO_RULE_REASON
+        ? (repositoryReason ?? NO_RULE_REASON)
         : null,
     cwd,
     requiresUserInteraction,
     hasRuleAsk,
     userMustAnswer,
   };
+}
+
+/**
+ * Whether rules, grants and mode alone would let the call run. Hooks are not
+ * consulted and nobody is asked: the call is hypothetical, not about to run.
+ */
+export async function runsWithoutPrompt(
+  deps: PermissionResolutionDeps,
+  call: ToolCall,
+): Promise<boolean> {
+  const evaluation = await evaluatePermission(deps, call, {
+    agent: currentSpawnedAgentScope(),
+    hookPermission: undefined,
+    probe: true,
+  });
+  return evaluation.kind === "decided" && evaluation.decision === "allow";
 }
 
 export async function resolvePermission(
@@ -513,6 +621,33 @@ export async function resolvePermission(
   };
   const evaluation = await evaluatePermission(deps, call, scope);
   if (evaluation.kind === "decided") return evaluation.decision;
+  if (evaluation.kind === "window") {
+    const { activation } = evaluation;
+    const sessionId = deps.agentDeps.session.id;
+    const reviewed = computerUseInput.parse(call.input);
+    if (signal?.aborted || activation.aborted) return "deny";
+    if (evaluation.ask && reviewed.action !== "run") {
+      const accepted = await reviewWindow({
+        sessionId,
+        reason: "Review this task control requested by a rule or hook.",
+        details: reviewed,
+        signal: signal ? AbortSignal.any([activation, signal]) : activation,
+      });
+      if (!accepted) return "deny";
+    }
+    if (signal?.aborted || activation.aborted) return "deny";
+    // The handler must obtain separate, route-bound data consent before a run.
+    bindWindowCall(call, {
+      sessionId,
+      activation,
+      async rule() {
+        const current = await evaluatePermission(deps, call, { ...scope, probe: true });
+        if (current.kind !== "window" || current.activation !== activation) return "deny";
+        return current.ask ? "ask" : null;
+      },
+    });
+    return "allow";
+  }
   const { argsPreview, cwd, suggestions, readDirectories } = evaluation;
   await firePermissionRequestHooks(deps.agentDeps.config, {
     kind: "permissionRequest",
@@ -531,9 +666,17 @@ export async function resolvePermission(
   // subscribed to (prompts are only auto-avoided when there is no live
   // request dialog bound). So auto-deny only when there is no live UI to
   // bubble the ask to; a headless/print or piped run still auto-denies.
-  if (agentContext?.shouldAvoidPermissionPrompts === true && getRuntimeKind() !== "interactive")
+  if (
+    agentContext?.shouldAvoidPermissionPrompts === true &&
+    getRuntimeKind() !== "interactive" &&
+    getRuntimeKind() !== "acp"
+  )
     return backgroundAgentAutoDeny(call);
-  if (getRuntimeKind() === "print") return headlessAutoDeny(deps, call);
+  if (
+    getRuntimeKind() === "print" ||
+    (evaluation.requiresUserInteraction && deps.agentDeps.userInputAvailable === false)
+  )
+    return headlessAutoDeny(deps, call);
   // AskUserQuestion owns the interactive dialog. It must still reach the
   // headless and no-prompt guards above, but does not need a second generic
   // permission approval before showing that dialog.
@@ -549,6 +692,8 @@ export async function resolvePermission(
   const result = await askPermission(
     {
       toolName: call.name,
+      toolCallId: call.id,
+      sessionId: deps.agentDeps.session.id,
       argsPreview,
       rule: evaluation.rule,
       ...(evaluation.rule === null && evaluation.rules.length > 0
@@ -578,10 +723,11 @@ export async function resolvePermission(
     const directions = feedback || undefined;
     return agentContext ? agentRejection(directions) : mainThreadRejection(directions);
   }
-  for (const update of result.updates) {
+  const updates = result.updates;
+  for (const update of updates) {
     await applyUpdate(deps, update, { cwd, agent: scope.agent });
   }
-  if (result.updates.length > 0) notifyPermissionContextChanged();
+  if (updates.length > 0) notifyPermissionContextChanged();
   // Feedback typed on an approval arrives after the tool result, at the next
   // continuation boundary — same queue the plan feedback uses.
   if (feedback && feedback.length > 0) {
@@ -592,11 +738,18 @@ export async function resolvePermission(
 
 /**
  * What the user's rejection at a prompt returns on the main thread. Their directions
- * ride the denial so the model adjusts at once; without any, the turn stops and waits.
+ * ride the denial so the model adjusts at once, and the rest of the response runs as
+ * it would; without any, the turn stops and waits, and nothing else of the response
+ * that has not run yet runs.
  */
 function mainThreadRejection(directions: string | undefined): PermissionDecision {
   if (directions) return { kind: "deny", message: feedbackRejectionText(directions) };
-  return { kind: "deny", message: USER_REJECTED_TOOL_RESULT, stopsTurn: true };
+  return {
+    kind: "deny",
+    message: USER_REJECTED_TOOL_RESULT,
+    stopsTurn: true,
+    declinedByUser: true,
+  };
 }
 
 /** What the user's rejection returns to an agent, which looks for another way on its own. */
@@ -655,9 +808,16 @@ async function applyUpdate(
       }
       return;
     }
+    // A rule naming a credential is kept for this session only, never saved to a file.
+    const lasting = update.rules.filter((rule) => !ruleNamesCredential(rule));
+    for (const rule of update.rules) {
+      if (rule.ruleBehavior === "allow" && !lasting.includes(rule)) {
+        deps.sessionAllowedToolPatterns.add(serializeRuleValue(rule.ruleValue));
+      }
+    }
     // Read at write time: another prompt may have saved rules while this one waited.
     const current = await loadRules(ctx.cwd);
-    const next = mergeRules(current, update.rules);
+    const next = mergeRules(current, lasting);
     if (next.length > current.length) {
       await saveRules(next, ctx.cwd);
     }

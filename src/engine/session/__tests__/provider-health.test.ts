@@ -14,9 +14,9 @@ afterEach(() => {
 describe("markProviderCooldown / isProviderHealthy", () => {
   it("blocks a provider until the reset timestamp (epoch ms)", () => {
     const until = Date.now() + 60_000;
-    markProviderCooldown("glm", until, "rate_limited");
-    expect(isProviderHealthy("glm")).toBe(false);
-    const record = getProviderCooldown("glm");
+    markProviderCooldown("zai", until, "rate_limited");
+    expect(isProviderHealthy("zai")).toBe(false);
+    const record = getProviderCooldown("zai");
     expect(record?.reason).toBe("rate_limited");
     expect(record?.untilEpochMs).toBe(until);
   });

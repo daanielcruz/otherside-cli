@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import type { KeyEventData } from "@/terminal-runtime/input/key-decoder.ts";
 import { panelKey, panelLeaves } from "@/ui/chrome/panel-keys.ts";
-import { configStepDirection } from "@/ui/panels/config/panel-keys.ts";
+import { pickerStepDirection } from "@/ui/chrome/value-picker.ts";
 
 function press(over: Partial<KeyEventData>): KeyEventData {
   return {
@@ -49,9 +49,9 @@ describe("levels and the contexts that claim their keys first", () => {
   test("a config row steps its value, so config claims the arrows first", () => {
     // A config row cycles rather than opening a level; an inner context claiming
     // the key before an outer one is exactly what the stack is for.
-    expect(configStepDirection(press({ name: "left" }))).toBe(-1);
-    expect(configStepDirection(press({ name: "right" }))).toBe(1);
-    expect(configStepDirection(press({ name: "return" }))).toBeNull();
+    expect(pickerStepDirection(press({ name: "left" }))).toBe(-1);
+    expect(pickerStepDirection(press({ name: "right" }))).toBe(1);
+    expect(pickerStepDirection(press({ name: "return" }))).toBeNull();
   });
 });
 

@@ -1,4 +1,4 @@
-import { basename } from "node:path/posix";
+import { basename } from "node:path";
 import { createPatch } from "diff";
 import { tokenizeSegment, unquote } from "@/engine/tools/_infra/command-analysis/shell-tokens.ts";
 

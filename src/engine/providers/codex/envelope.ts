@@ -1,3 +1,4 @@
+import type { CodexAccessProgram } from "@/engine/providers/codex/models.ts";
 import type { RequestContext } from "@/kernel/std/types/request.ts";
 
 export interface CodexEnvelopeDeps {
@@ -11,6 +12,7 @@ export interface CodexEnvelopeDeps {
   useResponsesLite?: boolean | undefined;
   serviceTiers?: string[] | undefined;
   defaultVerbosity?: "low" | "medium" | "high" | undefined;
+  accessProgram?: CodexAccessProgram | undefined;
 }
 
 export function buildCodexEnvelope(deps: CodexEnvelopeDeps): Record<string, unknown> {
@@ -25,6 +27,7 @@ export function buildCodexEnvelope(deps: CodexEnvelopeDeps): Record<string, unkn
     useResponsesLite = false,
     serviceTiers = [],
     defaultVerbosity = "low",
+    accessProgram,
   } = deps;
   const body: Record<string, unknown> = {
     model: ctx.model,
@@ -34,9 +37,9 @@ export function buildCodexEnvelope(deps: CodexEnvelopeDeps): Record<string, unkn
   } else {
     if (instructions) body.instructions = instructions;
     body.tools = tools;
-    body.tool_choice = "auto";
     body.parallel_tool_calls = true;
   }
+  body.tool_choice = "auto";
   body.input = input;
   body.reasoning = null;
   body.store = false;
@@ -75,6 +78,7 @@ export function buildCodexEnvelope(deps: CodexEnvelopeDeps): Record<string, unkn
   if (ctx.provider === "codex" && ctx.fastMode && serviceTiers.includes("priority")) {
     body.service_tier = "priority";
   }
+  if (accessProgram) body.access_programs = { cyber: accessProgram };
 
   return body;
 }

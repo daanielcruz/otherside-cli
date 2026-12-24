@@ -1,12 +1,13 @@
 import { afterAll, describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Read } from "@/engine/tools/builtins/read/read.ts";
+import { removeScratch } from "@/kernel/std/testing/remove-scratch.ts";
 import type { ContextRoom, RequestContext } from "@/kernel/std/types/request.ts";
 
 const dir = mkdtempSync(join(tmpdir(), "read-allow-large-"));
-afterAll(() => rmSync(dir, { recursive: true, force: true }));
+afterAll(() => removeScratch(dir));
 
 // 400 KB of short lines: past the standard 256 KB size limit and the 25000-token
 // limit, and about 100k tokens at four bytes a token.
@@ -69,7 +70,7 @@ describe("Read allow_large", () => {
     const result = await read({ file_path: path, allow_large: true }, context(contextRoom));
 
     expect(result.is_error).toBeUndefined();
-    expect(result.meta).toMatchObject({ kind: "read", numLines: 2000 });
+    expect(result.meta).toMatchObject({ kind: "read", numLines: 6400, totalLines: 6400 });
     expect(contextRoom.claimed).toBeGreaterThan(25_000);
   });
 

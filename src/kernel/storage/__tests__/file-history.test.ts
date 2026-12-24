@@ -1,7 +1,8 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { removeScratch } from "@/kernel/std/testing/remove-scratch.ts";
 import {
   clearFileHistoryForSession,
   recordFileMutationResult,
@@ -29,7 +30,7 @@ afterEach(() => {
     setActiveRewindTurn(id, null);
     clearFileHistoryForSession(id);
   }
-  for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
+  for (const dir of dirs.splice(0)) removeScratch(dir);
 });
 
 describe("restoreFilesForRewind external-modification guard", () => {

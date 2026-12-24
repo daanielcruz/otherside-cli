@@ -167,12 +167,6 @@ describe("viewReducer", () => {
       expect(viewReducer(set, { type: "view/setPanelSelection", value: 3 })).toBe(set);
     });
 
-    it("setTasksExpanded flips value", () => {
-      const on = viewReducer(initialViewSlice, { type: "view/setTasksExpanded", value: true });
-      expect(on.tasksExpanded).toBe(true);
-      expect(viewReducer(on, { type: "view/setTasksExpanded", value: true })).toBe(on);
-    });
-
     it("setBgTasksOpen flips open, preserves identity when unchanged", () => {
       const open = viewReducer(initialViewSlice, { type: "view/setBgTasksOpen", open: true });
       expect(open.bgTasksOpen).toBe(true);

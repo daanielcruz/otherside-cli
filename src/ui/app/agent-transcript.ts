@@ -1,12 +1,19 @@
 import * as bgControllers from "@/engine/background/tasks/background-controllers.ts";
-import { isProviderId, type ProviderModelRoute } from "@/kernel/std/types/provider-ids.ts";
+import { agentRouteFields } from "@/engine/session/record/transcript-update.ts";
+import { isMcpToolName } from "@/kernel/mcp/protocol/wire-name.ts";
+import type { BackgroundMoveCause } from "@/kernel/std/types/events.ts";
+import {
+  type AgentRunRoute,
+  isProviderId,
+  resolveModelRoute,
+} from "@/kernel/std/types/provider-ids.ts";
 import type { StateSetter } from "@/kernel/std/types/state.ts";
 import { formatToolInput } from "@/ui/transcript/records/entry-builders.ts";
 import type { NestedToolEntry, TranscriptEntry } from "@/ui/transcript/types";
 
 export interface AgentTranscriptDeps {
   setTranscript: StateSetter<readonly TranscriptEntry[]>;
-  agentModelByCallIdRef: { current: Map<string, ProviderModelRoute> };
+  agentModelByCallIdRef: { current: Map<string, AgentRunRoute> };
 }
 
 const MAX_RETAINED_NESTED_TOOL_ENTRIES = 24;
@@ -17,8 +24,8 @@ export interface AgentTranscriptHelpers {
     callId: string,
     mutator: (entries: NestedToolEntry[]) => NestedToolEntry[],
   ) => void;
-  setAgentBackgrounded: (callId: string, route?: ProviderModelRoute) => void;
-  backgroundCurrentAgent: () => boolean;
+  setAgentBackgrounded: (callId: string, route?: AgentRunRoute) => void;
+  backgroundCurrentAgent: (cause?: BackgroundMoveCause) => boolean;
 }
 
 function trimNestedEntries(entries: NestedToolEntry[]): NestedToolEntry[] {
@@ -59,7 +66,7 @@ export function createAgentTranscriptHelpers(deps: AgentTranscriptDeps): AgentTr
     });
   };
 
-  const setAgentBackgrounded = (callId: string, route?: ProviderModelRoute): void => {
+  const setAgentBackgrounded = (callId: string, route?: AgentRunRoute): void => {
     const startId = `t_${callId}`;
     const settledId = `b_${callId}`;
     setTranscript((t) => {
@@ -69,6 +76,9 @@ export function createAgentTranscriptHelpers(deps: AgentTranscriptDeps): AgentTr
       const existing = out[idx];
       if (!existing) return t;
       const toolTitle = existing.title ?? "Agent";
+      // A moved MCP call answers its turn with a result of its own, and that
+      // result is what marks its row as running in the background.
+      if (isMcpToolName(toolTitle)) return t;
       let inputObj: unknown = {};
       if (existing.text.startsWith("{")) {
         try {
@@ -78,19 +88,27 @@ export function createAgentTranscriptHelpers(deps: AgentTranscriptDeps): AgentTr
       const inputRecord = inputObj as Record<string, unknown>;
       const description =
         typeof inputRecord.description === "string" ? inputRecord.description : undefined;
-      // The settled entry replaces the args text with a stats blob, so any
-      // route pin in the call args must be lifted onto the entry now: the
-      // resolved route may not have arrived yet (the fork starts async), and
-      // once this entry commits its identity is immutable — without the pin
-      // the renderer would re-derive a model from the agent definition under
-      // the session provider and paint the wrong identity permanently.
+      // The handoff replaces the arguments. Preserve a complete pin until the fork starts,
+      // but never pair half a requested route with half a resolved one.
       const pinnedModel = typeof inputRecord.model === "string" ? inputRecord.model : undefined;
       const pinnedProvider =
         typeof inputRecord.provider === "string" && isProviderId(inputRecord.provider)
           ? inputRecord.provider
           : undefined;
-      const settledModel = route?.model ?? existing.agentModel ?? pinnedModel;
-      const settledProvider = route?.provider ?? existing.agentProvider ?? pinnedProvider;
+      const resolved =
+        route ??
+        resolveModelRoute({
+          route: existing.agentRoute,
+          provider: existing.agentProvider,
+          model: existing.agentModel,
+        });
+      const signInId = route === undefined ? existing.agentSignInId : route.signInId;
+      const identity = resolved
+        ? agentRouteFields({ ...resolved, signInId })
+        : {
+            ...(pinnedModel !== undefined ? { agentModel: pinnedModel } : {}),
+            ...(pinnedProvider !== undefined ? { agentProvider: pinnedProvider } : {}),
+          };
       const stats: Record<string, unknown> = { status: "backgrounded" };
       if (toolTitle === "Agent") {
         const subagentType =
@@ -108,24 +126,19 @@ export function createAgentTranscriptHelpers(deps: AgentTranscriptDeps): AgentTr
         kind: "tool",
         title: toolTitle,
         text: JSON.stringify(stats),
-        ...(settledModel !== undefined ? { agentModel: settledModel } : {}),
-        ...(settledProvider !== undefined ? { agentProvider: settledProvider } : {}),
+        ...identity,
         isBackgrounded: true,
       };
       return out;
     });
   };
 
-  const backgroundCurrentAgent = (): boolean => {
-    let backgrounded = false;
-    for (const callId of bgControllers.callIds()) {
-      const controller = bgControllers.get(callId);
-      if (!controller || controller.isBackgrounded()) continue;
-      controller.signal();
+  /** Moves the main conversation's running calls to the background and marks their rows. */
+  const backgroundCurrentAgent = (cause?: BackgroundMoveCause): boolean => {
+    const moved = bgControllers.backgroundMovableCalls(cause);
+    for (const callId of moved)
       setAgentBackgrounded(callId, agentModelByCallIdRef.current.get(callId));
-      backgrounded = true;
-    }
-    return backgrounded;
+    return moved.length > 0;
   };
 
   return { agentBlockText, setAgentNested, setAgentBackgrounded, backgroundCurrentAgent };

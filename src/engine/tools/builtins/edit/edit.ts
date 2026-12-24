@@ -1,17 +1,23 @@
-import { statSync } from "node:fs";
-import { basename, isAbsolute } from "node:path";
+import { existsSync, mkdirSync, statSync } from "node:fs";
+import { basename, dirname, isAbsolute } from "node:path";
 import { createPatch } from "diff";
 import {
   isNetworkSharePath,
   NETWORK_SHARE_PATH_ERROR,
 } from "@/engine/tools/builtins/path-guards.ts";
 import {
+  FILE_MODIFIED_SINCE_READ_MESSAGE,
+  FILE_NOT_READ_MESSAGE,
+  mayApplyToChangedFile,
+  mayChangeUnreadFile,
+} from "@/engine/tools/builtins/read/requirement.ts";
+import {
+  changedSinceView,
   readScopeKey,
-  readSetContains,
   readState,
-  updateReadState,
+  recordFileView,
 } from "@/engine/tools/builtins/read/state.ts";
-import type { ToolArgSegment, ToolHandler } from "@/engine/tools/contract.ts";
+import type { ToolHandler } from "@/engine/tools/contract.ts";
 import { filePathSegment } from "@/engine/tools/contract.ts";
 import EditSchema from "@/harness/tools/Edit/tool.json" with { type: "json" };
 import { emitEnvBroadcast } from "@/kernel/channels/session-events.ts";
@@ -59,6 +65,22 @@ function replaceAll(haystack: string, needle: string, replacement: string): stri
   return haystack.split(needle).join(replacement);
 }
 
+// An empty old_string stands for the whole of an empty or missing file.
+function editedContent(
+  contents: string,
+  oldString: string,
+  newString: string,
+  replaceAllFlag: boolean,
+): string {
+  if (oldString === "") return newString;
+  return replaceAllFlag
+    ? replaceAll(contents, oldString, newString)
+    : replaceFirst(contents, oldString, newString);
+}
+
+const STALE_EDIT_NOTE =
+  "The file had changed on disk since you last read it. The edit applied cleanly, but the file holds other changes you have not seen; Read it before edits that depend on the surrounding content.";
+
 function isReplaceAll(value: unknown): boolean {
   return value === true || value === "true";
 }
@@ -82,9 +104,7 @@ export const Edit: ToolHandler = {
     summarizeArgSegments(input) {
       const obj = (input ?? {}) as Record<string, unknown>;
       const fp = typeof obj.file_path === "string" ? obj.file_path : "";
-      const segments: ToolArgSegment[] = [filePathSegment(fp)];
-      if (isReplaceAll(obj.replace_all)) segments.push({ kind: "text", text: " · all" });
-      return segments;
+      return fp.length > 0 ? [filePathSegment(fp)] : [];
     },
   },
   async run(call: ToolCall, ctx: RequestContext): Promise<ToolResult> {
@@ -104,16 +124,6 @@ export const Edit: ToolHandler = {
     if (!isAbsolute(filePath)) {
       return err(call.id, `\`file_path\` must be absolute: ${filePath}`);
     }
-    if (filePath.toLowerCase().endsWith(".ipynb")) {
-      return err(
-        call.id,
-        "File is a Jupyter Notebook. Use the NotebookEdit tool to edit this file.",
-      );
-    }
-    const scope = readScopeKey(ctx);
-    if (!readSetContains(scope, filePath)) {
-      return err(call.id, "File has not been read yet. Read it first before writing to it.");
-    }
 
     try {
       const stat = statSync(filePath);
@@ -122,36 +132,52 @@ export const Edit: ToolHandler = {
       }
     } catch {}
 
-    let contents: string;
+    const createsFile = oldString === "";
+    let contents: string | null;
     try {
       contents = await Bun.file(filePath).text();
     } catch (e) {
-      return err(call.id, `failed to read ${filePath}: ${(e as Error).message}`);
+      if (!createsFile || existsSync(filePath)) {
+        return err(call.id, `failed to read ${filePath}: ${(e as Error).message}`);
+      }
+      contents = null;
+    }
+    if (createsFile && contents !== null && contents.trim() !== "") {
+      return err(call.id, "Cannot create new file - file already exists.");
+    }
+    if (!createsFile && filePath.toLowerCase().endsWith(".ipynb")) {
+      return err(
+        call.id,
+        "File is a Jupyter Notebook. Use the NotebookEdit tool to edit this file.",
+      );
     }
 
+    const fileContents = contents ?? "";
+    const { oldString: matchOld, newString: matchNew } = createsFile
+      ? { oldString, newString }
+      : normalizeEditStrings({ filePath, fileContent: fileContents, oldString, newString });
+    const matches = countCharMatches(fileContents, matchOld);
+
+    const scope = readScopeKey(ctx);
     const recorded = readState(scope, filePath);
-    if (recorded) {
-      let currentMtime = recorded.timestamp;
-      try {
-        currentMtime = statSync(filePath).mtimeMs;
-      } catch {}
-      if (currentMtime > recorded.timestamp && contents !== recorded.content) {
-        return err(
-          call.id,
-          "File has been modified since read, either by the user or by a linter. Read it again before attempting to write it.",
-        );
+    let staleRecovered = false;
+    if (contents !== null) {
+      if (
+        (recorded === undefined || recorded.partialView === true) &&
+        !(await mayChangeUnreadFile(ctx, filePath))
+      ) {
+        return err(call.id, FILE_NOT_READ_MESSAGE);
+      }
+      if (recorded !== undefined && changedSinceView(recorded, filePath, contents)) {
+        const applies = matches === 1 || (matches > 1 && replaceAllFlag);
+        if (!applies || !(await mayApplyToChangedFile(ctx, filePath))) {
+          return err(call.id, FILE_MODIFIED_SINCE_READ_MESSAGE);
+        }
+        staleRecovered = true;
       }
     }
 
-    const { oldString: matchOld, newString: matchNew } = normalizeEditStrings({
-      filePath,
-      fileContent: contents,
-      oldString,
-      newString,
-    });
-
-    const matches = countCharMatches(contents, matchOld);
-    if (matches === 0) {
+    if (!createsFile && matches === 0) {
       return err(
         call.id,
         `\`old_string\` not found in ${filePath}. The file may have changed since you last read it — Read it again and retry with the current text.`,
@@ -164,10 +190,8 @@ export const Edit: ToolHandler = {
       );
     }
 
-    const updated = replaceAllFlag
-      ? replaceAll(contents, matchOld, matchNew)
-      : replaceFirst(contents, matchOld, matchNew);
-    const endings = detectLineEndings(contents);
+    const updated = editedContent(fileContents, matchOld, matchNew, replaceAllFlag);
+    const endings = detectLineEndings(fileContents);
     const finalContent = applyLineEndings(updated, endings);
     await snapshotBeforeFileMutation(ctx, filePath);
 
@@ -177,6 +201,7 @@ export const Edit: ToolHandler = {
     } catch {}
 
     try {
+      if (contents === null) mkdirSync(dirname(filePath), { recursive: true });
       await Bun.write(filePath, finalContent);
     } catch (e) {
       return err(call.id, `failed to write ${filePath}: ${(e as Error).message}`);
@@ -185,20 +210,27 @@ export const Edit: ToolHandler = {
     if (priorMode != null) chmodIfPosix(filePath, priorMode);
     recordFileMutationResult(ctx, filePath);
 
-    updateReadState(scope, filePath, finalContent);
+    // The edit does not show the model the rest of a file it saw cut short, so the view stays cut short.
+    recordFileView(scope, filePath, {
+      content: finalContent,
+      ...(contents !== null && recorded?.partialView === true ? { partialView: true } : {}),
+    });
 
     const fileName = basename(filePath);
-    const diff = createPatch(fileName, contents, updated, "", "", { context: 3 });
+    const diff = createPatch(fileName, fileContents, updated, "", "", { context: 3 });
 
     emitEnvBroadcast(JSON.stringify({ op: "diff", path: filePath, diff, call_id: call.id }));
 
     return {
       tool_use_id: call.id,
+      meta: { kind: "file_edit", path: filePath, oldText: contents, newText: finalContent },
       content: JSON.stringify({
         status: "ok",
         file_path: filePath,
         replaced: replaceAllFlag ? matches : 1,
+        ...(contents === null ? { created: true } : {}),
         diff,
+        ...(staleRecovered ? { note: STALE_EDIT_NOTE } : {}),
       }),
     };
   },

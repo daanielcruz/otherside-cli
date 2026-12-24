@@ -1,9 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
-  _markOfficialCheckoutUnavailableForTesting,
   _resetOfficialCatalogForTesting,
   hasOfficialMarketplaceCheckout,
   listMarketplacePlugins,
@@ -18,6 +17,7 @@ import {
   PLUGIN_CATALOG_VERSION,
   refreshOfficialCatalog,
 } from "@/engine/plugins/official-catalog.ts";
+import { removeScratch } from "@/kernel/std/testing/remove-scratch.ts";
 
 describe("official plugin catalog + checkout Discover sourcing", () => {
   let previousConfigDir: string | undefined;
@@ -34,7 +34,7 @@ describe("official plugin catalog + checkout Discover sourcing", () => {
     _resetOfficialCatalogForTesting();
     if (previousConfigDir === undefined) delete process.env.OTHERSIDE_CONFIG_DIR;
     else process.env.OTHERSIDE_CONFIG_DIR = previousConfigDir;
-    rmSync(configDir, { recursive: true, force: true });
+    removeScratch(configDir);
   });
 
   function writeOfficialCheckout(plugins: Array<Record<string, unknown>>): void {
@@ -60,15 +60,12 @@ describe("official plugin catalog + checkout Discover sourcing", () => {
   }
 
   it("returns an empty list when the official checkout is unavailable", () => {
-    _markOfficialCheckoutUnavailableForTesting();
-
     expect(hasOfficialMarketplaceCheckout()).toBe(false);
     expect(listMarketplacePlugins(OFFICIAL_MARKETPLACE_NAME)).toEqual([]);
   });
 
   it("returns an empty list when an official checkout manifest has no plugins", () => {
     writeOfficialCheckout([]);
-    _markOfficialCheckoutUnavailableForTesting();
 
     expect(hasOfficialMarketplaceCheckout()).toBe(true);
     expect(listMarketplacePlugins(OFFICIAL_MARKETPLACE_NAME)).toEqual([]);
@@ -174,7 +171,6 @@ describe("official plugin catalog + checkout Discover sourcing", () => {
       "utf8",
     );
     _resetOfficialCatalogForTesting();
-    _markOfficialCheckoutUnavailableForTesting();
 
     expect(listMarketplacePlugins(OFFICIAL_MARKETPLACE_NAME)).toEqual([]);
   });
@@ -250,7 +246,6 @@ describe("official plugin catalog + checkout Discover sourcing", () => {
     expect(getInstallCountsSync().has("ignored@other-market")).toBe(false);
 
     // The catalog remains counts-only until a checkout is available.
-    _markOfficialCheckoutUnavailableForTesting();
     expect(listMarketplacePlugins(OFFICIAL_MARKETPLACE_NAME)).toEqual([]);
   });
 });

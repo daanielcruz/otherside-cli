@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Session } from "@/engine/session/record/state.ts";
@@ -9,6 +9,7 @@ import {
   enterSessionWorktree,
   exitSessionWorktree,
 } from "@/engine/session/worktree.ts";
+import { removeScratch } from "@/kernel/std/testing/remove-scratch.ts";
 import type { RequestContext } from "@/kernel/std/types/request.ts";
 
 function git(cwd: string, args: string[]): string {
@@ -84,7 +85,7 @@ beforeAll(() => {
 
 afterAll(() => {
   for (const sessionId of attachedSessions) detachSessionWorktreeHost(sessionId);
-  rmSync(fixtureRoot, { recursive: true, force: true });
+  removeScratch(fixtureRoot);
 });
 
 describe("reused-worktree fresh-base reset", () => {

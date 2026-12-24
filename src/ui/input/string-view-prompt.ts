@@ -1,8 +1,4 @@
 import { createAutoClearDispatch } from "@/kernel/std/state/auto-clear-dispatch.ts";
-import {
-  appleTerminalShiftReader,
-  isAppleTerminalShiftReturn,
-} from "@/platform/apple-terminal/shift-return.ts";
 import { appStore } from "@/store/app-store/index.ts";
 import { promptStore, setPromptEditorMode } from "@/store/prompt/index.ts";
 import { windowAttentionStore } from "@/store/window-attention/index.ts";
@@ -33,7 +29,6 @@ import {
 } from "@/ui/input/prompt-edit-shortcuts.ts";
 import { editPromptExternally } from "@/ui/input/prompt-editor.ts";
 import { promptFrame } from "@/ui/input/prompt-frame.ts";
-import { PromptKeyword } from "@/ui/input/prompt-keyword.ts";
 import { PromptNotices } from "@/ui/input/prompt-notices.ts";
 import { openPromptPanel, promptPanelFor } from "@/ui/input/prompt-panel-keys.ts";
 import { PromptPaste } from "@/ui/input/prompt-paste.ts";
@@ -46,7 +41,7 @@ import {
   visualLineEndOffset,
   visualLineStartOffset,
 } from "@/ui/input/prompt-text.js";
-import { createQueuedEditHint, type QueuedEditHint } from "@/ui/input/queued-edit-hint.ts";
+import { endTypingHold, noteDraftKeystroke } from "@/ui/input/typing-hold.ts";
 import { VimSession } from "@/ui/input/vim/session.ts";
 import { VoiceHold } from "@/ui/input/voice-hold.ts";
 
@@ -59,7 +54,6 @@ const RESTORED_NOTICE = "prompt restored";
 const YANK_NOTICE = "Ctrl+Y to paste deleted text";
 
 export class StringViewPrompt implements StringComponent {
-  private queuedEditHintShown = false;
   private caretPosition: CaretPosition | null = null;
   private context: StringViewContext | undefined;
   private unsub: (() => void) | undefined;
@@ -68,7 +62,6 @@ export class StringViewPrompt implements StringComponent {
   private readonly emptyEscape = createAutoClearDispatch({ holdMs: EMPTY_ESCAPE_HOLD_MS });
   private readonly notices = new PromptNotices(() => this.context?.requestRender());
   private readonly stash = new PromptStash();
-  private readonly keyword = new PromptKeyword(() => this.context?.requestRender());
   private readonly draft = new PromptDraft({
     requestRender: () => this.context?.requestRender(),
     onReplaced: () => this.paste.hideExpandHint(),
@@ -77,7 +70,6 @@ export class StringViewPrompt implements StringComponent {
     text: () => this.draft.getText(),
     caret: () => this.draft.getCaretOffset(),
     terminalRows: () => this.context?.terminalRows?.() ?? DEFAULT_TERMINAL_ROWS,
-    leaveHistory: () => this.draft.leaveHistory(),
     apply: (text, caret) => this.draft.setText(text, caret),
   });
   private readonly vim = new VimSession(this.draft);
@@ -101,9 +93,6 @@ export class StringViewPrompt implements StringComponent {
     private readonly onSubmit?: (text: string) => void,
     private readonly onEmptyDoubleEscape?: () => void,
     private readonly onRestoreQueued?: () => string | null,
-    private readonly queuedEditHint: QueuedEditHint = createQueuedEditHint(),
-    // Resolves Apple_Terminal's ambiguous plain return; null keeps plain submit.
-    private readonly shiftReturnReader: (() => boolean) | null = appleTerminalShiftReader(),
     // Round-trips the buffer through $EDITOR; returns null when the edit was abandoned.
     private readonly openExternalEditor: (text: string) => string | null = editPromptExternally,
   ) {}
@@ -111,7 +100,6 @@ export class StringViewPrompt implements StringComponent {
   mount(ctx: StringViewContext): void {
     this.unmount();
     this.context = ctx;
-    this.keyword.mount();
     this.draft.syncFromStore();
     this.publishEditorMode();
     this.unsub = promptStore.subscribe(() => this.syncFromStore());
@@ -132,11 +120,12 @@ export class StringViewPrompt implements StringComponent {
     this.unsub = undefined;
     this.unsubAttention?.();
     this.unsubAttention = undefined;
-    this.keyword.unmount();
     this.unsubView?.();
     this.unsubView = undefined;
     this.context?.popFocus(this);
     this.context = undefined;
+    // A prompt that is gone holds nothing back.
+    endTypingHold();
     this.draft.releaseBashMode();
     this.search.close();
     setPromptEditorMode(null);
@@ -176,15 +165,29 @@ export class StringViewPrompt implements StringComponent {
     return this.draft.isBashMode();
   }
 
-  /** True when the prompt holds no text, so an interrupt may fall through to the
-   * turn/exit/rewind ladder instead of clearing an edit. */
   isEmpty(): boolean {
     return this.draft.isEmpty();
   }
 
+  /** Ctrl+C clears a draft before it can stop a turn; Escape stops the turn and keeps it. */
+  ownsDraftInterrupt(key: KeyEventData): boolean {
+    return (
+      (key.ctrl && key.name === "c") ||
+      this.search.isOpen() ||
+      promptStore.getState().menuOpen ||
+      this.draft.isBashMode() ||
+      (key.name === "escape" && this.vim.isEnabled())
+    );
+  }
+
   /** The mention picker lands its insertions the way typing does. */
-  applyEdit(edit: PromptEdit | null, options?: { keepHistoryRun?: boolean }): void {
-    this.draft.applyEdit(edit, options);
+  applyEdit(edit: PromptEdit | null): void {
+    this.draft.applyEdit(edit);
+  }
+
+  /** Whether a history walk stands off the draft, so Down belongs to it before anything else. */
+  isWalkingHistory(): boolean {
+    return this.draft.history().awayFromDraft();
   }
 
   render(width: number): string[] {
@@ -196,16 +199,12 @@ export class StringViewPrompt implements StringComponent {
       bashMode: this.draft.isBashMode(),
       caretLit: this.caretIsLit(),
       searchOpen: this.search.isOpen(),
-      queuedEditHint: this.queuedEditHint,
-      queuedEditHintShown: this.queuedEditHintShown,
       history: this.draft.history(),
       voice: this.voice,
       selection: this.vim.selection(),
-      keywordTrigger: this.keyword.triggerEnabled(),
-      keywordDismissed: this.keyword.dismissed(),
     });
-    this.caretPosition = frame.caret;
-    this.queuedEditHintShown = frame.queuedEditHintShown;
+    // A focused background pill takes the real cursor, which screen readers follow.
+    this.caretPosition = appStore.getState().view.bgPillFocused ? null : frame.caret;
     return frame.rows;
   }
 
@@ -219,6 +218,14 @@ export class StringViewPrompt implements StringComponent {
   }
 
   handleKey(key: KeyEventData): boolean | void {
+    const before = this.draft.getText();
+    const taken = this.takeKey(key);
+    const after = this.draft.getText();
+    if (after !== before) noteDraftKeystroke(after.length === 0);
+    return taken;
+  }
+
+  private takeKey(key: KeyEventData): boolean | void {
     if (this.search.isOpen()) {
       this.search.handleKey(key);
       return true;
@@ -257,8 +264,7 @@ export class StringViewPrompt implements StringComponent {
       this.editExternally();
       return true;
     }
-    // Ctrl+C / Esc first clear a non-empty prompt (the edit is discarded in place);
-    // only an empty prompt lets the key bubble to the interrupt/exit/rewind ladder.
+    // Ctrl+C left to the editor clears the draft before it can reach the exit ladder.
     if (key.ctrl && key.name === "c") {
       if (this.draft.isEmpty()) return false;
       this.clearInput();
@@ -308,6 +314,7 @@ export class StringViewPrompt implements StringComponent {
 
     const panel = promptPanelFor(key, { keyName });
     if (panel !== null) {
+      endTypingHold();
       openPromptPanel(panel);
       return true;
     }
@@ -342,11 +349,6 @@ export class StringViewPrompt implements StringComponent {
       case "return":
         if (caret > 0 && text[caret - 1] === "\\") this.draft.insertContinuedLine();
         else if (key.shift || key.meta || key.sequence === "\x1bOM") this.draft.insert("\n");
-        else if (
-          this.shiftReturnReader !== null &&
-          isAppleTerminalShiftReturn(key, this.shiftReturnReader)
-        )
-          this.draft.insert("\n");
         else this.submit();
         return;
       case "backspace":
@@ -360,9 +362,11 @@ export class StringViewPrompt implements StringComponent {
         this.draft.applyEdit(deleteNextGraphemeEdit(text, caret));
         return;
       case "up": {
-        const restored = text.length === 0 ? this.onRestoreQueued?.() : null;
-        if (restored !== null && restored !== undefined) {
-          this.draft.applyStoredValue(restored);
+        // Queued input comes back before history does, whenever Up has no draft row
+        // left to move to: an empty draft, or the caret on its first row.
+        const restored = this.draft.isOnFirstRow() ? (this.onRestoreQueued?.() ?? null) : null;
+        if (restored !== null) {
+          this.draft.restoreQueuedAbove(restored);
           return;
         }
         this.draft.moveVertically("up");
@@ -409,12 +413,19 @@ export class StringViewPrompt implements StringComponent {
     const stored = this.draft.storedValue();
     if (this.draft.isBashMode() && this.draft.getText().trim().length === 0) return;
     this.notices.clear();
+    endTypingHold();
     this.onSubmit?.(stored);
     this.draft.remember(stored);
     this.draft.leaveHistory();
     if (this.draft.isBashMode()) this.draft.setBashMode(false);
     this.draft.setText("", 0);
     this.draft.resetUndo();
+  }
+
+  /** Sends what is typed, as Enter would; an empty draft sends nothing. */
+  submitDraft(): void {
+    if (this.draft.isEmpty()) return;
+    this.submit();
   }
 
   /** Double-space submit of a dictated transcript; the hold machine clears the buffer. */
@@ -441,7 +452,6 @@ export class StringViewPrompt implements StringComponent {
       caret: this.draft.getCaretOffset(),
     });
     if (result.kind === "none") return;
-    this.draft.leaveHistory();
     this.draft.setText(result.draft.text, result.draft.caret);
     this.notices.show(result.kind === "stashed" ? STASHED_NOTICE : RESTORED_NOTICE);
   }
@@ -450,16 +460,13 @@ export class StringViewPrompt implements StringComponent {
   private editExternally(): void {
     const edited = this.openExternalEditor(this.draft.getText());
     if (edited === null || edited === this.draft.getText()) return;
-    this.draft.leaveHistory();
     this.draft.setText(edited, edited.length);
   }
 
   private applyEditShortcut(shortcut: PromptEditShortcut): boolean | void {
     switch (shortcut.kind) {
       case "edit":
-        this.draft.applyEdit(shortcut.edit, {
-          keepHistoryRun: shortcut.keepHistoryRun === true,
-        });
+        this.draft.applyEdit(shortcut.edit);
         return;
       case "kill":
         this.applyKill(shortcut.edit);
@@ -472,9 +479,6 @@ export class StringViewPrompt implements StringComponent {
         return;
       case "history-down":
         this.draft.moveVertically("down");
-        return;
-      case "toggle-keyword":
-        this.keyword.toggleDismissal();
         return;
       case "bubble":
         return false;
@@ -495,5 +499,3 @@ export class StringViewPrompt implements StringComponent {
     if (this.draft.syncFromStore()) this.context?.requestRender();
   }
 }
-
-export { createQueuedEditHint } from "@/ui/input/queued-edit-hint.ts";

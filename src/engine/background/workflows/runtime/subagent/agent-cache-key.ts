@@ -1,8 +1,20 @@
 import { createHash } from "node:crypto";
-import type { OrchestrationMode } from "@/kernel/std/types/orchestration-mode.ts";
-import { WORKFLOW_AGENT_CACHE_KEYS } from "./agent-options.ts";
+import {
+  readAgentOptions,
+  WORKFLOW_AGENT_CACHE_KEYS,
+  WORKFLOW_AGENT_IDENTITY_KEYS,
+} from "./agent-options.ts";
 
 const AGENT_CACHE_KEY_VERSION = "v5";
+
+// v5 keys hash the name of the routing mode their run used, as earlier builds
+// called the Multi-provider off and on states.
+export const LEGACY_ROUTE_MODES = ["disabled", "default"] as const;
+export type LegacyRouteMode = (typeof LEGACY_ROUTE_MODES)[number];
+
+export function legacyRouteMode(multiProvider: boolean): LegacyRouteMode {
+  return multiProvider ? "default" : "disabled";
+}
 const CACHE_KEY_PARTICIPATING_KEYS = WORKFLOW_AGENT_CACHE_KEYS;
 
 function canonicalizeValue(value: unknown): unknown {
@@ -46,12 +58,12 @@ function computeAgentCacheDigest(
   prompt: string,
   options: unknown,
   identity: string,
-  orchestrationMode: OrchestrationMode,
+  routeMode: LegacyRouteMode,
 ): string {
   return createHash("sha256")
     .update(identity)
     .update("\0")
-    .update(orchestrationMode)
+    .update(routeMode)
     .update("\0")
     .update(prompt)
     .update("\0")
@@ -59,13 +71,53 @@ function computeAgentCacheDigest(
     .digest("hex");
 }
 
-export function deriveAgentCacheKey(
+export function deriveLegacyAgentCacheKey(
   prompt: string,
   options: unknown,
   structuralPath: string,
   prevKey: string,
-  orchestrationMode: OrchestrationMode = "disabled",
+  routeMode: LegacyRouteMode = "disabled",
 ): string {
   const identity = `${structuralPath}\0${prevKey}`;
-  return `${AGENT_CACHE_KEY_VERSION}:${computeAgentCacheDigest(prompt, options, identity, orchestrationMode)}`;
+  return `${AGENT_CACHE_KEY_VERSION}:${computeAgentCacheDigest(prompt, options, identity, routeMode)}`;
+}
+
+export function agentInputFingerprint(
+  prompt: string,
+  options: unknown,
+  toolProfile?: unknown,
+): string {
+  const opts = readAgentOptions(options);
+  const semantic = {
+    ...Object.fromEntries(WORKFLOW_AGENT_IDENTITY_KEYS.map((key) => [key, opts[key]])),
+    toolProfile,
+    ...(opts.routeIdentity
+      ? {
+          route: {
+            provider: opts.provider,
+            model: opts.model,
+            effort: opts.effort,
+          },
+        }
+      : {}),
+  };
+  return createHash("sha256")
+    .update(prompt)
+    .update("\0")
+    .update(JSON.stringify(canonicalizeValue(semantic)))
+    .digest("hex");
+}
+
+export function deriveAgentCacheKey(
+  prompt: string,
+  options: unknown,
+  structuralPath: string,
+  _prevKey = "",
+  toolProfile?: unknown,
+): string {
+  return `v6:${createHash("sha256")
+    .update(structuralPath)
+    .update("\0")
+    .update(agentInputFingerprint(prompt, options, toolProfile))
+    .digest("hex")}`;
 }

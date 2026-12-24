@@ -1,12 +1,18 @@
 import { afterEach, beforeAll, beforeEach, describe, expect, it, mock } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { runForkLoopInContext } from "@/engine/background/subagents/fork/loop-runner.ts";
 import type { ForkSpec } from "@/engine/background/subagents/fork/types.ts";
+import { buildProvider } from "@/engine/contract/build.ts";
 import { forceRefreshTokens } from "@/engine/providers/anthropic/auth.ts";
+import { config } from "@/engine/providers/anthropic/config.ts";
+import { anthropicErrorText } from "@/engine/providers/anthropic/error-text.ts";
+import { STANDARD_SIGN_IN } from "@/engine/providers/anthropic/request-sign-in.ts";
 import { anthropicStream } from "@/engine/providers/anthropic/stream.ts";
 import { registerAllBuiltins } from "@/engine/tools/register-builtins.ts";
+import { streamWithRetry } from "@/engine/transport/retry.ts";
+import { removeScratch } from "@/kernel/std/testing/remove-scratch.ts";
 import type { RequestContext } from "@/kernel/std/types/request.ts";
 import { saveFor } from "@/kernel/storage/credentials.ts";
 
@@ -23,7 +29,7 @@ beforeAll(() => {
 function ctx(): RequestContext {
   return {
     provider: "anthropic",
-    model: "claude-fable-5-1",
+    model: "claude-fable-5-2",
     effort: "high",
     permissionMode: "default",
     sessionId: "anthropic-401-stream",
@@ -56,8 +62,58 @@ describe("anthropic stream 401 refresh-then-retry", () => {
     if (savedEphemeralSessionsDir === undefined)
       delete process.env.OTHERSIDE_EPHEMERAL_SESSIONS_DIR;
     else process.env.OTHERSIDE_EPHEMERAL_SESSIONS_DIR = savedEphemeralSessionsDir;
-    if (credentialHome !== undefined) rmSync(credentialHome, { recursive: true, force: true });
+    if (credentialHome !== undefined) removeScratch(credentialHome);
     credentialHome = undefined;
+  });
+
+  it("retries a static key through eleven attempts and keeps the server's final auth detail", async () => {
+    await saveFor("anthropic", { apiKey: "fixture-key" });
+    const previousKey = process.env.ANTHROPIC_API_KEY;
+    const previousOverride = process.env.OTHERSIDE_MAX_RETRIES;
+    delete process.env.OTHERSIDE_MAX_RETRIES;
+    process.env.ANTHROPIC_API_KEY = "fixture-key";
+    let calls = 0;
+    globalThis.fetch = mock(async (input) => {
+      expect(String(input)).toContain("/messages");
+      calls += 1;
+      return Response.json(
+        { type: "error", error: { type: "authentication_error", message: "B12 invalid API key" } },
+        { status: 401 },
+      );
+    }) as unknown as typeof fetch;
+    const provider = buildProvider(config);
+    const runner = {
+      ...provider,
+      recoverableError: (error: unknown, request: RequestContext, attempt?: number) => {
+        const decision = provider.recoverableError(error, request, attempt);
+        return decision.kind === "retry" ? { ...decision, delayMs: 0 } : decision;
+      },
+    };
+    try {
+      const failure = await (async () => {
+        for await (const _ of streamWithRetry(ctx(), runner, { model: ctx().model })) {
+        }
+      })().then(
+        () => null,
+        (error: unknown) => error,
+      );
+      expect(calls).toBe(11);
+      expect(failure).toMatchObject({
+        meta: { rawDetail: "B12 invalid API key", providerContext: { status: 401, attempt: 11 } },
+      });
+      expect(
+        anthropicErrorText({
+          status: 401,
+          detail: (failure as { meta: { rawDetail: string } }).meta.rawDetail,
+          model: ctx().model,
+        }),
+      ).toBe("Please run /login · API Error: 401 B12 invalid API key");
+    } finally {
+      if (previousKey === undefined) delete process.env.ANTHROPIC_API_KEY;
+      else process.env.ANTHROPIC_API_KEY = previousKey;
+      if (previousOverride === undefined) delete process.env.OTHERSIDE_MAX_RETRIES;
+      else process.env.OTHERSIDE_MAX_RETRIES = previousOverride;
+    }
   });
 
   it("refreshes once on 401 when the access token rotates, then retries the request", async () => {
@@ -97,7 +153,7 @@ describe("anthropic stream 401 refresh-then-retry", () => {
     const chunks: string[] = [];
     for await (const chunk of anthropicStream(
       ctx(),
-      { model: "claude-fable-5-1" },
+      { model: "claude-fable-5-2" },
       new AbortController().signal,
     )) {
       chunks.push(new TextDecoder().decode(chunk));
@@ -129,7 +185,7 @@ describe("anthropic stream 401 refresh-then-retry", () => {
       await expect(async () => {
         for await (const _ of anthropicStream(
           ctx(),
-          { model: "claude-fable-5-1" },
+          { model: "claude-fable-5-2" },
           new AbortController().signal,
         )) {
         }
@@ -176,7 +232,7 @@ describe("anthropic stream 401 refresh-then-retry", () => {
 
     for await (const _ of anthropicStream(
       ctx(),
-      { model: "claude-fable-5-1" },
+      { model: "claude-fable-5-2" },
       new AbortController().signal,
     )) {
     }
@@ -219,9 +275,9 @@ describe("anthropic stream 401 refresh-then-retry", () => {
       );
     }) as unknown as typeof fetch;
 
-    const first = forceRefreshTokens();
+    const first = forceRefreshTokens(STANDARD_SIGN_IN);
     await refreshStartedPromise;
-    const second = forceRefreshTokens();
+    const second = forceRefreshTokens(STANDARD_SIGN_IN);
 
     expect(tokenCalls).toBe(1);
     releaseRefresh?.();
@@ -259,7 +315,7 @@ describe("anthropic stream 401 refresh-then-retry", () => {
     await expect(async () => {
       for await (const _ of anthropicStream(
         ctx(),
-        { model: "claude-fable-5-1" },
+        { model: "claude-fable-5-2" },
         new AbortController().signal,
       )) {
       }

@@ -1,6 +1,6 @@
 import { statSync } from "node:fs";
 import { basename } from "node:path";
-import { nativeVisionModel } from "@/engine/model/facts/capabilities.ts";
+import { prepareRequestImage } from "@/engine/contract/defaults/prepare-request-images.ts";
 import { canSendNatively, canSendPdfNatively } from "@/engine/model/facts/capabilities-runtime.ts";
 import {
   inspectPdf,
@@ -14,13 +14,13 @@ import {
 } from "@/engine/tools/_infra/pdf-read.ts";
 import {
   describeImageViaProvider,
+  imageParserRoute,
   type LoadedImage,
   loadImageFromDisk,
 } from "@/engine/tools/builtins/image/parse-image.ts";
 import { loadConfig } from "@/kernel/config/config.ts";
 import { getActivePasteStore } from "@/kernel/std/paste/registry.ts";
 import type { ToolCall, ToolResult, ToolResultContentBlock } from "@/kernel/std/types/message.ts";
-import type { ProviderId } from "@/kernel/std/types/provider-ids.ts";
 import type { RequestContext } from "@/kernel/std/types/request.ts";
 import { readScopeKey, readSetInsert } from "./state.ts";
 
@@ -36,17 +36,9 @@ export async function readImageBranch(
   const providerSupportsImages = canSendNatively(ctx.provider, ctx.model);
 
   let limitBytes = 20 * 1024 * 1024;
-  let parserProvider = ctx.provider;
-  if (!providerSupportsImages) {
-    const cfg = await loadConfig();
-    if (!nativeVisionModel(parserProvider) && !canSendNatively(parserProvider)) {
-      if (cfg.imageParserProvider) {
-        parserProvider = cfg.imageParserProvider as ProviderId;
-      }
-    }
-    if (parserProvider === "glm") {
-      limitBytes = 5 * 1024 * 1024;
-    }
+  const parser = providerSupportsImages ? null : imageParserRoute(ctx, await loadConfig());
+  if (parser !== null && "provider" in parser && parser.provider === "zai") {
+    limitBytes = 5 * 1024 * 1024;
   }
 
   const image = loadImageFromDisk(filePath, limitBytes);
@@ -67,12 +59,13 @@ export async function readImageBranch(
   if (providerSupportsImages) {
     return {
       tool_use_id: call.id,
-      content: [imageContentBlock(image)],
+      content: [sizedForRoute(imageContentBlock(image), ctx)],
       meta: { kind: "image", bytes: imageBytes },
     };
   }
 
-  const result = await describeImageViaProvider(ctx, image, "");
+  if (parser !== null && "error" in parser) return err(call.id, parser.error);
+  const result = await describeImageViaProvider(ctx, image, "", parser ? { route: parser } : {});
   if ("error" in result) return err(call.id, result.error);
 
   return {
@@ -84,6 +77,22 @@ export async function readImageBranch(
       visionModel: result.visionModel,
     },
   };
+}
+
+/**
+ * The image enters history already sized for the session's model, once. Every
+ * later request then finds it within limits and sends it as-is, instead of
+ * re-encoding each full-size screenshot on the request path; a switch to a route
+ * with tighter limits shrinks only what exceeds them.
+ */
+function sizedForRoute(block: ToolResultContentBlock, ctx: RequestContext): ToolResultContentBlock {
+  if (block.type !== "image") return block;
+  try {
+    return prepareRequestImage(block, { provider: ctx.provider, model: ctx.model });
+  } catch {
+    // The request path reports an image it cannot fit; the read itself still succeeds.
+    return block;
+  }
 }
 
 function imageContentBlock(image: LoadedImage): ToolResultContentBlock {
@@ -126,13 +135,13 @@ function validatePdfRange(toolUseId: string, pages: string): PdfRangeValidation 
   return { ok: true, range };
 }
 
-export function readPdfBranch(
+export async function readPdfBranch(
   call: ToolCall,
   ctx: RequestContext,
   filePath: string,
   pages: string | null,
-): ToolResult {
-  const inspected = inspectPdf(filePath);
+): Promise<ToolResult> {
+  const inspected = await inspectPdf(filePath, ctx.abortSignal);
   if (!inspected.ok) return err(call.id, inspected.error);
 
   let range: PdfPageRange | undefined;
@@ -140,7 +149,10 @@ export function readPdfBranch(
     const validated = validatePdfRange(call.id, pages);
     if (!validated.ok) return validated.error;
     range = validated.range;
-    if (range.firstPage > inspected.pageCount || range.lastPage > inspected.pageCount) {
+    if (
+      inspected.pageCount !== null &&
+      (range.firstPage > inspected.pageCount || range.lastPage > inspected.pageCount)
+    ) {
       return err(
         call.id,
         `Page range "${pages}" is outside this PDF's ${inspected.pageCount} pages.`,
@@ -149,7 +161,7 @@ export function readPdfBranch(
   }
 
   const supportsNativePdf = canSendPdfNatively(ctx.provider, ctx.model);
-  if (!range && inspected.pageCount > PDF_INLINE_PAGE_THRESHOLD) {
+  if (!range && inspected.pageCount !== null && inspected.pageCount > PDF_INLINE_PAGE_THRESHOLD) {
     return err(
       call.id,
       `This PDF has ${inspected.pageCount} pages, which is too many to read at once. Use the pages parameter to read specific page ranges (e.g., pages: "1-5"). Maximum ${PDF_MAX_PAGES_PER_READ} pages per request.`,
@@ -163,7 +175,10 @@ export function readPdfBranch(
     return {
       tool_use_id: call.id,
       content: [
-        { type: "text", text: `[PDF] ${filePath} — ${inspected.pageCount} page(s)` },
+        {
+          type: "text",
+          text: `[PDF] ${filePath} — ${inspected.pageCount === null ? "page count unknown" : `${inspected.pageCount} page(s)`}`,
+        },
         {
           type: "pdf",
           source: {

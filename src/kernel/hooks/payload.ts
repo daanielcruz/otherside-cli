@@ -1,4 +1,10 @@
-import { type EventCtx, envFor, type HookEvent } from "./events.ts";
+import {
+  type EventCtx,
+  envFor,
+  type HookBackgroundWork,
+  type HookEvent,
+  type HookInputBase,
+} from "./events.ts";
 
 const WIRE_NAMES: Record<HookEvent, string> = {
   preToolUse: "PreToolUse",
@@ -12,8 +18,8 @@ const WIRE_NAMES: Record<HookEvent, string> = {
   subagentStop: "SubagentStop",
   preCompact: "PreCompact",
   postCompact: "PostCompact",
-  taskCreated: "TaskCreated",
-  taskCompleted: "TaskCompleted",
+  preModelSwitch: "PreModelSwitch",
+  postModelSwitch: "PostModelSwitch",
   sessionStart: "SessionStart",
   sessionEnd: "SessionEnd",
   subagentStart: "SubagentStart",
@@ -34,6 +40,15 @@ const WIRE_NAMES: Record<HookEvent, string> = {
   WorktreeRemove: "WorktreeRemove",
 };
 
+const BASE_FIELDS: ReadonlyArray<readonly [keyof HookInputBase, string]> = [
+  ["sessionId", "session_id"],
+  ["transcriptPath", "transcript_path"],
+  ["cwd", "cwd"],
+  ["permissionMode", "permission_mode"],
+  ["agentId", "agent_id"],
+  ["agentType", "agent_type"],
+];
+
 export function wireNameFor(event: HookEvent): string {
   return WIRE_NAMES[event];
 }
@@ -42,14 +57,27 @@ export function payloadFor(ev: EventCtx): Record<string, unknown> {
   const out: Record<string, unknown> = { hook_event_name: wireNameFor(ev.kind) };
   for (const [key, value] of Object.entries(envFor(ev))) out[key.toLowerCase()] = value;
 
-  const ctx = ev.ctx as { sessionId?: unknown; transcriptPath?: unknown; cwd?: unknown };
-  if (typeof ctx.sessionId === "string") out.session_id = ctx.sessionId;
-  if (typeof ctx.transcriptPath === "string") out.transcript_path = ctx.transcriptPath;
-  if (typeof ctx.cwd === "string") out.cwd = ctx.cwd;
+  const base = ev.ctx as Partial<Record<keyof HookInputBase, unknown>>;
+  for (const [field, key] of BASE_FIELDS) {
+    const value = base[field];
+    if (typeof value === "string") out[key] = value;
+  }
 
   switch (ev.kind) {
+    case "preModelSwitch":
+    case "postModelSwitch": {
+      const {
+        sessionId: _sessionId,
+        cwd: _cwd,
+        transcriptPath: _transcriptPath,
+        ...fields
+      } = ev.ctx;
+      Object.assign(out, fields);
+      break;
+    }
     case "preToolUse":
       out.tool_input = parseToolInput(ev.ctx.toolInput);
+      assign(out, "tool_use_id", ev.ctx.toolUseId);
       break;
     case "postToolUse":
       out.tool_input = parseToolInput(ev.ctx.toolInput);
@@ -76,6 +104,19 @@ export function payloadFor(ev: EventCtx): Record<string, unknown> {
       break;
     case "stop":
       out.stop_hook_active = ev.ctx.stopHookActive === true;
+      assign(out, "last_assistant_message", ev.ctx.lastAssistantMessage);
+      assignBackgroundWork(out, ev.ctx);
+      break;
+    case "subagentStop":
+      delete out.subagent_id;
+      out.stop_hook_active = ev.ctx.stopHookActive === true;
+      out.agent_transcript_path = ev.ctx.agentTranscriptPath;
+      assign(out, "last_assistant_message", ev.ctx.lastAssistantMessage);
+      assignBackgroundWork(out, ev.ctx);
+      break;
+    case "preCompact":
+      assign(out, "trigger", ev.ctx.trigger);
+      assign(out, "custom_instructions", ev.ctx.customInstructions);
       break;
     case "stopFailure":
       assign(out, "last_assistant_message", ev.ctx.lastAssistantMessage);
@@ -128,6 +169,11 @@ function parseToolInput(value: string): unknown {
   } catch {
     return value;
   }
+}
+
+function assignBackgroundWork(out: Record<string, unknown>, work: HookBackgroundWork): void {
+  assign(out, "background_tasks", work.backgroundTasks);
+  assign(out, "session_crons", work.sessionCrons);
 }
 
 function assign(out: Record<string, unknown>, key: string, value: unknown): void {

@@ -1,15 +1,22 @@
 import { homedir } from "node:os";
+import { pathToFileURL } from "node:url";
 import type { Token, Tokens } from "marked";
+import { getTrackedCwd } from "@/kernel/std/state/cwd-state.ts";
 import { osc8FileLink, osc8UrlLink } from "@/terminal-runtime/terminal/hyperlink-sequences.js";
 import { terminalAllowsLinks } from "@/terminal-runtime/terminal/link-policy.js";
-import truncateAnsiString from "@/terminal-runtime/text/ansi-slice.js";
 import { wrapProse } from "@/terminal-runtime/text/ansi-wrap.js";
 import { stringWidth } from "@/terminal-runtime/text/cell-width.js";
 import { colorize, renderTextWithStyles } from "@/terminal-runtime/text/color-codes.js";
+import { wrapBoxRows } from "@/terminal-runtime/text/line-fold.js";
 import { stripAnsi } from "@/terminal-runtime/text/presentation-sequences.js";
 import type { TerminalTextStyle } from "@/terminal-runtime/text/style-model.js";
 import { isSyntaxHighlightingEnabled } from "@/ui/theme/syntax-highlighting.ts";
 import { Color, Glyph } from "@/ui/theme/theme.ts";
+import {
+  withCodeSpanPathLinks,
+  withFilePathLinks,
+  withUrlLinks,
+} from "@/ui/transcript/entry-text.ts";
 import { tokenize } from "@/ui/transcript/markdown/highlight.ts";
 import { lexMarkdown } from "@/ui/transcript/markdown/lexer.ts";
 
@@ -20,7 +27,15 @@ const TABLE_SAFETY_MARGIN = 4;
 const MIN_TABLE_COLUMN_WIDTH = 3;
 const MAX_HORIZONTAL_CELL_LINES = 4;
 
-export function renderMarkdownLines(source: string, width: number): string[] {
+interface MarkdownRenderOptions {
+  readonly links?: "local" | "remote";
+}
+
+export function renderMarkdownLines(
+  source: string,
+  width: number,
+  options: MarkdownRenderOptions = {},
+): string[] {
   if (source.trim().length === 0) return [];
 
   const content = source.replace(STRIPPED_PROMPT_TAGS, "").trim();
@@ -31,17 +46,22 @@ export function renderMarkdownLines(source: string, width: number): string[] {
   let textBlocks = "";
 
   const flushTextBlocks = (): void => {
-    const body = textBlocks.trim();
+    const body = textBlocks.trim().replace(/\n{3,}/g, "\n\n");
     if (body.length > 0) groups.push(wrapRows(body, columns));
     textBlocks = "";
   };
 
-  for (const token of lexMarkdown(content)) {
+  for (const token of lexMarkdown(content, { complete: options.links === "remote" })) {
     if (token.type === "table") {
       flushTextBlocks();
-      groups.push(renderTable(token as Tokens.Table, columns));
+      groups.push(renderTable(token as Tokens.Table, columns, options));
+    } else if (token.type === "code") {
+      flushTextBlocks();
+      const code = token as Tokens.Code;
+      const highlighted = highlightCode(code.text, code.lang);
+      groups.push(wrapBoxRows(highlighted, columns));
     } else {
-      textBlocks += formatToken(token, 0, null, null);
+      textBlocks += formatToken(token, 0, null, null, options);
     }
   }
   flushTextBlocks();
@@ -56,7 +76,13 @@ export function renderMarkdownLines(source: string, width: number): string[] {
 }
 
 function wrapRows(text: string, width: number): string[] {
-  return wrapProse(text, width);
+  return text.split(EOL).flatMap((line) => {
+    const marker = line.match(/^\s*(?:[-*+]|\d+\.) /)?.[0];
+    if (!marker || stringWidth(marker) >= width) return wrapProse(line, width);
+    const indent = " ".repeat(stringWidth(marker));
+    const rows = wrapProse(line.slice(marker.length), width - stringWidth(marker));
+    return rows.map((row, index) => (index === 0 ? marker : indent) + row);
+  });
 }
 
 function formatToken(
@@ -64,11 +90,12 @@ function formatToken(
   listDepth: number,
   orderedListNumber: number | null,
   parent: Token | null,
+  options: MarkdownRenderOptions,
 ): string {
   switch (token.type) {
     case "blockquote": {
       const inner = ((token as Tokens.Blockquote).tokens ?? [])
-        .map((child) => formatToken(child, 0, null, null))
+        .map((child) => formatToken(child, 0, null, null, options))
         .join("");
       const bar = renderTextWithStyles(Glyph.blockQuarter, { dim: true });
       return inner
@@ -84,30 +111,33 @@ function formatToken(
       const code = token as Tokens.Code;
       return `${highlightCode(code.text, code.lang)}${EOL}`;
     }
-    case "codespan":
-      return colorize((token as Tokens.Codespan).text, Color.inlineCode, "foreground");
+    case "codespan": {
+      const code = (token as Tokens.Codespan).text;
+      const linked = options.links === "remote" ? code : withCodeSpanPathLinks(code);
+      return colorize(linked, Color.inlineCode, "foreground");
+    }
     case "em": {
       const inner = ((token as Tokens.Em).tokens ?? [])
-        .map((child) => formatToken(child, 0, null, parent))
+        .map((child) => formatToken(child, 0, null, parent, options))
         .join("");
       return renderTextWithStyles(inner, { italic: true });
     }
     case "strong": {
       const inner = ((token as Tokens.Strong).tokens ?? [])
-        .map((child) => formatToken(child, 0, null, parent))
+        .map((child) => formatToken(child, 0, null, parent, options))
         .join("");
       return renderTextWithStyles(inner, { bold: true });
     }
     case "del": {
       const inner = ((token as Tokens.Del).tokens ?? [])
-        .map((child) => formatToken(child, 0, null, parent))
+        .map((child) => formatToken(child, 0, null, parent, options))
         .join("");
       return renderTextWithStyles(inner, { strikethrough: true });
     }
     case "heading": {
       const heading = token as Tokens.Heading;
       const inner = (heading.tokens ?? [])
-        .map((child) => formatToken(child, 0, null, null))
+        .map((child) => formatToken(child, 0, null, null, options))
         .join("");
       const styles: TerminalTextStyle =
         heading.depth === 1 ? { bold: true, italic: true, underline: true } : { bold: true };
@@ -120,18 +150,27 @@ function formatToken(
     case "link": {
       const link = token as Tokens.Link;
       if (link.href.startsWith("mailto:")) return link.href.replace(/^mailto:/, "");
-      const label = (link.tokens ?? []).map((child) => formatToken(child, 0, null, link)).join("");
+      const label = (link.tokens ?? [])
+        .map((child) => formatToken(child, 0, null, link, options))
+        .join("");
       const display = stripAnsi(label);
       return formatHyperlink(
         link.href,
         display.length > 0 && display !== link.href ? label : link.href,
+        options,
       );
     }
     case "list": {
       const list = token as Tokens.List;
       return list.items
         .map((item, index) =>
-          formatToken(item, listDepth, list.ordered ? Number(list.start) + index : null, list),
+          formatToken(
+            item,
+            listDepth,
+            list.ordered ? Number(list.start) + index : null,
+            list,
+            options,
+          ),
         )
         .join("");
     }
@@ -145,6 +184,7 @@ function formatToken(
               listDepth + 1,
               orderedListNumber,
               item,
+              options,
             )}`,
         )
         .join("");
@@ -152,7 +192,7 @@ function formatToken(
     case "paragraph": {
       const paragraph = token as Tokens.Paragraph;
       return `${(paragraph.tokens ?? [])
-        .map((child) => formatToken(child, 0, null, null))
+        .map((child) => formatToken(child, 0, null, null, options))
         .join("")}${EOL}`;
     }
     case "space":
@@ -167,18 +207,19 @@ function formatToken(
         const inner =
           (text.tokens ?? []).length > 0
             ? (text.tokens ?? [])
-                .map((child) => formatToken(child, listDepth, orderedListNumber, text))
+                .map((child) => formatToken(child, listDepth, orderedListNumber, text, options))
                 .join("")
-            : text.text;
+            : linkProse(text.text, options);
         return `${marker} ${inner}${EOL}`;
       }
       return (text.tokens ?? []).length > 0
-        ? (text.tokens ?? []).map((child) => formatToken(child, 0, null, text)).join("")
-        : text.text;
+        ? (text.tokens ?? []).map((child) => formatToken(child, 0, null, text, options)).join("")
+        : linkProse(text.text, options);
     }
     case "escape":
       return (token as Tokens.Escape).text;
     case "html":
+      return options.links === "remote" ? token.raw : "";
     case "def":
       return "";
     default:
@@ -186,8 +227,15 @@ function formatToken(
   }
 }
 
-function formatHyperlink(url: string, label: string): string {
-  if (!terminalAllowsLinks()) {
+/** A remote result links only its web addresses; the conversation's own prose links its file paths. */
+function linkProse(text: string, options: MarkdownRenderOptions): string {
+  return options.links === "remote" ? withUrlLinks(text) : withFilePathLinks(text);
+}
+
+function formatHyperlink(url: string, label: string, options: MarkdownRenderOptions): string {
+  const remote = options.links === "remote";
+  const safeRemote = /^https?:\/\/[^\s\x00-\x1f\x7f-\x9f]+$/i.test(url);
+  if ((remote && !safeRemote) || !terminalAllowsLinks()) {
     const plain = stripAnsi(label);
     if (plain !== url && url !== `http://${plain}` && url !== `https://${plain}`) {
       return `${label} (${url})`;
@@ -200,8 +248,17 @@ function formatHyperlink(url: string, label: string): string {
     : url.startsWith("/")
       ? url
       : null;
-  const linked = localPath ? osc8FileLink({ path: localPath, label }) : osc8UrlLink({ url, label });
+  const linked = localPath
+    ? osc8FileLink({ path: localPath, label })
+    : osc8UrlLink({ url: resolveRelativeFileHref(url, getTrackedCwd()), label });
   return renderTextWithStyles(linked, { color: "ansi:blueBright" });
+}
+
+function resolveRelativeFileHref(href: string, cwd: string): string {
+  if (/^[a-z][a-z\d+.-]*:/i.test(href)) return href;
+  const directoryUrl = pathToFileURL(cwd);
+  if (!directoryUrl.pathname.endsWith("/")) directoryUrl.pathname += "/";
+  return new URL(href, directoryUrl).href;
 }
 
 function formatListNumber(depth: number, value: number): string {
@@ -288,27 +345,43 @@ function highlightCode(text: string, languageName: string | undefined): string {
     .join("");
 }
 
-function formatCellTokens(tokens: Token[] | undefined): string {
-  return tokens?.map((token) => formatToken(token, 0, null, null)).join("") ?? "";
+function formatCellTokens(
+  tokens: Token[] | undefined,
+  options: MarkdownRenderOptions = {},
+): string {
+  return tokens?.map((token) => formatToken(token, 0, null, null, options)).join("") ?? "";
 }
 
-function renderTable(token: Tokens.Table, terminalWidth: number): string[] {
+function renderTable(
+  token: Tokens.Table,
+  terminalWidth: number,
+  options: MarkdownRenderOptions,
+): string[] {
   if (token.header.length === 0) return [];
 
-  const { widths, needsHardWrap } = calculateColumnWidths(token, terminalWidth);
-  const maxCellLines = calculateMaxCellLines(token, widths, needsHardWrap);
+  // Resolve cell markup once, under the caller's link policy, into literal text that
+  // no layout pass interprets again.
+  const resolveCell = (cell: Tokens.Table["header"][number]) => ({
+    ...cell,
+    tokens: [{ type: "escape", raw: cell.text, text: formatCellTokens(cell.tokens, options) }],
+  });
+  const cells: Tokens.Table = {
+    ...token,
+    header: token.header.map(resolveCell),
+    rows: token.rows.map((row) => row.map(resolveCell)),
+  };
+  const { widths, needsHardWrap } = calculateColumnWidths(cells, terminalWidth);
+  const maxCellLines = calculateMaxCellLines(cells, widths, needsHardWrap);
   const horizontal =
     maxCellLines <= MAX_HORIZONTAL_CELL_LINES
-      ? renderHorizontalTable(token, widths, needsHardWrap)
+      ? renderHorizontalTable(cells, widths, needsHardWrap)
       : [];
   const rows =
     horizontal.length > 0 && widestRow(horizontal) <= terminalWidth - TABLE_SAFETY_MARGIN
       ? horizontal
-      : renderVerticalTable(token, terminalWidth);
+      : renderVerticalTable(cells, terminalWidth);
 
-  return rows.map((row) =>
-    stringWidth(row) > terminalWidth ? truncateAnsiString(row, 0, terminalWidth) : row,
-  );
+  return rows.flatMap((row) => wrapProse(row, terminalWidth));
 }
 
 function calculateColumnWidths(

@@ -1,13 +1,17 @@
 import type { SlashCommand } from "@/commands/catalog.ts";
 import type { SlashContext, SlashResult } from "@/commands/types.ts";
+import { applyFolderContent } from "@/engine/folder-trust/apply.ts";
 import { pathIsDirectory, relocateSession } from "@/engine/session/relocate-cwd.ts";
-import { askGroup } from "@/kernel/channels/ask.ts";
-import { isPathTrusted, setPathTrusted } from "@/kernel/config/project-trust.ts";
+import type { UserConfig } from "@/kernel/config/config.ts";
+import { isPathTrusted } from "@/kernel/config/project-trust.ts";
 import { resolveConfig } from "@/kernel/config/resolver.ts";
+import { announceProjectMoved } from "@/kernel/config/settings-watch.ts";
+import { startSettingsWatch } from "@/kernel/hooks/config-change.ts";
 import { fireConfiguredHooks } from "@/kernel/hooks/handler.ts";
 import { cdRuleDenialMessage, evaluateCdPermission } from "@/kernel/permissions/cd.ts";
 import { expandPath } from "@/kernel/std/fs/expand-path.ts";
 import { canonicalizeCwd } from "@/kernel/std/fs/paths.ts";
+import { askFolderTrust, keepFolderTrust } from "@/ui/app/folder-trust-prompt.ts";
 
 export type CdTargetValidation =
   | { result: "ok"; directory: string }
@@ -57,29 +61,17 @@ function feedbackResult(cmd: SlashCommand, message: string): SlashResult {
   return { kind: "instant", command: cmd, feedback: message };
 }
 
-async function confirmTrust(directory: string): Promise<boolean> {
-  const result = await askGroup([
-    {
-      question: `Moving to a new directory:\n\n${directory}\nThis session hasn't worked here before. Is this a directory you created or one you trust?\nOtherside'll be able to read, edit, and execute files here.`,
-      header: "Directory trust",
-      multiSelect: false,
-      allowFreeform: false,
-      allowChat: false,
-      options: [
-        {
-          label: "No, stay put",
-          description: "",
-        },
-        {
-          label: "Yes, move here",
-          description: "",
-        },
-      ],
-    },
-  ]);
-  if (result.declined) return false;
-  const answer = result.answers[0]?.answer ?? "";
-  return answer.startsWith("Yes");
+/**
+ * After a move, everything a project contributes comes from the new directory:
+ * its settings (permission rules, hooks) resolve again under the launch flags,
+ * the settings watch follows them, and its skills, agents, plugins, and MCP
+ * servers load afresh.
+ */
+async function rehomeProject(ctx: SlashContext, dir: string): Promise<UserConfig> {
+  const config = await applyFolderContent(ctx.agent, dir);
+  startSettingsWatch(config, ctx.session.id, dir);
+  announceProjectMoved(dir);
+  return config;
 }
 
 export async function handleCd(
@@ -110,17 +102,23 @@ export async function handleCd(
 
   const finalPath = target.directory;
 
+  let unsavedTrust: string | null = null;
   if (!isPathTrusted(finalPath)) {
-    const accepted = await confirmTrust(finalPath);
-    if (!accepted) {
+    if ((await askFolderTrust(finalPath, "move")) !== "trust") {
       return feedbackResult(cmd, `Staying in ${ctx.session.cwd}`);
     }
-    await setPathTrusted(finalPath);
+    unsavedTrust = await keepFolderTrust(finalPath);
   }
 
   try {
     const { modelMessage } = await relocateSession(ctx.session, finalPath, "cd_command");
-    await fireConfiguredHooks(ctx.config ?? resolveConfig(baseCwd), "cwdChanged", {
+    let config = ctx.config ?? resolveConfig(finalPath);
+    try {
+      config = await rehomeProject(ctx, finalPath);
+    } catch {
+      // The move already stands; a project that fails to load keeps the config in force.
+    }
+    await fireConfiguredHooks(config, "cwdChanged", {
       kind: "cwdChanged",
       ctx: {
         oldCwd: baseCwd,
@@ -134,7 +132,8 @@ export async function handleCd(
     } catch {
       // Injection is best-effort; the cwd change still stands.
     }
-    return feedbackResult(cmd, `Moved to ${finalPath}`);
+    const moved = `Moved to ${finalPath}`;
+    return feedbackResult(cmd, unsavedTrust === null ? moved : `${moved}\n${unsavedTrust}`);
   } catch {
     return feedbackResult(
       cmd,

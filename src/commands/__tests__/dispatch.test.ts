@@ -1,7 +1,8 @@
 import { afterEach, beforeAll, beforeEach, describe, expect, it, mock } from "bun:test";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { registerBundledSkills } from "@/engine/corpus.ts";
 import type { LoadedPlugin } from "@/engine/plugins/loader.ts";
 import * as plugins from "@/engine/plugins/registry.ts";
 import { registerAllProviders } from "@/engine/providers/bootstrap.ts";
@@ -12,13 +13,22 @@ import {
   restoreGoalFromRecords,
 } from "@/engine/queue/state.ts";
 import { loadSessionForResume, Session, sessionPathForCwd } from "@/engine/session/index.ts";
-import type { UserConfig } from "@/kernel/config/config.ts";
+import * as skillsRegistry from "@/engine/skills/registry.ts";
+import { loadConfigSync, type UserConfig } from "@/kernel/config/config.ts";
+import { restoreEnvVar } from "@/kernel/std/testing/isolate-env.ts";
+import { removeScratch } from "@/kernel/std/testing/remove-scratch.ts";
 import {
   _resetAutoMemorySessionForTesting,
   isSessionMemoryEnabled,
 } from "@/kernel/storage/memory/session-toggle.ts";
-import { dispatch, listCompletions, looksLikeCommand, lookup } from "../dispatch.ts";
-import { commandHint } from "../hints.ts";
+import {
+  dispatch,
+  isLocalCommandInput,
+  listCompletions,
+  looksLikeCommand,
+  lookup,
+  slashCommandName,
+} from "../dispatch.ts";
 import type { SlashContext } from "../types.ts";
 
 let useMock = false;
@@ -97,20 +107,45 @@ describe("dispatch unknown commands", () => {
   });
 });
 
-describe("slash command hints", () => {
-  it("keeps every autocomplete hint concise", () => {
-    const commands = listCompletions("");
-    expect(commands.length).toBeGreaterThan(0);
-    for (const command of commands) {
-      const maxWords = command.name === "fork" ? 9 : 7;
-      expect(command.description.split(/\s+/).length).toBeLessThanOrEqual(maxWords);
-    }
+describe("local command input", () => {
+  it("names the command a slash submission runs", () => {
+    expect(slashCommandName("  /help me")).toBe("help");
+    expect(slashCommandName("/fixture-unknown-command")).toBe("fixture-unknown-command");
   });
 
-  it("uses a short hint for deep security review", () => {
-    expect(commandHint("deep-security-review", "an intentionally long skill description")).toBe(
-      "audit repository security",
-    );
+  it("treats a path at the start of a prompt as a message", () => {
+    expect(slashCommandName("/fixture-workspace/app broke the build")).toBeNull();
+    const rootEntry = readdirSync("/").find((name) => looksLikeCommand(name) && !lookup(name));
+    if (rootEntry === undefined) throw new Error("no command-shaped root entry to probe");
+    expect(slashCommandName(`/${rootEntry} is full`)).toBeNull();
+  });
+
+  it("counts shell lines and slash commands as local, prompts as model input", () => {
+    expect(isLocalCommandInput("!git status")).toBe(true);
+    expect(isLocalCommandInput("/help")).toBe(true);
+    expect(isLocalCommandInput("/fixture-workspace/app broke the build")).toBe(false);
+    expect(isLocalCommandInput("fix the build")).toBe(false);
+  });
+});
+
+describe("slash command hints", () => {
+  it("keeps every autocomplete hint concise, the bundled skills' included", () => {
+    const prior = skillsRegistry.snapshot();
+    skillsRegistry.clear();
+    try {
+      expect(registerBundledSkills()).toBeGreaterThan(0);
+      const commands = listCompletions("");
+      expect(commands.length).toBeGreaterThan(0);
+      for (const command of commands) {
+        const maxWords = command.name === "fork" ? 9 : 7;
+        expect({
+          name: command.name,
+          words: command.description.split(/\s+/).length <= maxWords,
+        }).toEqual({ name: command.name, words: true });
+      }
+    } finally {
+      skillsRegistry.replaceSnapshot(prior);
+    }
   });
 });
 
@@ -129,7 +164,7 @@ describe("goal command persistence", () => {
     _resetGoalsForTesting();
     if (previousConfigDir === undefined) delete process.env.OTHERSIDE_CONFIG_DIR;
     else process.env.OTHERSIDE_CONFIG_DIR = previousConfigDir;
-    rmSync(base, { recursive: true, force: true });
+    removeScratch(base);
   });
 
   it("writes an unmet goal status attachment to the transcript", async () => {
@@ -166,6 +201,21 @@ describe("goal command persistence", () => {
     expect(formatGoalStatusBar(restored!, setAt + 90 * 60_000)).toBe("◎ /goal active (1h)");
   });
 
+  it("opens the goal panel for a bare /goal and writes nothing", async () => {
+    const session = new Session("goal-panel-session", base);
+    const opened: string[] = [];
+    const context = {
+      session,
+      openOverlay: (name: string) => opened.push(name),
+    } as unknown as SlashContext;
+
+    const result = await dispatch("/goal", context);
+
+    expect(result.kind).toBe("panel");
+    expect(opened).toEqual(["goal"]);
+    expect(existsSync(sessionPathForCwd(base, session.id))).toBe(false);
+  });
+
   it("writes a terminal marker when the goal is cleared", async () => {
     const session = new Session("goal-clear-session", base);
     const context = { session } as SlashContext;
@@ -190,67 +240,30 @@ describe("goal command persistence", () => {
 });
 
 describe("config toggles via slash", () => {
+  let configDir: string;
+  const previous = process.env.OTHERSIDE_CONFIG_DIR;
+
+  beforeEach(() => {
+    configDir = mkdtempSync(join(tmpdir(), "slash-toggles-"));
+    process.env.OTHERSIDE_CONFIG_DIR = configDir;
+  });
+
   afterEach(() => {
-    useMock = false;
+    restoreEnvVar("OTHERSIDE_CONFIG_DIR", previous);
+    removeScratch(configDir);
   });
 
   it("toggles parallel tasks and accepts explicit on/off", async () => {
-    useMock = true;
-    lastUpdatedConfig = null;
     const off = { config: { parallelTasks: false } } as SlashContext;
     expect((await dispatch("/parallel", off)).feedback).toBe("Parallel tasks enabled");
-    expectLastUpdatedConfig({ parallelTasks: true });
+    expect(loadConfigSync().parallelTasks).toBe(true);
 
-    lastUpdatedConfig = null;
     const on = { config: { parallelTasks: true } } as SlashContext;
     expect((await dispatch("/parallel off", on)).feedback).toBe("Parallel tasks disabled");
-    expectLastUpdatedConfig({ parallelTasks: false });
+    expect(loadConfigSync().parallelTasks).toBe(false);
 
-    lastUpdatedConfig = null;
     expect((await dispatch("/parallel invalid", off)).feedback).toBe("Usage: /parallel [on|off]");
-    expect(lastUpdatedConfig).toBeNull();
-  });
-
-  it("accepts exact modes, cycles with no arg, and shares one persisted field", async () => {
-    useMock = true;
-    // The session broker is the mode SoT; the config write only seeds new sessions.
-    const sessionCtx = (initialMode: string): SlashContext => {
-      let mode = initialMode;
-      return {
-        broker: {
-          read: () => ({ orchestrationMode: mode }),
-          dispatch: (event: { kind: string; mode?: string }) => {
-            if (event.kind === "set_orchestration_mode" && event.mode) mode = event.mode;
-          },
-        },
-      } as unknown as SlashContext;
-    };
-
-    lastUpdatedConfig = null;
-    const disabled = sessionCtx("disabled");
-    expect((await dispatch("/multiprovider default", disabled)).feedback).toBe(
-      "Multiprovider set to default",
-    );
-    expectLastUpdatedConfig({ orchestrationMode: "default" });
-
-    lastUpdatedConfig = null;
-    const defaultMode = sessionCtx("default");
-    expect((await dispatch("/multiprovider", defaultMode)).feedback).toBe(
-      "Multiprovider set to feudalism",
-    );
-    expectLastUpdatedConfig({ orchestrationMode: "feudalism" });
-
-    lastUpdatedConfig = null;
-    expect((await dispatch("/multiprovider disabled", defaultMode)).feedback).toBe(
-      "Multiprovider set to disabled",
-    );
-    expectLastUpdatedConfig({ orchestrationMode: "disabled" });
-
-    lastUpdatedConfig = null;
-    expect((await dispatch("/multiprovider on", disabled)).feedback).toBe(
-      "Usage: /multiprovider [disabled|default|feudalism]",
-    );
-    expect(lastUpdatedConfig).toBeNull();
+    expect(loadConfigSync().parallelTasks).toBe(false);
   });
 });
 
@@ -263,7 +276,7 @@ describe("handleModel via dispatch", () => {
     const dummyCtx = {
       broker: {
         read: () => ({
-          model: "gemini-4-argon",
+          model: "gemini-4-carbon",
           provider: "antigravity",
           effort: "medium" as const,
         }),
@@ -271,12 +284,13 @@ describe("handleModel via dispatch", () => {
       },
     } as unknown as SlashContext;
 
-    const sameProvider = await dispatch("/model antigravity/gemini-3.8-flash", dummyCtx);
-    expect(sameProvider.feedback).toBe("Set model to Gemini 3.8 Flash");
+    const sameProvider = await dispatch("/model antigravity/gemini-4-hydrogen", dummyCtx);
+    expect(sameProvider.feedback).toBe("Set model to Gemini 4 Hydrogen");
     expect(sameProvider.pendingChange).toEqual({
       kind: "set_model",
       provider: "antigravity",
-      model: "gemini-3.8-flash",
+      model: "gemini-4-hydrogen",
+      requestedModel: "antigravity/gemini-4-hydrogen",
       persistDefault: true,
     });
 
@@ -286,6 +300,7 @@ describe("handleModel via dispatch", () => {
       kind: "set_model",
       provider: "deepseek",
       model: "deepseek-flash",
+      requestedModel: "deepseek/deepseek-flash",
       persistDefault: true,
     });
   });
@@ -341,12 +356,12 @@ describe("handleEffort via dispatch", () => {
     const result = await dispatch("/effort auto", dummyCtx);
 
     expect(result.kind).toBe("panel");
-    expect(result.feedback).toBe("Set effort auto (high)");
+    expect(result.feedback).toBe("Effort level set to auto");
     expect(result.pendingChange).toEqual({ kind: "set_effort", effort: "high" });
     expectLastUpdatedConfig({});
   });
 
-  it("persists ultracode on ultracode branch", async () => {
+  it("turns ultracode on for this session without saving it as a default", async () => {
     const dummyCtx = {
       broker: {
         read: () => ({
@@ -367,7 +382,40 @@ describe("handleEffort via dispatch", () => {
 
     expect(result.kind).toBe("panel");
     expect(result.pendingChange).toEqual({ kind: "set_ultracode", enabled: true });
-    expectLastUpdatedConfig({ ultracode: true });
+    expect(result.feedback).toBe(
+      "Ultracode on (this session only): dynamic workflows on every task. Effort stays high.",
+    );
+    expect(lastUpdatedConfig).toBeNull();
+  });
+
+  it("accepts explicit ultracode off without writing settings", async () => {
+    const context = {
+      broker: {
+        read: () => ({ model: "claude-opus-5-5", provider: "anthropic", effort: "high" }),
+      },
+      config: { enableWorkflows: false },
+    } as unknown as SlashContext;
+    lastUpdatedConfig = null;
+    useMock = true;
+    const result = await dispatch("/effort ultracode off", context);
+    expect(result.pendingChange).toEqual({ kind: "set_ultracode", enabled: false });
+    expect(result.feedback).toBe("Ultracode off.");
+    expect(lastUpdatedConfig).toBeNull();
+  });
+
+  it("uses the model's own levels in usage and rejects unsupported levels", async () => {
+    const context = {
+      broker: {
+        read: () => ({ model: "gemini-4-carbon", provider: "antigravity", effort: "medium" }),
+      },
+      config: { enableWorkflows: true },
+    } as unknown as SlashContext;
+    expect((await dispatch("/effort help", context)).feedback).toBe(
+      "Usage: /effort [low|medium|high|auto|ultracode [on|off]]",
+    );
+    const result = await dispatch("/effort max", context);
+    expect(result.pendingChange).toBeUndefined();
+    expect(result.feedback).toContain("Available: low, medium, high.");
   });
 });
 

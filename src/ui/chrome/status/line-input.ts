@@ -1,11 +1,16 @@
+import {
+  openSessionSignInId,
+  type SessionSignInDetail,
+  sessionSignInDetails,
+} from "@/engine/accounts/session-sign-in.ts";
 import { getProviderConfig } from "@/engine/contract/registry.ts";
 import { effortLevelsForModel, findModel } from "@/engine/model/catalog.ts";
 import { DEFAULT_OUTPUT_STYLE } from "@/harness/routines/output-styles/built-in.ts";
 import { capitalize } from "@/kernel/std/text/text.ts";
-import type { OrchestrationMode } from "@/kernel/std/types/orchestration-mode.ts";
 import { type ProviderId, providerDisplayName } from "@/kernel/std/types/provider-ids.ts";
 import type { PermissionMode } from "@/kernel/std/types/request.ts";
 import type { BrokerState } from "@/store/app-store/broker.ts";
+import { providerBadge } from "@/ui/chrome/sign-in-name.ts";
 
 export interface StatuslineInput {
   session_id: string;
@@ -14,6 +19,8 @@ export interface StatuslineInput {
     id: ProviderId;
     display_name: string;
   };
+  /** The session's extra sign-in of its provider; absent on the standard sign-in. */
+  sign_in?: SessionSignInDetail;
   model: {
     id: string;
     display_name: string;
@@ -55,6 +62,8 @@ export interface StatuslineInput {
 export interface BuildStatuslineInputArgs {
   state: BrokerState;
   sessionId: string;
+  /** An agent with no confirmed extra passes null; only the main thread reads the session. */
+  agentSignIn?: SessionSignInDetail | null;
   version: string;
   cwd: string;
   inputTokens?: number | undefined;
@@ -70,6 +79,7 @@ export interface BuildStatuslineInputArgs {
 export function buildStatuslineInput({
   state,
   sessionId,
+  agentSignIn,
   version,
   cwd,
   inputTokens = 0,
@@ -90,6 +100,7 @@ export function buildStatuslineInput({
   const baseName = model?.displayName ?? state.model;
   const kimiSuffix = state.provider === "kimi" ? `${baseName} Thinking` : baseName;
   const displayName = displayModelName(state, kimiSuffix);
+  const signIn = agentSignIn === undefined ? sessionSignIn(sessionId, state.provider) : agentSignIn;
   return {
     session_id: sessionId,
     cwd,
@@ -97,6 +108,7 @@ export function buildStatuslineInput({
       id: state.provider,
       display_name: providerDisplayName(state.provider),
     },
+    ...(signIn ? { sign_in: signIn } : {}),
     model: {
       id: state.model,
       display_name: displayName,
@@ -136,47 +148,51 @@ export function buildStatuslineInput({
   };
 }
 
-export function renderNativeStatusline(input: StatuslineInput): string {
+/** The session's extra sign-in of `provider` as the status line input names it, or none. */
+function sessionSignIn(sessionId: string, provider: ProviderId): SessionSignInDetail | undefined {
+  const id = sessionId === "" ? null : openSessionSignInId(sessionId, provider);
+  if (id === null) return undefined;
+  return sessionSignInDetails({ [provider]: id })[provider];
+}
+
+export function renderNativeStatusline(
+  input: StatuslineInput,
+  options?: { routePending: boolean },
+): string {
   const used =
     input.context_window.context_tokens ??
     input.context_window.total_input_tokens + input.context_window.total_output_tokens;
   const available = Math.max(0, input.context_window.context_window_size - used);
+  const badge = options?.routePending ? "" : providerBadge(input.provider.id, input.sign_in);
   return [
-    `[${input.provider.display_name}] ${input.model.display_name}`,
+    ...(badge ? [`${badge} ${input.model.display_name}`] : []),
     `${formatTokens(available, input.context_window.context_window_size)} available`,
     `${input.context_window.used_percentage}% used`,
   ].join(" · ");
 }
 
-// Transient notice shown for a few seconds at session start and whenever the
-// orchestration mode changes; it never renders as a permanent label.
-function orchestrationNoticeText(
-  mode: OrchestrationMode,
-  kind: "startup" | "switch",
-): string | null {
-  if (kind === "startup") {
-    if (mode === "disabled") return null;
-    return `Multiprovider orchestration is active in ${mode} mode`;
-  }
-  if (mode === "disabled") return "Multiprovider orchestration disabled";
-  return `Multiprovider orchestration set to ${mode} mode`;
+// Transient notice shown for a few seconds at session start while Multi-provider
+// is on, and whenever it is turned on or off; it never renders as a permanent label.
+function multiProviderNoticeText(on: boolean, kind: "startup" | "switch"): string | null {
+  if (kind === "startup") return on ? "Multi-provider is on" : null;
+  return on ? "Multi-provider turned on" : "Multi-provider turned off";
 }
 
 // Session-scoped dedup: the notice fires on the first observation of the
-// session (startup) and on a real mode change (switch) — never again for the
-// same mode, no matter how often the consuming component remounts.
-let observedOrchestrationMode: OrchestrationMode | null = null;
+// session (startup) and on a real change (switch) — never again for the same
+// state, no matter how often the consuming component remounts.
+let observedMultiProvider: boolean | null = null;
 
-export function nextOrchestrationNotice(mode: OrchestrationMode): string | null {
-  if (observedOrchestrationMode === mode) return null;
-  const kind = observedOrchestrationMode === null ? "startup" : "switch";
-  observedOrchestrationMode = mode;
-  return orchestrationNoticeText(mode, kind);
+export function nextMultiProviderNotice(on: boolean): string | null {
+  if (observedMultiProvider === on) return null;
+  const kind = observedMultiProvider === null ? "startup" : "switch";
+  observedMultiProvider = on;
+  return multiProviderNoticeText(on, kind);
 }
 
 /** Clears the session dedup so the next observation counts as startup. */
-export function resetOrchestrationNoticeState(): void {
-  observedOrchestrationMode = null;
+export function resetMultiProviderNoticeState(): void {
+  observedMultiProvider = null;
 }
 
 /**

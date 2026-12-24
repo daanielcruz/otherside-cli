@@ -1,5 +1,14 @@
-import { afterEach, describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it, spyOn } from "bun:test";
 import chalk from "chalk";
+import {
+  clear as clearBackgroundTasks,
+  setRoute as setTaskRoute,
+  setTaskStreamingOutput,
+  setTaskThinking,
+  setUsageSnapshot,
+  startTask,
+} from "@/engine/background/tasks/background.ts";
+import * as skillsRegistry from "@/engine/skills/registry.ts";
 import {
   ask as askPermission,
   clear as clearPermissionQueue,
@@ -8,15 +17,16 @@ import { dispatch } from "@/store/app-store/index.ts";
 import { setLiveOutputTokens } from "@/store/live-tokens/index.ts";
 import { generatorActiveRef, turnStartedAtRef } from "@/store/turn-run/index.ts";
 import { stringWidth } from "@/terminal-runtime/text/cell-width.js";
+import { renderTextWithStyles } from "@/terminal-runtime/text/color-codes.js";
 import { stripAnsi } from "@/terminal-runtime/text/presentation-sequences.js";
 import { compactProgressRatio, PROGRESS_BAR_WIDTH } from "@/ui/chrome/progress/compact-bar.ts";
-import { reasoningGlowColor } from "@/ui/chrome/progress/index.ts";
+import { reasoningGlowColor, shimmerSegments } from "@/ui/chrome/progress/index.ts";
 import {
   formatThinkingStatus,
   retryProgressRows,
   StringViewProgress,
 } from "@/ui/chrome/string-view-progress.ts";
-import { Glyph, GUTTER_HEAD } from "@/ui/theme/theme.ts";
+import { Color, Glyph } from "@/ui/theme/theme.ts";
 
 const originalColorLevel = chalk.level;
 chalk.level = 3;
@@ -216,8 +226,65 @@ describe("StringViewProgress compaction animation", () => {
       80,
       12_000,
     ).map(stripAnsi);
-    expect(rows[0]).toBe(`${Glyph.bullet} HTTP 429: Rate limited`);
-    expect(rows[1]).toBe(`${GUTTER_HEAD}Retrying in 3s · attempt 2/5`);
+    expect(rows[0]).toEndWith("API error · Retrying in 3s · attempt 2/4");
+    expect(rows[1]).toBe("");
+  });
+});
+
+describe("retry attempt feedback", () => {
+  const status = {
+    attempt: 1,
+    maxAttempts: 11,
+    delayMs: 5_000,
+    startedAt: 10_000,
+    reason: "connection unavailable",
+  };
+
+  it("keeps the countdown until its exact deadline", () => {
+    expect(stripAnsi(retryProgressRows(status, 160, 14_999)[0] ?? "")).toEndWith(
+      "API error · Retrying in 1s · attempt 1/10",
+    );
+  });
+
+  it("shimmers the retry label from the exact deadline throughout the in-flight attempt", () => {
+    for (const now of [15_000, 15_240, 17_000]) {
+      const row = retryProgressRows(status, 160, now)[0] ?? "";
+      expect(stripAnsi(row)).toEndWith("API error · Retrying… · attempt 1/10");
+      const { before, shimmer, after } = shimmerSegments("Retrying…", now);
+      const label =
+        renderTextWithStyles(before, { color: Color.muted }) +
+        renderTextWithStyles(shimmer, { color: Color.primaryGlow, bold: true }) +
+        renderTextWithStyles(after, { color: Color.muted });
+      expect(row).toContain(label);
+    }
+    const highlighted = renderTextWithStyles("R", { color: Color.primaryGlow, bold: true });
+    expect(highlighted).not.toBe("R");
+    const labels = [15_000, 15_240, 17_000].map((now) => {
+      const { before, shimmer, after } = shimmerSegments("Retrying…", now);
+      return [before, shimmer, after];
+    });
+    expect(new Set(labels.map((label) => JSON.stringify(label))).size).toBeGreaterThan(1);
+  });
+
+  it("starts a fresh countdown when the next failure arrives", () => {
+    expect(stripAnsi(retryProgressRows(status, 160, 17_000)[0] ?? "")).toContain("Retrying…");
+    const next = { ...status, attempt: 2, startedAt: 17_000 };
+    const row = retryProgressRows(next, 160, 17_000)[0] ?? "";
+    expect(stripAnsi(row)).toEndWith("API error · Retrying in 5s · attempt 2/10");
+    expect(row).not.toContain("\u001b[1m");
+  });
+
+  it("clears the retry label when the successful attempt resumes the turn", () => {
+    generatorActiveRef.current = true;
+    dispatch({ type: "view/setRetryStatus", status: { ...status, startedAt: Date.now() - 6_000 } });
+    const progress = new StringViewProgress();
+    expect(progress.render(160).map(stripAnsi).join("\n")).toContain("Retrying…");
+    dispatch({ type: "view/setRetryStatus", status: null });
+    const rows = progress.render(160).map(stripAnsi).join("\n");
+    expect(rows).not.toContain("Retrying");
+    expect(rows).toContain("Thinking");
+    generatorActiveRef.current = false;
+    expect(progress.render(160)).toEqual([]);
   });
 });
 
@@ -245,5 +312,68 @@ describe("StringViewProgress idles on the generator flag alone", () => {
     generatorActiveRef.current = false;
 
     expect(progress.render(80)).toEqual([]);
+  });
+});
+
+describe("StringViewProgress turn tip", () => {
+  it("reads the command list once per turn, however many frames draw the tip", () => {
+    generatorActiveRef.current = true;
+    turnStartedAtRef.current = Date.now() - 2_000;
+    dispatch({ type: "view/setTurnTipIndex", index: 3 });
+    const listed = spyOn(skillsRegistry, "list");
+    try {
+      const progress = new StringViewProgress();
+      const frames = Array.from({ length: 5 }, () => progress.render(80).map(stripAnsi));
+      const tip = frames[0]!.find((row) => row.includes("Tip:"));
+      expect(tip).toBeDefined();
+      expect(frames.every((rows) => rows.includes(tip!))).toBe(true);
+      expect(listed).toHaveBeenCalledTimes(1);
+
+      dispatch({ type: "view/setTurnTipIndex", index: 4 });
+      progress.render(80);
+      expect(listed).toHaveBeenCalledTimes(2);
+    } finally {
+      listed.mockRestore();
+    }
+  });
+});
+
+describe("StringViewProgress when viewing a subagent", () => {
+  afterEach(() => {
+    dispatch({ type: "view/setViewingAgent", id: null });
+    clearBackgroundTasks();
+  });
+
+  it("never leaks parent reasoning animation, spinner arrow, or live tokens into the subagent", () => {
+    generatorActiveRef.current = true;
+    turnStartedAtRef.current = Date.now() - 5_000;
+    setLiveOutputTokens(1_900);
+    dispatch({ type: "view/setThinkingStatus", status: "thinking" });
+    dispatch({ type: "view/setSpinnerMode", mode: "responding" });
+
+    const task = startTask({
+      parentToolCallId: "call-sub",
+      agentName: "Generalist",
+      isBackgrounded: true,
+    });
+    setTaskRoute(task.id, { provider: "codex", model: "gpt-6-luna" }, "low");
+    setUsageSnapshot(task.id, { inputTokens: 4_000, outputTokens: 140 });
+    dispatch({ type: "view/setViewingAgent", id: task.id });
+
+    const progress = new StringViewProgress();
+    const initialRow = stripAnsi(progress.render(120)[0] ?? "");
+    expect(initialRow).toContain("Running…");
+    expect(initialRow).toContain(`${Glyph.arrowUp} 4.1k tokens`);
+    expect(initialRow).not.toContain("reasoning");
+    expect(initialRow).not.toContain("1.9k");
+
+    setTaskThinking(task.id, true);
+    const thinkingRow = stripAnsi(progress.render(120)[0] ?? "");
+    expect(thinkingRow).toContain("reasoning with low effort");
+
+    setTaskStreamingOutput(task.id, true);
+    const respondingRow = stripAnsi(progress.render(120)[0] ?? "");
+    expect(respondingRow).toContain(`${Glyph.arrowDown} 4.1k tokens`);
+    expect(respondingRow).not.toContain("reasoning with");
   });
 });

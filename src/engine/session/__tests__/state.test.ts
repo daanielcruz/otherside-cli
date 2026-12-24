@@ -3,12 +3,19 @@ import { registerAllProviders } from "@/engine/providers/bootstrap.ts";
 import type { UserConfig } from "@/kernel/config/config.ts";
 import type { EffortLevel } from "@/kernel/std/types/effort.ts";
 import type { BrokerHandle, BrokerState } from "@/kernel/std/types/request.ts";
-import type { SessionMetaRecord, SessionRecord } from "../record/index.ts";
+import {
+  lineToRecords,
+  SessionChain,
+  type SessionMetaRecord,
+  type SessionRecord,
+  serializeRecord,
+} from "../record/index.ts";
 import { restoreBrokerStateOnRewind } from "../rewind.ts";
 import {
   latestContextUsageSnapshotFromSessionRecords,
   resolveSessionBrokerState,
   type SessionBrokerState,
+  sessionMetaFromBrokerState,
 } from "../state.ts";
 
 registerAllProviders();
@@ -29,6 +36,49 @@ function meta(fields: Partial<SessionMetaRecord>): SessionMetaRecord {
     ...fields,
   };
 }
+
+describe("permission mode persistence", () => {
+  it("round-trips a mode selected without sending another prompt", () => {
+    const record = meta({ permissionMode: "accept-edits" });
+    const line = serializeRecord(record, new SessionChain(), {
+      sessionId: "session",
+      cwd: "/workspace",
+    });
+    expect(lineToRecords(line)).toContainEqual(
+      expect.objectContaining({ type: "session_meta", permissionMode: "accept-edits" }),
+    );
+  });
+  it("restores a newer mode even when resume projects configuration before messages", () => {
+    const restored = resolveSessionBrokerState(
+      [
+        meta({ permissionMode: "yolo", ts: "2026-07-03T00:00:00.001Z" }),
+        {
+          type: "user_message",
+          content: "hello",
+          permissionMode: "default",
+          ts: "2026-07-03T00:00:00Z",
+        },
+      ],
+      FALLBACK,
+    );
+    expect(restored.permissionMode).toBe("yolo");
+  });
+  it("lets a newer prompt's mode supersede the initial configuration", () => {
+    const restored = resolveSessionBrokerState(
+      [
+        meta({ permissionMode: "default", ts: "2026-07-03T00:00:00Z" }),
+        {
+          type: "user_message",
+          content: "hello",
+          permissionMode: "accept-edits",
+          ts: "2026-07-03T00:00:00.001Z",
+        },
+      ],
+      FALLBACK,
+    );
+    expect(restored.permissionMode).toBe("accept-edits");
+  });
+});
 
 describe("resolveSessionBrokerState — ultracode restore", () => {
   it("restores ultracode=true recorded by the session", () => {
@@ -61,34 +111,60 @@ describe("resolveSessionBrokerState — ultracode restore", () => {
   });
 });
 
-describe("resolveSessionBrokerState — orchestration mode restore", () => {
-  it("restores the session's own recorded mode over the fallback", () => {
-    const res = resolveSessionBrokerState([meta({ orchestrationMode: "default" })], {
+describe("resolveSessionBrokerState — Multi-provider restore", () => {
+  it("restores the session's own recorded setting over the fallback", () => {
+    const res = resolveSessionBrokerState([meta({ multiProvider: true })], {
       ...FALLBACK,
-      orchestrationMode: "feudalism",
+      multiProvider: false,
     });
-    expect(res.orchestrationMode).toBe("default");
+    expect(res.multiProvider).toBe(true);
   });
 
-  it("takes the last recorded mode when it changes across metas", () => {
+  it("takes the last recorded setting when it changes across metas", () => {
     const res = resolveSessionBrokerState(
-      [meta({ orchestrationMode: "feudalism" }), meta({ orchestrationMode: "disabled" })],
+      [meta({ multiProvider: true }), meta({ multiProvider: false })],
       FALLBACK,
     );
-    expect(res.orchestrationMode).toBe("disabled");
+    expect(res.multiProvider).toBe(false);
   });
 
-  it("keeps the fallback mode when no record carries one, and drops invalid values", () => {
-    const noRecord = resolveSessionBrokerState([meta({})], {
+  it("keeps the fallback when no record carries one, and drops invalid values", () => {
+    const noRecord = resolveSessionBrokerState([meta({})], { ...FALLBACK, multiProvider: true });
+    expect(noRecord.multiProvider).toBe(true);
+    const invalid = resolveSessionBrokerState(
+      [meta({ multiProvider: "yes" as unknown as boolean })],
+      { ...FALLBACK, multiProvider: true },
+    );
+    expect(invalid.multiProvider).toBe(true);
+  });
+
+  it.each([
+    ["default", true],
+    ["disabled", false],
+    ["feudalism", false],
+  ] as const)("reads an earlier build's %s routing mode as on: %p", (mode, on) => {
+    const res = resolveSessionBrokerState([meta({ orchestrationMode: mode })], {
       ...FALLBACK,
-      orchestrationMode: "default",
+      multiProvider: !on,
     });
-    expect(noRecord.orchestrationMode).toBe("default");
-    const invalid = resolveSessionBrokerState([meta({ orchestrationMode: "bogus" })], {
-      ...FALLBACK,
-      orchestrationMode: "default",
-    });
-    expect(invalid.orchestrationMode).toBe("default");
+    expect(res.multiProvider).toBe(on);
+  });
+
+  it("never writes the earlier routing mode into a new meta record", () => {
+    const record = sessionMetaFromBrokerState(
+      { cwd: "/fixture", storageCwd: "/fixture" },
+      {
+        provider: "anthropic",
+        model: "claude-sonnet-5-5",
+        effort: "high",
+        fastMode: false,
+        ultracode: false,
+        multiProvider: true,
+      },
+      "2026-07-03T00:00:00Z",
+    );
+    expect(record.multiProvider).toBe(true);
+    expect(record).not.toHaveProperty("orchestrationMode");
   });
 });
 
@@ -134,10 +210,92 @@ describe("resolveSessionBrokerState — route restore", () => {
 
   it("takes the last meta when the route changes across metas", () => {
     const res = resolveSessionBrokerState(
-      [meta({ model: "claude-fable-5-1" }), meta({ model: "claude-opus-5-5" })],
+      [meta({ model: "claude-fable-5-2" }), meta({ model: "claude-opus-5-5" })],
       FALLBACK,
     );
     expect(res.model).toBe("claude-opus-5-5");
+  });
+
+  it("resumes an unknown provider through the fallback provider's model resolution", () => {
+    const fallback: SessionBrokerState = {
+      provider: "codex",
+      model: "gpt-6-astra",
+      effort: "high",
+    };
+    const res = resolveSessionBrokerState(
+      [meta({ provider: "retired-provider", model: "retired-model", effort: "high" })],
+      fallback,
+    );
+    expect(res.provider).toBe("codex");
+    expect(res.model).toBe("gpt-6.3-astra");
+    expect(res.effort).toBe("high");
+  });
+
+  it.each([
+    "gpt-5.6-terra",
+    "gpt-5.6-terra[1m]",
+  ])("restores retired Terra route %s through metadata, stamps, and fallback state", (model) => {
+    const fallback: SessionBrokerState = { provider: "codex", model, effort: "high" };
+    for (const records of [
+      [],
+      [meta({ provider: "codex", model, effort: "high" })],
+      [assistantStamp("codex", model)],
+    ]) {
+      expect(resolveSessionBrokerState(records, fallback)).toMatchObject({
+        provider: "codex",
+        model: "gpt-6.1-terra",
+        effort: "high",
+      });
+    }
+  });
+
+  it.each([
+    "gemini-3.8-flash",
+    "gemini-3.7-flash",
+    "gemini-3.6-flash",
+    "gemini-3.1-pro",
+  ])("restores retired Gemini route %s on Gemini 4 Hydrogen at its saved effort", (model) => {
+    const fallback: SessionBrokerState = { provider: "antigravity", model, effort: "low" };
+    for (const records of [[], [meta({ provider: "antigravity", model, effort: "low" })]]) {
+      expect(resolveSessionBrokerState(records, fallback)).toMatchObject({
+        provider: "antigravity",
+        model: "gemini-4-hydrogen",
+        effort: "low",
+      });
+    }
+    expect(
+      resolveSessionBrokerState([assistantStamp("antigravity", model)], fallback),
+    ).toMatchObject({ provider: "antigravity", model: "gemini-4-hydrogen" });
+  });
+
+  it.each([
+    "low",
+    "medium",
+    "high",
+  ] as const)("restores a session saved on Gemini 4 Argon at %s on Gemini 4 Carbon at that effort", (effort) => {
+    const model = "gemini-4-argon";
+    const fallback: SessionBrokerState = { provider: "antigravity", model, effort };
+    for (const records of [[], [meta({ provider: "antigravity", model, effort })]]) {
+      expect(resolveSessionBrokerState(records, fallback)).toMatchObject({
+        provider: "antigravity",
+        model: "gemini-4-carbon",
+        effort,
+      });
+    }
+    expect(
+      resolveSessionBrokerState([assistantStamp("antigravity", model)], fallback),
+    ).toMatchObject({ provider: "antigravity", model: "gemini-4-carbon" });
+  });
+
+  it.each([
+    ["anthropic", "claude-fable-5-1", "claude-opus-5-6"],
+    ["anthropic", "claude-mythos-5-1", "claude-opus-5-6"],
+    ["antigravity", "gpt-oss-120b-medium", "gemini-4-hydrogen"],
+    ["antigravity", "claude-sonnet-4-6", "gemini-4-hydrogen"],
+    ["antigravity", "claude-opus-4-6-thinking", "gemini-4-hydrogen"],
+  ] as const)("restores a session saved on %s/%s on the provider default", (provider, model, expected) => {
+    const res = resolveSessionBrokerState([meta({ provider, model, effort: "high" })], FALLBACK);
+    expect(res).toMatchObject({ provider, model: expected });
   });
 
   it("restarts a model the catalog no longer offers on its provider's default", () => {
@@ -145,7 +303,7 @@ describe("resolveSessionBrokerState — route restore", () => {
       [meta({ model: "claude-retired-1", effort: "xhigh" })],
       FALLBACK,
     );
-    expect(res.model).toBe("claude-opus-5-5");
+    expect(res.model).toBe("claude-opus-5-6");
     expect(res.effort).toBe("xhigh");
   });
 });
@@ -159,7 +317,7 @@ describe("restoreBrokerStateOnRewind", () => {
       fastMode: false,
       ultracode: true,
       permissionMode: "default",
-      orchestrationMode: "disabled",
+      multiProvider: false,
     };
     const broker: BrokerHandle = {
       read: () => state,
@@ -221,6 +379,22 @@ describe("restoreBrokerStateOnRewind", () => {
 
     expect(restored.ultracode).toBe(false);
     expect(restored.effort).toBe("xhigh");
+  });
+
+  it("never switches the active provider or model back to the historic turn's route", () => {
+    const restored = restore({
+      provider: "anthropic",
+      model: "claude-opus-4-6",
+      effort: "low",
+      fastMode: true,
+      ultracode: false,
+    });
+
+    expect(restored.provider).toBe("codex");
+    expect(restored.model).toBe("test-model");
+    expect(restored.effort).toBe("high");
+    expect(restored.fastMode).toBe(false);
+    expect(restored.ultracode).toBe(true);
   });
 });
 

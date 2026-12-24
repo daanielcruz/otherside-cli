@@ -62,10 +62,10 @@ function makeCtx(messages: Message[]): SlashContext {
             effort: null,
             fastMode: false,
             permissionMode: "default",
-            orchestrationMode: "feudalism",
+            multiProvider: true,
           }),
         },
-        config: { quotaFallback: false },
+        config: {},
       },
       injections: { push: () => {} },
       sessionAllowedToolPatterns: new Set(),
@@ -120,8 +120,7 @@ describe("handleFork", () => {
     await Bun.sleep(20);
     expect(dispatchFork).toHaveBeenCalled();
     const parentCtx = dispatchFork.mock.calls.at(-1)?.[1];
-    expect(parentCtx?.orchestrationMode).toBe("feudalism");
-    expect(parentCtx?.quotaFallbackEnabled).toBe(false);
+    expect(parentCtx?.multiProvider).toBe(true);
     expect(parentCtx?.additionalWorkingDirectories).toEqual(new Set(["/tmp/shared"]));
     expect(parentCtx?.parentMessages).toEqual([
       { role: "user", content: [{ type: "text", text: "hi" }] },

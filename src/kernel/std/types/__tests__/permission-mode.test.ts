@@ -1,5 +1,5 @@
 import { describe, expect, it } from "bun:test";
-import { parsePermissionMode } from "@/kernel/std/types/permission-mode.ts";
+import { parsePermissionMode, permissionModeToWire } from "@/kernel/std/types/permission-mode.ts";
 
 describe("parsePermissionMode", () => {
   it("accepts every current mode as itself", () => {
@@ -16,5 +16,13 @@ describe("parsePermissionMode", () => {
     expect(parsePermissionMode("garbage")).toBeUndefined();
     expect(parsePermissionMode(undefined)).toBeUndefined();
     expect(parsePermissionMode(3)).toBeUndefined();
+  });
+});
+
+describe("permissionModeToWire", () => {
+  it("maps internal modes to their camelCase wire values", () => {
+    expect(permissionModeToWire("default")).toBe("default");
+    expect(permissionModeToWire("accept-edits")).toBe("acceptEdits");
+    expect(permissionModeToWire("yolo")).toBe("bypassPermissions");
   });
 });

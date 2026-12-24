@@ -3,6 +3,7 @@ import {
   renderWorkflowHeader,
   tallyWorkflowAgentCounts,
 } from "@/engine/background/workflows/runtime/progress/merge.ts";
+import { workflowCountText } from "@/engine/background/workflows/runtime/store/progress.ts";
 import type { WorkflowAgentStatus } from "@/engine/background/workflows/runtime/store/types.ts";
 import { clamp } from "@/kernel/std/math.ts";
 import { formatDuration, formatTokens } from "@/kernel/std/text/format.ts";
@@ -38,16 +39,18 @@ import {
 } from "@/ui/panels/workflows/detail-panes.ts";
 import {
   agentIdleSeconds,
+  agentModelName,
   agentRowMeta,
   agentStatusLabel,
-  isPromptExpandable,
   META_SEPARATOR,
   mergedPhases,
   PROMPT_PREVIEW_MAX_LINES,
   phaseGlyph,
   type WorkflowListItem,
+  workflowRecoverySummary,
 } from "@/ui/panels/workflows/items.ts";
 import { Color, Glyph } from "@/ui/theme/theme.ts";
+import { detailFooterHints } from "./detail-keys.ts";
 
 const CONTENT_PAD = 2;
 const DETAIL_ROW_WIDTH = 16;
@@ -215,7 +218,7 @@ export function renderWorkflowDetail(input: {
             columnRows,
           ),
         },
-        leftWidth: PHASE_PANE_WIDTH,
+        leftWidth: PHASE_PANE_WIDTH + (phases.some((row) => (row.skippedCount ?? 0) > 0) ? 12 : 0),
       },
       contentWidth,
       paneRows,
@@ -290,6 +293,8 @@ function headerLines(
   const lines = [renderTextWithStyles(header.name, { color: Color.panelAccent, bold: true })];
   if (header.subtext) lines.push(renderTextWithStyles(header.subtext, { color: Color.muted }));
   lines.push(renderTextWithStyles(header.stats, { color: Color.muted }));
+  const recovery = workflowRecoverySummary(item);
+  if (recovery) lines.push(renderTextWithStyles(recovery, { color: Color.muted }));
   lines.push("");
   return lines;
 }
@@ -305,7 +310,8 @@ function phaseListLines(
   for (let index = 0; index < phases.length; index++) {
     const row = phases[index]!;
     const selected = index === phaseCursor;
-    const countsText = row.totalCount > 0 ? `${row.doneCount}/${row.totalCount}` : "";
+    const countsText =
+      row.totalCount > 0 ? workflowCountText(row.doneCount, row.totalCount, row.skippedCount) : "";
     lines.push(
       renderPanelRowLine(
         {
@@ -421,7 +427,8 @@ function agentCardLines(input: {
   const lines: string[] = [];
 
   const meta: string[] = [];
-  if (agent.model != null) meta.push(agent.model);
+  const model = agentModelName(agent);
+  if (model) meta.push(model);
   if (agent.agentType != null) meta.push(agent.agentType);
   if (agent.cached === true) meta.push("from resume journal");
   if (agent.isolation != null) meta.push(agent.isolation);
@@ -589,51 +596,4 @@ function outcomeLines(
   return lines;
 }
 
-export function detailFooterHints(input: {
-  item: WorkflowListItem;
-  phases: MergedPhase[];
-  agent: WorkflowAgentStatus | undefined;
-  workflowActive: boolean;
-  detailLevel: DetailLevel;
-  agentFilter: AgentFilter;
-}): [string, string][] {
-  const { item, phases, agent, workflowActive, detailLevel, agentFilter } = input;
-  const hints: [string, string][] = [];
-  const agentStatus = agent ? agentStatusLabel({ agent, workflowActive }) : undefined;
-  // A queued agent has no fork to steer yet, so the control keys wait for it to start.
-  const canControlAgent =
-    workflowActive &&
-    detailLevel === "agent" &&
-    agent?.agentId !== undefined &&
-    agentStatus === "running";
-  const promptExpandable = detailLevel === "agent" && agent ? isPromptExpandable(agent) : false;
-  const filterLabel = agentFilterLabel(agentFilter);
-
-  if (detailLevel === "agent") {
-    hints.push(["↑↓", "agent"]);
-    hints.push(["j/k", "scroll"]);
-    if (promptExpandable) hints.push(["p", "prompt"]);
-    if (canControlAgent) {
-      hints.push(["r", "restart"]);
-      hints.push(["s", "skip"]);
-    }
-  } else if (phases.length > 0) {
-    hints.push(["↑↓", "select"]);
-    hints.push(["Enter", "open"]);
-  }
-  if (detailLevel === "agents" && phases.length > 0) {
-    hints.push(["f", filterLabel === undefined ? "filter" : `filter: ${filterLabel}`]);
-  }
-  if (workflowActive && detailLevel === "phases") {
-    hints.push(["x", "stop"]);
-    hints.push(["p", "pause"]);
-  } else if (workflowActive) {
-    hints.push(["Space", "pause"]);
-  }
-  if (item.status === "paused" && item.scriptPath !== undefined) {
-    hints.push(["Space", "resume"]);
-  }
-  hints.push(["←/Esc", "back"]);
-  if (item.script.length > 0 && !canControlAgent) hints.push(["s", "save"]);
-  return hints;
-}
+export { detailFooterHints } from "./detail-keys.ts";

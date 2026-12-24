@@ -123,7 +123,7 @@ describe("request image preparation", () => {
       [],
     ) as Message[];
     const codex = captureCodex.translateRequest(
-      context("codex", "gpt-5.6-terra"),
+      context("codex", "gpt-6.1-terra"),
       messages,
       [],
     ) as Message[];
@@ -183,6 +183,42 @@ describe("request image preparation", () => {
 
     expect(prepared).toBe(messages);
     expect(JSON.stringify(prepared)).toBe(JSON.stringify(messages));
+  });
+
+  it("sends an empty image already in history as a text note instead of failing the request", () => {
+    const messages: Message[] = [
+      {
+        role: "user",
+        content: [
+          { type: "image", source: { type: "base64", media_type: "image/png", data: "" } },
+          {
+            type: "tool_result",
+            tool_use_id: "read-empty",
+            content: [
+              { type: "image", source: { type: "base64", media_type: "image/png", data: "" } },
+            ],
+          },
+        ],
+      },
+    ];
+    const prepared = captureAnthropic.translateRequest(
+      context("anthropic", "claude-sonnet-5"),
+      messages,
+      [],
+    ) as Message[];
+    const content = prepared[0]?.content ?? [];
+    expect(content[0]).toEqual({
+      type: "text",
+      text: "[image omitted: the file was empty (0 bytes)]",
+    });
+    const result = content[1];
+    if (!result || result.type !== "tool_result" || !Array.isArray(result.content)) {
+      throw new Error("tool result missing");
+    }
+    expect(result.content[0]).toEqual({
+      type: "text",
+      text: "[image omitted: the file was empty (0 bytes)]",
+    });
   });
 
   it("rejects empty MCP image data before the request boundary", () => {
@@ -321,7 +357,7 @@ describe("request image preparation", () => {
     ];
 
     const prepared = captureCodex.translateRequest(
-      context("codex", "gpt-5.6-terra"),
+      context("codex", "gpt-6.1-terra"),
       messages,
       [],
     ) as Message[];

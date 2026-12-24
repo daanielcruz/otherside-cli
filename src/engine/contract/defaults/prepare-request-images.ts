@@ -5,6 +5,7 @@ import {
 import {
   compressImageToBudget,
   ImageCompressError,
+  ImageUnsendableError,
   readImageDimensions,
   resizeImageIfTooLarge,
 } from "@/kernel/std/image-resize.ts";
@@ -56,10 +57,25 @@ export function countRequestImages(messages: readonly Message[]): number {
   return count;
 }
 
+/**
+ * What an image with no bytes becomes on the wire. It carries nothing to lose,
+ * and providers refuse an empty image outright, so a conversation that already
+ * holds one stays sendable.
+ */
+const EMPTY_IMAGE_NOTE = "[image omitted: the file was empty (0 bytes)]";
+
+function isEmptyImage(block: RequestImageBlock): boolean {
+  return block.source.data.length === 0;
+}
+
 function prepareContent(blocks: ContentBlock[], policy: ImageRequestPolicy): ContentBlock[] {
   let changed = false;
-  const prepared = blocks.map((block) => {
+  const prepared = blocks.map((block): ContentBlock => {
     if (block.type === "image") {
+      if (isEmptyImage(block)) {
+        changed = true;
+        return { type: "text", text: EMPTY_IMAGE_NOTE };
+      }
       const image = prepareImageBlock(block, policy);
       if (image !== block) changed = true;
       return image;
@@ -78,8 +94,12 @@ function prepareToolResultContent(
   policy: ImageRequestPolicy,
 ): ToolResultContentBlock[] {
   let changed = false;
-  const prepared = blocks.map((block) => {
+  const prepared = blocks.map((block): ToolResultContentBlock => {
     if (block.type !== "image") return block;
+    if (isEmptyImage(block)) {
+      changed = true;
+      return { type: "text", text: EMPTY_IMAGE_NOTE };
+    }
     const image = prepareImageBlock(block, policy);
     if (image !== block) changed = true;
     return image;
@@ -93,7 +113,7 @@ function prepareImageBlock<T extends RequestImageBlock>(block: T, policy: ImageR
   if (cached) return cached as T;
 
   const originalBuffer = Buffer.from(block.source.data, "base64");
-  if (originalBuffer.length === 0) throw new Error("image data is empty");
+  if (originalBuffer.length === 0) throw new ImageUnsendableError("image data is empty");
   const originalDimensions = readImageDimensions(originalBuffer, block.source.media_type);
   const exceedsDimensions =
     originalDimensions !== null &&
@@ -173,7 +193,7 @@ function assertImageWithinPolicy(
       dimensions.height > policy.maxEdge ||
       dimensions.width * dimensions.height > policy.maxPixels)
   ) {
-    throw new Error(
+    throw new ImageUnsendableError(
       `Unable to resize image (${dimensions.width}x${dimensions.height}) to fit the active route policy. Please use a smaller image.`,
     );
   }

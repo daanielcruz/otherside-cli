@@ -19,11 +19,11 @@ const ROUTE_EXPECTATIONS: Array<{
     policy: { maxEdge: 2048, maxRawBytes: 786_432, maxPixels: 4_194_304 },
   },
   {
-    route: { provider: "antigravity", model: "gemini-3.6-flash-high" },
+    route: { provider: "antigravity", model: "gemini-4-hydrogen-high" },
     policy: { maxEdge: 2000, maxRawBytes: 786_432, maxPixels: 4_000_000 },
   },
   {
-    route: { provider: "codex", model: "gpt-5.6-terra" },
+    route: { provider: "codex", model: "gpt-6.1-terra" },
     policy: { maxEdge: 2048, maxRawBytes: 786_432, maxPixels: 2_560_000 },
   },
   {
@@ -76,7 +76,7 @@ describe("imageRequestPolicyFor", () => {
   });
 
   it("does not apply the Anthropic many-image edge to other providers", () => {
-    const route = { provider: "codex" as const, model: "gpt-5.6-terra" };
+    const route = { provider: "codex" as const, model: "gpt-6.1-terra" };
     expect(imageRequestPolicyFor(route, { imageCount: 100 }).maxEdge).toBe(2048);
   });
 });

@@ -37,9 +37,13 @@ describe("recoverTerminal", () => {
   it("preserves the complete restore byte order", () => {
     const output = Buffer.from(captureRestoreOutput()).toString("hex");
     const expected = Buffer.from(
-      "\x1b(B\x0f\x1b[>4m\x1b[<u\x1b[?1004l\x1b[?2031l\x1b[?2004l\x1b[?25h\x1b7\x1b[r\x1b8",
+      "\x1b(B\x0f\x1b[?7h\x1b[>4m\x1b[<u\x1b[?1004l\x1b[?2031l\x1b[?2004l\x1b[?25h\x1b7\x1b[r\x1b8",
     ).toString("hex");
     expect(output).toBe(expected);
+  });
+
+  it("restores automatic wrapping even after an interrupted live frame", () => {
+    expect(captureRestoreOutput()).toContain("\x1B[?7h");
   });
 
   it("disables theme-notify (2031) so it can't leak [?997 prompts post-exit", () => {

@@ -1,48 +1,43 @@
-import type { SlashCommand, SlashKind } from "@/commands/catalog.ts";
+import {
+  PLUGIN_MUTATING_SUBCOMMANDS,
+  type SlashCommand,
+  type SlashKind,
+} from "@/commands/catalog.ts";
 import { handleAddDir } from "@/commands/handlers/add-dir.ts";
 import { handleCd } from "@/commands/handlers/cd.ts";
 import { handleCompact } from "@/commands/handlers/compact.ts";
+import { handleComputerUse } from "@/commands/handlers/computer-use.ts";
 import { handleContext } from "@/commands/handlers/context.ts";
 import { handleCopy } from "@/commands/handlers/copy.ts";
-import { handleDesign } from "@/commands/handlers/design.ts";
 import { handleEffort } from "@/commands/handlers/effort.ts";
 import { handleFork } from "@/commands/handlers/fork.ts";
 import { handleGoal } from "@/commands/handlers/goal.ts";
 import { handleKeybindings } from "@/commands/handlers/keybindings.ts";
+import { handleCode, handleOpen } from "@/commands/handlers/open-dir.ts";
 import { handleMarketplace, handlePlugins } from "@/commands/handlers/plugins.ts";
+import { handleQuorum } from "@/commands/handlers/quorum.ts";
 import { handleReload } from "@/commands/handlers/reload.ts";
+import { handleVoice } from "@/commands/handlers/voice.ts";
 import type { SlashContext, SlashHandler, SlashResult } from "@/commands/types.ts";
+import { signOutOfSessionSignIn } from "@/engine/accounts/session-sign-in.ts";
 import { getProviderConfig } from "@/engine/contract/registry.ts";
 import { ensureRuntimeModel, findModel, parseQualifiedRoute } from "@/engine/model/catalog.ts";
-import { updateConfig } from "@/kernel/config/config.ts";
-import {
-  ORCHESTRATION_MODE_VALUES,
-  type OrchestrationMode,
-  orchestrationModeLabel,
-} from "@/kernel/std/types/orchestration-mode.ts";
+import { saveSettingChange } from "@/engine/settings/index.ts";
 import { providerDisplayName } from "@/kernel/std/types/provider-ids.ts";
-import { deleteFor, type ProviderSlug } from "@/kernel/storage/credentials.ts";
 import {
   isSessionMemoryEnabled,
   setSessionMemoryEnabled,
 } from "@/kernel/storage/memory/session-toggle.ts";
+import { confirmExit } from "@/ui/panels/exit/string-view.ts";
 import { setPendingPluginCommandResult } from "@/ui/panels/plugins/command-result.ts";
-
-/** `/plugin` subcommands that should open the Plugins panel with command feedback. */
-const PLUGIN_MUTATING_SUBCOMMANDS = new Set([
-  "install",
-  "update",
-  "enable",
-  "disable",
-  "uninstall",
-  "remove",
-]);
 
 async function handleExit(
   _cmd: SlashCommand,
   _args: string,
   ctx: SlashContext,
 ): Promise<SlashResult> {
+  // A worktree session's keep/remove prompt is its one question on the way out.
+  if (ctx.session.worktree === null && !(await confirmExit("command"))) return { kind: "instant" };
   // If still inside an EnterWorktree session, prompt keep/remove (tmux
   // killed on remove, left running on keep) before tearing down the TUI.
   try {
@@ -96,41 +91,15 @@ function handleParallel(cmd: SlashCommand, args: string, ctx: SlashContext): Sla
   if (enabled === null) {
     return { kind: "toggle", command: cmd, feedback: "Usage: /parallel [on|off]" };
   }
-  void updateConfig((config) => {
-    config.parallelTasks = enabled;
+  void saveSettingChange({
+    id: "parallelTasks",
+    scope: { kind: "user" },
+    patch: { parallelTasks: enabled },
   });
   return {
     kind: "toggle",
     command: cmd,
     feedback: `Parallel tasks ${enabled ? "enabled" : "disabled"}`,
-  };
-}
-
-function handleMultiprovider(cmd: SlashCommand, args: string, ctx: SlashContext): SlashResult {
-  const current = ctx.broker.read().orchestrationMode;
-  const raw = args.trim();
-  let selected: OrchestrationMode;
-  if (raw.length === 0) {
-    const index = ORCHESTRATION_MODE_VALUES.indexOf(current);
-    selected = ORCHESTRATION_MODE_VALUES[(index + 1) % ORCHESTRATION_MODE_VALUES.length] ?? current;
-  } else if ((ORCHESTRATION_MODE_VALUES as readonly string[]).includes(raw)) {
-    selected = raw as OrchestrationMode;
-  } else {
-    return {
-      kind: "toggle",
-      command: cmd,
-      feedback: "Usage: /multiprovider [disabled|default|feudalism]",
-    };
-  }
-  // Session-scoped switch; the config write only seeds future sessions.
-  ctx.broker.dispatch({ kind: "set_orchestration_mode", mode: selected });
-  void updateConfig((config) => {
-    config.orchestrationMode = selected;
-  });
-  return {
-    kind: "toggle",
-    command: cmd,
-    feedback: `Multiprovider set to ${orchestrationModeLabel(selected)}`,
   };
 }
 
@@ -192,13 +161,22 @@ function handleModel(cmd: SlashCommand, args: string, ctx: SlashContext): SlashR
     kind: "toggle",
     command: cmd,
     feedback: setModelFeedback(display),
-    pendingChange: { kind: "set_model", provider, model: entry.id, persistDefault: true },
+    pendingChange: {
+      kind: "set_model",
+      provider,
+      model: entry.id,
+      requestedModel: requested,
+      persistDefault: true,
+    },
   };
 }
 
 function handleBtw(cmd: SlashCommand, args: string, ctx: SlashContext): SlashResult {
   const question = args.trim();
   if (question.length === 0) {
+    if (ctx.reopenBtwMode?.()) {
+      return { kind: "instant", command: cmd };
+    }
     return { kind: "instant", command: cmd, feedback: "Usage: /btw <your question>" };
   }
   ctx.enterBtwMode?.(question);
@@ -206,14 +184,12 @@ function handleBtw(cmd: SlashCommand, args: string, ctx: SlashContext): SlashRes
 }
 
 function handleLogout(cmd: SlashCommand, _args: string, ctx: SlashContext): SlashResult {
-  const provider = ctx.broker.read().provider as ProviderSlug;
-  void deleteFor(provider).finally(() => {
-    setTimeout(() => ctx.exit(), 200);
-  });
+  const provider = ctx.broker.read().provider;
+  void signOutOfSessionSignIn(ctx.session.id, provider).catch(() => {});
   return {
     kind: "auth",
     command: cmd,
-    feedback: `Successfully logged out from your ${providerDisplayName(provider)} account.`,
+    feedback: `Signed out of ${providerDisplayName(provider)}.`,
   };
 }
 
@@ -260,7 +236,6 @@ export const HANDLERS: Record<string, SlashHandler> = {
   clear: handleClear,
   fast: handleFast,
   parallel: handleParallel,
-  multiprovider: handleMultiprovider,
   "toggle-memory": handleToggleMemory,
   copy: handleCopy,
   effort: handleEffort,
@@ -273,11 +248,15 @@ export const HANDLERS: Record<string, SlashHandler> = {
   "add-dir": handleAddDir,
   reload: handleReload,
   cd: handleCd,
+  open: (cmd, args, ctx) => handleOpen(cmd, args, ctx),
+  code: (cmd, args, ctx) => handleCode(cmd, args, ctx),
+  quorum: handleQuorum,
   logout: handleLogout,
   btw: handleBtw,
   sidequest: handleBtw,
   fork: handleFork,
-  design: handleDesign,
+  voice: handleVoice,
+  "computer-use": handleComputerUse,
   plugins: async (cmd, args, ctx) => {
     if (args.trim() === "") {
       ctx.openOverlay("plugins");
@@ -288,7 +267,7 @@ export const HANDLERS: Record<string, SlashHandler> = {
     // Mutating plugin ops open the panel with the result rendered inside it
     // (command feedback lives in the Plugins overlay).
     // Non-mutating list / marketplace list keep printing to the transcript.
-    if (PLUGIN_MUTATING_SUBCOMMANDS.has(sub) && result.feedback) {
+    if (PLUGIN_MUTATING_SUBCOMMANDS.includes(sub) && result.feedback) {
       setPendingPluginCommandResult(result.feedback);
       ctx.openOverlay?.("plugins");
       return { kind: "panel", command: cmd };

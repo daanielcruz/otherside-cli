@@ -1,20 +1,24 @@
 import { afterEach, beforeEach, describe, expect, it, mock } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { searchCodex } from "@/engine/tools/codex.ts";
+import { type IsolatedTestEnv, isolateTestEnv } from "@/kernel/std/testing/isolate-env.ts";
+import { removeScratch } from "@/kernel/std/testing/remove-scratch.ts";
 import type { RequestContext } from "@/kernel/std/types/request.ts";
+import { WEB_SEARCH_MODES } from "@/kernel/std/types/web-search-mode.ts";
 import { saveFor } from "@/kernel/storage/credentials.ts";
 import { config } from "../config.ts";
 import { clearSessionState } from "../transport/state.ts";
 
 let configDir: string;
+let isolatedEnv: IsolatedTestEnv | undefined;
 const originalFetch = global.fetch;
 
 function ctx(abortSignal?: AbortSignal): RequestContext {
   return {
     provider: "codex",
-    model: "gpt-5.6-terra",
+    model: "gpt-6.1-terra",
     sessionId: "codex-search-session",
     cwd: "/workspace/fixture",
     effort: "medium",
@@ -27,7 +31,7 @@ function ctx(abortSignal?: AbortSignal): RequestContext {
 
 beforeEach(async () => {
   configDir = mkdtempSync(join(tmpdir(), "codex-search-test-"));
-  process.env.OTHERSIDE_CONFIG_DIR = configDir;
+  isolatedEnv = isolateTestEnv({ root: configDir, configDir, remoteHomeDir: configDir });
   await saveFor("codex", {
     accessToken: "test-access",
     refreshToken: "test-refresh",
@@ -41,8 +45,9 @@ beforeEach(async () => {
 afterEach(() => {
   global.fetch = originalFetch;
   clearSessionState("codex-search-session");
-  delete process.env.OTHERSIDE_CONFIG_DIR;
-  rmSync(configDir, { recursive: true, force: true });
+  isolatedEnv?.restore();
+  isolatedEnv = undefined;
+  removeScratch(configDir);
 });
 
 describe("Codex web search", () => {
@@ -51,7 +56,9 @@ describe("Codex web search", () => {
     expect(config.deferredOverrides?.alwaysDeclare).toContain("WebSearch");
   });
 
-  it("calls alpha/search with Codex auth, filters, and the expected request payload", async () => {
+  it.each(
+    [...WEB_SEARCH_MODES, undefined].map((mode) => ({ mode, label: mode ?? "omitted" })),
+  )("calls alpha/search with auth, filters and $label search depth", async ({ mode }) => {
     let capturedUrl = "";
     let capturedInit: RequestInit | undefined;
     global.fetch = mock((url: string | URL | Request, init?: RequestInit) => {
@@ -68,6 +75,7 @@ describe("Codex web search", () => {
     const result = await searchCodex(
       {
         query: "Codex documentation",
+        ...(mode ? { mode } : {}),
         allowedDomains: ["openai.com"],
         blockedDomains: [],
       },
@@ -83,13 +91,13 @@ describe("Codex web search", () => {
     expect(headers.Accept).toBe("application/json");
     expect(JSON.parse(String(capturedInit?.body))).toEqual({
       id: "codex-search-session",
-      model: "gpt-5.6-terra",
+      model: "gpt-6.1-terra",
       commands: {
         search_query: [{ q: "Codex documentation" }],
         response_length: "short",
       },
       settings: {
-        search_context_size: "medium",
+        search_context_size: mode === "extended" ? "high" : "medium",
         allowed_callers: ["direct"],
         external_web_access: true,
         filters: { allowed_domains: ["openai.com"] },

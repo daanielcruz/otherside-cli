@@ -47,6 +47,12 @@ export class StringViewMentionPicker implements StringComponent {
     this.context = ctx;
     this.syncFromPrompt();
     this.unsub = promptStore.subscribe(() => this.syncFromPrompt());
+    this.loadFiles();
+    ctx.requestRender();
+  }
+
+  /** Reads the workspace's files again; a newer read wins over one still in flight. */
+  private loadFiles(): void {
     const epoch = ++this.loadEpoch;
     void this.sources.loadFiles().then(
       (files) => {
@@ -56,7 +62,6 @@ export class StringViewMentionPicker implements StringComponent {
       },
       () => undefined,
     );
-    ctx.requestRender();
   }
 
   unmount(): void {
@@ -86,30 +91,30 @@ export class StringViewMentionPicker implements StringComponent {
     return rows;
   }
 
-  handleKey(key: KeyEventData): void {
-    if (!this.open) return;
+  handleKey(key: KeyEventData): boolean {
+    if (!this.open) return false;
     const nextSelection = promptMenuSelection(key, this.selected, this.options.length, true);
     if (nextSelection !== undefined) {
       this.selected = nextSelection;
       this.context?.requestRender();
-      return;
+      return true;
     }
     if (key.name === "tab") {
       this.acceptTab();
-      return;
+      return true;
     }
     if (key.name === "return") {
       this.acceptSelection();
-      return;
+      return true;
     }
     if (key.name === "escape") {
       this.dismissedText = getPromptText();
       this.setOpen(false);
-      return;
+      return true;
     }
     this.dismissedText = getPromptText();
     this.setOpen(false);
-    this.prompt.handleKey(key);
+    return this.prompt.handleKey(key) !== false;
   }
 
   private acceptTab(): void {
@@ -153,6 +158,9 @@ export class StringViewMentionPicker implements StringComponent {
     if (text !== this.dismissedText) this.dismissedText = null;
     const span = mentionSpanAtCaret(text, this.prompt.getCaretOffset(), this.prompt.isBashMode());
     const nextQuery = span?.query ?? null;
+    // Each new mention reads the workspace afresh: the session may have moved to
+    // another directory, or created files, since the last one.
+    if (nextQuery !== null && this.query === null) this.loadFiles();
     const selectedId = this.options[this.selected]?.id;
     const nextOptions =
       nextQuery === null

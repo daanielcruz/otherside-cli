@@ -1,7 +1,11 @@
 import { describe, expect, it } from "bun:test";
+import type { SessionRecord } from "@/engine/session/record/index.ts";
 import { stripAnsi } from "@/terminal-runtime/text/presentation-sequences.js";
 import { Glyph } from "@/ui/theme/theme.ts";
-import { taskNoticeReplayTextFromNotification } from "@/ui/transcript/records/entry-builders.ts";
+import {
+  taskNoticeReplayTextFromNotification,
+  userRecordRow,
+} from "@/ui/transcript/records/entry-builders.ts";
 import { sessionRecordsToTranscript } from "@/ui/transcript/records/from-records.ts";
 import { StringViewTranscript } from "@/ui/transcript/string-view-transcript.ts";
 
@@ -142,5 +146,47 @@ describe("taskNoticeReplayTextFromNotification", () => {
     expect(suffixed.taskKind).toBe("workflow");
     expect(suffixed.description).toBe("sweep");
     expect(suffixed.durationMs).toBe(125_000);
+  });
+});
+
+describe("a request handed over by voice in the terminal", () => {
+  // A first request is only markup: instructions and a dated log ending in the user's request.
+  const FIRST_REQUEST = `<voice_instructions>
+With <talker_agent_context>, a live voice handles casual chat, sends tasks here, and speaks your reply.
+</voice_instructions>
+<talker_agent_context>
+[2030-01-01T09:10:32-08:00] user: "Can you hear me?"
+[2030-01-01T09:10:33-08:00] talker: "I can hear you."
+user: "Check which files are in the workspace and in the current chat."
+[2030-01-01T09:10:44-08:00] talker: "Checking the files in our"
+</talker_agent_context>`;
+  // A later request carries only the log since the last one, opening with the voice's own words.
+  const LATER_REQUEST = `<talker_agent_context>
+[2030-01-01T09:10:45-08:00] talker: "context now. You attached no file in this chat."
+[2030-01-01T09:10:58-08:00] user: "so read me the agents file"
+user: "Read the AGENTS.md file in the project."
+[2030-01-01T09:11:02-08:00] talker: "Getting that file to read it."
+</talker_agent_context>`;
+
+  const spokenRecord = (content: string): Extract<SessionRecord, { type: "user_message" }> =>
+    ({
+      type: "user_message",
+      uuid: "00000000-0000-4000-8000-00000000000a",
+      ts: "2030-01-01T17:10:45.000Z",
+      content,
+      fromVoice: true,
+    }) as Extract<SessionRecord, { type: "user_message" }>;
+
+  it("shows the user's request as its row, not the markup the model reads", () => {
+    expect(userRecordRow(spokenRecord(FIRST_REQUEST))).toEqual({
+      kind: "user",
+      text: "Check which files are in the workspace and in the current chat.",
+      images: [],
+    });
+    expect(userRecordRow(spokenRecord(LATER_REQUEST))).toEqual({
+      kind: "user",
+      text: "Read the AGENTS.md file in the project.",
+      images: [],
+    });
   });
 });

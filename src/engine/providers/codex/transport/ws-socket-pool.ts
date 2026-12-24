@@ -1,4 +1,3 @@
-import { HttpsProxyAgent } from "https-proxy-agent";
 import { type ClientOptions, WebSocket as WsClient } from "ws";
 import {
   type CodexRawLifecycleContext,
@@ -11,6 +10,8 @@ import {
   type SubAgentLabel,
 } from "@/engine/providers/codex/fingerprint.ts";
 import type { CodexRequestMetadata } from "@/engine/providers/codex/metadata.ts";
+import type { WsLastResponse } from "@/engine/providers/codex/transport/ws-frames.ts";
+import { socketProxyAgent } from "@/engine/transport/socket-proxy.ts";
 import type { RequestContext } from "@/kernel/std/types/request.ts";
 
 /**
@@ -48,6 +49,11 @@ export interface ReusableSocket {
   busy: boolean;
   createdAt: number;
   disposed?: boolean;
+  accountId?: string | undefined;
+  /** The sign-in the socket was opened with; another sign-in never sends on it. */
+  signIn: string;
+  lastRequest?: Record<string, unknown> | null | undefined;
+  lastResponse?: WsLastResponse | null | undefined;
 }
 
 const SOCKETS = new Map<string, ReusableSocket>();
@@ -130,15 +136,35 @@ export function disposeSocket(key: string, sock: ReusableSocket): void {
   } catch {}
 }
 
+export function resetSessionSocketContinuation(sessionId: string): void {
+  const sock = SOCKETS.get(`${sessionId}::main`);
+  if (sock) {
+    sock.lastRequest = null;
+    sock.lastResponse = null;
+  }
+}
+
 export async function ensureSocket(
   key: string,
   ctx: RequestContext,
   requestMetadata: CodexRequestMetadata,
   bearer: string,
   accountId: string | undefined,
+  signIn: string,
+  serviceTier?: string,
 ): Promise<ReusableSocket> {
   const existing = SOCKETS.get(key);
-  if (existing && existing.ws.readyState === WsClient.OPEN) return existing;
+  if (
+    existing &&
+    existing.ws.readyState === WsClient.OPEN &&
+    existing.accountId === accountId &&
+    existing.signIn === signIn
+  ) {
+    return existing;
+  }
+  if (existing) {
+    disposeSocket(key, existing);
+  }
 
   const headers = buildHeaders({
     bearer,
@@ -146,6 +172,7 @@ export async function ensureSocket(
     requestMetadata,
     transport: "ws",
     model: ctx.model,
+    serviceTier,
   });
   const wsHeaders: Record<string, string> = { Host: "chatgpt.com", ...headers };
   const wsOptions: ClientOptions = {
@@ -155,8 +182,8 @@ export async function ensureSocket(
     // and writes Sec-WebSocket-Extensions itself, so we never set that header here.
     perMessageDeflate: true,
   };
-  const proxyUrl = process.env.HTTPS_PROXY ?? process.env.https_proxy;
-  if (proxyUrl) wsOptions.agent = new HttpsProxyAgent(proxyUrl);
+  const proxyAgent = socketProxyAgent();
+  if (proxyAgent) wsOptions.agent = proxyAgent;
   const ws = new WsClient(RESPONSES_WS_URL, wsOptions);
   const rawCaptureId = nextCodexRawConnectionId();
   const rawLifecycleContext = rawLifecycleContextFor(ctx, rawCaptureId, key);
@@ -170,6 +197,10 @@ export async function ensureSocket(
     errorListeners: [],
     busy: false,
     createdAt: Date.now(),
+    accountId,
+    signIn,
+    lastRequest: null,
+    lastResponse: null,
   };
   SOCKETS.set(key, sock);
 

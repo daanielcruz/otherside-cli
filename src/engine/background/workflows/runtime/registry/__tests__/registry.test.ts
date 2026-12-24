@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { getBundledWorkflows } from "@/engine/background/workflows/bundled/index.ts";
@@ -12,6 +12,7 @@ import {
 import { loadPluginFromDirectory } from "@/engine/plugins/loader.ts";
 import * as pluginsRegistry from "@/engine/plugins/registry.ts";
 import { DEFAULT_CONFIG, type UserConfig } from "@/kernel/config/config.ts";
+import { removeScratch } from "@/kernel/std/testing/remove-scratch.ts";
 
 const tempRoots: string[] = [];
 
@@ -19,7 +20,7 @@ afterEach(() => {
   pluginsRegistry.clear();
   while (tempRoots.length > 0) {
     const root = tempRoots.pop();
-    if (root) rmSync(root, { recursive: true, force: true });
+    if (root) removeScratch(root);
   }
 });
 

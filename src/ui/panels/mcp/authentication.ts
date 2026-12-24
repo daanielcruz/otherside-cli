@@ -1,17 +1,24 @@
-import { startOAuthFlow } from "@/kernel/mcp/index.ts";
+import { type McpAuthChallenge, startOAuthFlow } from "@/kernel/mcp/index.ts";
+import { describeMcpError } from "@/kernel/mcp/oauth/errors.ts";
 import type { KeyEventData } from "@/terminal-runtime/input/key-decoder.js";
 import { isInsertable } from "@/ui/chrome/key-input.ts";
-import { publishPanelTranscriptLine } from "@/ui/panels/transcript-feedback.ts";
 
-export type McpAuthStatus = "running" | "ok" | "fail";
-
+/**
+ * The screen shown while a sign-in is in flight. It exists only until the flow
+ * settles: success and failure both leave it, so it never carries an outcome.
+ */
 export interface McpAuthState {
   serverName: string;
+  /** The authorize URL once the flow has built it; empty while it is starting. */
   url: string;
-  status: McpAuthStatus;
-  message: string;
   pasted: string;
   urlCopied?: boolean;
+}
+
+export type McpAuthOutcome = { kind: "saved" } | { kind: "failed"; message: string };
+
+export function initialMcpAuthState(serverName: string): McpAuthState {
+  return { serverName, url: "", pasted: "" };
 }
 
 export function handleMcpAuthKey(input: {
@@ -24,24 +31,15 @@ export function handleMcpAuthKey(input: {
   const { key, auth, submit, setAuth, cancel } = input;
   if (!auth) return;
 
-  if (auth.status !== "running") {
-    if (key.name === "return" || key.name === "left") cancel();
-    return;
-  }
-
   if (key.name === "left") {
     cancel();
     return;
   }
   if (key.name === "return") {
-    const code = auth.pasted.trim();
-    if (code.length === 0) return;
-    submit?.(code);
-    setAuth({
-      ...auth,
-      pasted: "",
-      message: `Verifying code for ${auth.serverName}…`,
-    });
+    const pasted = auth.pasted.trim();
+    if (pasted.length === 0 || !submit) return;
+    submit(pasted);
+    setAuth({ ...auth, pasted: "" });
     return;
   }
   if (key.name === "backspace" || key.name === "delete") {
@@ -49,7 +47,7 @@ export function handleMcpAuthKey(input: {
     return;
   }
   const sequence = key.sequence;
-  if (!key.ctrl && !key.meta && sequence !== undefined && isInsertable(sequence)) {
+  if (auth.url && !key.ctrl && !key.meta && sequence !== undefined && isInsertable(sequence)) {
     setAuth({ ...auth, pasted: auth.pasted + sequence });
   }
 }
@@ -58,13 +56,16 @@ export async function startMcpAuthentication(input: {
   serverName: string;
   baseUrl: string;
   scope: string | undefined;
+  clientId?: string;
+  callbackPort?: number;
+  /** The challenge from the server's last 401, so the sign-in uses the metadata and scope it named. */
+  challenge?: McpAuthChallenge;
   controller: AbortController;
   sequence: number;
   isCurrent: (sequence: number) => boolean;
   setSubmit: (submit: ((input: string) => void) | null) => void;
   setAuth: (auth: McpAuthState) => void;
-  requestRender: () => void;
-  reload: () => void;
+  settle: (outcome: McpAuthOutcome) => void;
 }): Promise<void> {
   const {
     serverName,
@@ -75,8 +76,7 @@ export async function startMcpAuthentication(input: {
     isCurrent,
     setSubmit,
     setAuth,
-    requestRender,
-    reload,
+    settle,
   } = input;
   try {
     const flow = await startOAuthFlow({
@@ -84,52 +84,23 @@ export async function startMcpAuthentication(input: {
       baseUrl,
       abortSignal: controller.signal,
       ...(scope ? { scope } : {}),
+      ...(input.clientId ? { clientId: input.clientId } : {}),
+      ...(input.callbackPort ? { callbackPort: input.callbackPort } : {}),
+      ...(input.challenge ? { challenge: input.challenge } : {}),
     });
     if (!isCurrent(sequence)) return;
-    setSubmit(flow.submitCode);
-    setAuth({
-      serverName,
-      url: flow.authUrl,
-      status: "running",
-      message: "Browser opened — waiting for authorization…",
-      pasted: "",
-    });
-    requestRender();
+    setSubmit(flow.submitCallbackUrl);
+    setAuth({ ...initialMcpAuthState(serverName), url: flow.authUrl });
 
-    void flow.done.then((outcome) => {
-      if (!isCurrent(sequence)) return;
-      if (outcome.kind === "saved") {
-        setAuth({
-          serverName,
-          url: flow.authUrl,
-          status: "ok",
-          message: `Authorized ${serverName}.`,
-          pasted: "",
-        });
-        publishPanelTranscriptLine("/mcp", `MCP "${serverName}" authorized`);
-        reload();
-        requestRender();
-        return;
-      }
-      setAuth({
-        serverName,
-        url: flow.authUrl,
-        status: "fail",
-        message: outcome.reason,
-        pasted: "",
-      });
-      publishPanelTranscriptLine(
-        "/mcp",
-        `MCP "${serverName}" auth failed: ${outcome.reason}`,
-        true,
-      );
-      requestRender();
-    });
+    const outcome = await flow.done;
+    if (!isCurrent(sequence)) return;
+    settle(
+      outcome.kind === "saved"
+        ? { kind: "saved" }
+        : { kind: "failed", message: describeMcpError(serverName, outcome.reason) },
+    );
   } catch (error) {
     if (!isCurrent(sequence)) return;
-    const message = error instanceof Error ? error.message : String(error);
-    setAuth({ serverName, url: "", status: "fail", message, pasted: "" });
-    publishPanelTranscriptLine("/mcp", `MCP "${serverName}" auth error: ${message}`, true);
-    requestRender();
+    settle({ kind: "failed", message: describeMcpError(serverName, error) });
   }
 }

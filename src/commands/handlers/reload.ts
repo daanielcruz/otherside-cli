@@ -1,15 +1,12 @@
 import type { SlashCommand } from "@/commands/catalog.ts";
 import type { SlashContext, SlashResult } from "@/commands/types.ts";
-import { clear as clearAgents } from "@/engine/agents/registry.ts";
-import { loadCorpus, reloadPlugins } from "@/engine/corpus.ts";
+import { reloadCorpus } from "@/engine/corpus.ts";
 import { gatherPluginLspServerSpecs } from "@/engine/plugins/lsp.ts";
 import { gatherPluginMcpServers } from "@/engine/plugins/mcp.ts";
 import {
-  clear as clearPlugins,
   isRuntimeEnabled as isPluginRuntimeEnabled,
   list as listPlugins,
 } from "@/engine/plugins/registry.ts";
-import { clear as clearSkills } from "@/engine/skills/registry.ts";
 import { resolveConfig } from "@/kernel/config/resolver.ts";
 
 import { pluralize } from "@/kernel/std/text/pluralize.ts";
@@ -59,14 +56,16 @@ export async function handleReload(
 ): Promise<SlashResult> {
   const cwd = process.cwd();
   const config = ctx.config ?? resolveConfig(cwd);
-  clearSkills();
-  clearAgents();
-  clearPlugins();
-  const { agents, skills, plugins, agentFailures } = loadCorpus({ config, cwd });
   // Plugin runtime state swaps transactionally: MCP clients and deferred tool
   // announcements for removed servers are cleaned up, and a failed swap rolls
   // back to the freshly loaded corpus with needsRefresh re-armed.
-  const result = await reloadPlugins();
+  const {
+    agents,
+    skills,
+    plugins,
+    agentFailures,
+    pluginReload: result,
+  } = await reloadCorpus(config, cwd);
   if (!result.ok) {
     return {
       kind: "instant",

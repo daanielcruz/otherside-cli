@@ -32,10 +32,11 @@ export async function submitToViewedAgent(
   const task = getBackgroundTask(viewingId);
   if (task === undefined) return false;
 
-  const expanded = expandToContentBlocks(text, deps.pasteStoreRef.current);
+  const sessionId = deps.agent.deps.session.id;
+  const expanded = expandToContentBlocks(text, deps.pasteStoreRef.current, sessionId);
   const input = {
     task,
-    sessionId: deps.agent.deps.session.id,
+    sessionId,
     cwd: deps.agent.deps.session.cwd,
     text: expanded.text.length > 0 ? expanded.text : text,
     blocks: expanded.blocks,

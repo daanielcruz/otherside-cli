@@ -1,19 +1,66 @@
+import { sessionQuotaAccount } from "@/engine/accounts/quota-account.ts";
+import type { SessionSignInRef } from "@/engine/accounts/session-sign-in.ts";
 import {
   getProviderScopeEntries,
+  isRoutingStateBlocking,
+  isServerRefusalScope,
   type RoutingUsageState,
   type ScopedQuotaEntry,
+  worseRoutingState,
 } from "@/engine/session/usage/limits.ts";
 import {
   getProviderCooldown,
   type ProviderCooldownRecord,
 } from "@/engine/session/usage/provider-health.ts";
+import { EPOCHLESS_ROUTING_TTL_MS } from "@/engine/session/usage/routing-usage-normalize.ts";
 import { scopeAppliesToRoute } from "@/engine/session/usage/scope-applicability.ts";
 import { QUOTA_BLOCK_PCT } from "@/engine/session/usage/thresholds.ts";
 import type { ProviderAllocation } from "@/kernel/channels/usage-limits.ts";
 import { formatResetTime } from "@/kernel/std/intl.ts";
 import type { ProviderId } from "@/kernel/std/types/provider-ids.ts";
+import type { QuotaAccount } from "@/kernel/std/types/quota-account.ts";
 
 export type ProviderRoutingUsageSource = "explicit" | "unobserved";
+
+/**
+ * How long a quota observation speaks for the present once every usage read
+ * after it has failed. The same bound already retires an observation with no
+ * reset epoch to re-validate it; an observation whose re-validation keeps
+ * failing is in the same position.
+ */
+export const UNCONFIRMED_QUOTA_OBSERVATION_TTL_MS = EPOCHLESS_ROUTING_TTL_MS;
+
+/** The usage reads routeability leans on, supplied by the provider layer. */
+export interface ProviderQuotaReads {
+  /** Adopts a newer read another process made of the account's usage. */
+  sync(account: QuotaAccount): void;
+  /** When the account's latest usage read failed, or null when it succeeded or never ran. */
+  lastFailedReadAtEpochMs(account: QuotaAccount): number | null;
+  /**
+   * Reads the usage of the account that answers for `session` now, or serves a read young
+   * enough to count as now; settles within one usage read's bound, or once `signal` aborts.
+   */
+  confirm(
+    provider: ProviderId,
+    session: SessionSignInRef | null | undefined,
+    signal?: AbortSignal,
+  ): Promise<void>;
+}
+
+let quotaReads: ProviderQuotaReads | undefined;
+
+export function registerProviderQuotaReads(reads: ProviderQuotaReads | undefined): void {
+  quotaReads = reads;
+}
+
+/** One fresh usage read of the account that answers for `session`, when the provider layer can make one. */
+export async function confirmProviderQuota(
+  provider: ProviderId,
+  session: SessionSignInRef | null | undefined,
+  signal?: AbortSignal,
+): Promise<void> {
+  await quotaReads?.confirm(provider, session, signal);
+}
 
 export interface ProviderRoutingUsage {
   state: RoutingUsageState;
@@ -33,8 +80,8 @@ export interface ProviderRouteability {
 }
 
 /**
- * Live routing eligibility for one provider, derived from the provider+scope
- * quota SoT. Every LIVE scope applicable to (provider, model) is checked:
+ * Live routing eligibility for one provider on the account that answers for
+ * `session`, derived from the scoped quota SoT. Every LIVE scope applicable to (provider, model) is checked:
  * the "global" scope always applies, a "family" scope applies when `model`
  * normalizes into that family (see familyForModel below), a "model" scope
  * applies on an exact normalized-id match, and "informational" scopes never
@@ -48,19 +95,24 @@ export interface ProviderRouteability {
  * un-blocks an exhausted Claude/GPT family). There is no active-provider
  * exemption: the main session's own provider is blocked for delegated work
  * too when it is exhausted (`activeProvider` is retained for call
- * compatibility only).
+ * compatibility only). An observation older than
+ * UNCONFIRMED_QUOTA_OBSERVATION_TTL_MS that a later usage read failed to
+ * re-confirm routes as unknown, and unknown never blocks; a quota refusal a
+ * model request received blocks its model until the reset it named.
  */
 export function providerRouteability(
   provider: ProviderId,
   activeProvider?: ProviderId,
   model?: string | null,
+  session?: SessionSignInRef | null,
 ): ProviderRouteability {
   void activeProvider;
+  quotaReads?.sync(sessionQuotaAccount(session, provider));
   const allocation: ProviderAllocation =
     model === undefined || model === null ? { provider } : { provider, model };
-  const applicableScopes = applicableScopeEntries(allocation);
+  const applicableScopes = applicableScopeEntries(allocation, session);
   const routing = effectiveRoutingUsage(applicableScopes);
-  const cooldown = getProviderCooldown(provider, model);
+  const cooldown = getProviderCooldown(provider, model, session);
   const notes = routingUsageNotes(routing);
   const blockedReasons: string[] = [];
   if (cooldown !== null)
@@ -69,7 +121,7 @@ export function providerRouteability(
   let quotaBlocked = false;
   for (const scope of applicableScopes) {
     if (scope.routing === null) continue;
-    if (!isScopeQuotaBlocking(scope.routing)) continue;
+    if (!isRoutingStateBlocking(scope.routing)) continue;
     blockedReasons.push(quotaBlockReason(scope));
     quotaBlocked = true;
   }
@@ -84,17 +136,61 @@ export function providerRouteability(
   };
 }
 
-export function providerRoutingUsage(provider: ProviderId): ProviderRoutingUsage {
-  return effectiveRoutingUsage(applicableScopeEntries({ provider }));
+export function providerRoutingUsage(
+  provider: ProviderId,
+  session?: SessionSignInRef | null,
+): ProviderRoutingUsage {
+  quotaReads?.sync(sessionQuotaAccount(session, provider));
+  return effectiveRoutingUsage(applicableScopeEntries({ provider }, session));
 }
 
 /** Every live scope applicable to one route: provider-wide + matching family/model scopes. */
-function applicableScopeEntries(allocation: ProviderAllocation): ScopedQuotaEntry[] {
-  const entries = getProviderScopeEntries(allocation.provider);
-  if (allocation.model === undefined) {
-    return entries.filter((entry) => entry.applicability.type === "global");
-  }
-  return entries.filter((entry) => scopeAppliesToRoute(entry.applicability, allocation));
+function applicableScopeEntries(
+  allocation: ProviderAllocation,
+  session?: SessionSignInRef | null,
+): ScopedQuotaEntry[] {
+  const entries = getProviderScopeEntries(allocation.provider, session);
+  const applicable =
+    allocation.model === undefined
+      ? entries.filter((entry) => entry.applicability.type === "global")
+      : entries.filter((entry) => scopeAppliesToRoute(entry.applicability, allocation));
+  return confirmedQuotaScopes(sessionQuotaAccount(session, allocation.provider), applicable);
+}
+
+export function confirmedQuotaScopes(
+  account: QuotaAccount,
+  entries: ScopedQuotaEntry[],
+): ScopedQuotaEntry[] {
+  const failedReadAtEpochMs = quotaReads?.lastFailedReadAtEpochMs(account) ?? null;
+  if (failedReadAtEpochMs === null) return entries;
+  const now = Date.now();
+  // A refusal the server gave a model request stands until its reset, whatever reads failed.
+  return entries.map((entry) =>
+    entry.routing !== null &&
+    !isServerRefusalScope(entry.scopeKey) &&
+    isUnconfirmed(entry.routing, failedReadAtEpochMs, now)
+      ? { ...entry, routing: unconfirmedRoutingUsage(entry.routing) }
+      : entry,
+  );
+}
+
+function isUnconfirmed(
+  state: RoutingUsageState,
+  failedReadAtEpochMs: number,
+  atEpochMs: number,
+): boolean {
+  return (
+    failedReadAtEpochMs > state.observedAtEpochMs &&
+    atEpochMs - state.observedAtEpochMs >= UNCONFIRMED_QUOTA_OBSERVATION_TTL_MS
+  );
+}
+
+function unconfirmedRoutingUsage(state: RoutingUsageState): RoutingUsageState {
+  return {
+    trackingStatus: "unknown",
+    observedAtEpochMs: state.observedAtEpochMs,
+    balanceStatus: "unknown",
+  };
 }
 
 /** The worst applicable routing state across the given scopes (blocking/exhausted first, then highest utilization). */
@@ -106,25 +202,6 @@ function effectiveRoutingUsage(scopes: readonly ScopedQuotaEntry[]): ProviderRou
   }
   if (best === null) return { state: unknownRoutingUsage(), source: "unobserved" };
   return { state: best, source: "explicit" };
-}
-
-function worseRoutingState(a: RoutingUsageState, b: RoutingUsageState): RoutingUsageState {
-  const aBlocking = isScopeQuotaBlocking(a);
-  const bBlocking = isScopeQuotaBlocking(b);
-  if (aBlocking !== bBlocking) return aBlocking ? a : b;
-  const aUtil = a.utilizationPct ?? -1;
-  const bUtil = b.utilizationPct ?? -1;
-  return aUtil >= bUtil ? a : b;
-}
-
-/** True when a scope's routing exhausts the quota gate: an exhausted balance, or a raw tracked/partial window >= 100% whose balance isn't explicitly available. */
-function isScopeQuotaBlocking(state: RoutingUsageState): boolean {
-  if (state.balanceStatus === "exhausted") return true;
-  if (state.balanceStatus === "available") return false;
-  if (state.utilizationPct === undefined) return false;
-  if (state.trackingStatus !== "tracked" && state.trackingStatus !== "partial") return false;
-  // Raw (untruncated) percentage: 99.9 stays usable, only real 100% blocks.
-  return state.utilizationPct >= QUOTA_BLOCK_PCT;
 }
 
 function unknownRoutingUsage(): RoutingUsageState {

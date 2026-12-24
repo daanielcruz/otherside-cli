@@ -1,6 +1,7 @@
 import { appendAgentRecordRaw } from "@/engine/session/append.ts";
 import { nowIso } from "@/engine/session/record/index.ts";
 import { sanitizeMessages } from "@/engine/translator/sanitize.ts";
+import type { AgentMessageAddressing } from "@/kernel/std/types/agent-message.ts";
 import type { Message } from "@/kernel/std/types/message.ts";
 import type { ForkResumeProfile } from "./durable-profile.ts";
 import { pendingAgentSteers, takeAgentSteers } from "./fork/steering.ts";
@@ -19,13 +20,23 @@ export function mergeResumedMessages(args: {
   history: Message[];
   steers: Message[];
   prompt: string;
+  compacted?: boolean;
+  /**
+   * Each request of a fork that carries its parent's turn is fitted to its route when it
+   * is sent, so its messages keep every reference; another agent's go out as they are here.
+   */
+  inheritsParentTurn?: boolean;
 }): Message[] {
+  const fitting =
+    args.inheritsParentTurn === true
+      ? { preserveToolReferences: true, preservePromptSubmitContext: true }
+      : undefined;
   const promptMessage: Message = {
     role: "user",
     content: [{ type: "text", text: args.prompt }],
   };
-  if (args.baseMessages === undefined) {
-    return sanitizeMessages([...args.history, ...args.steers, promptMessage]);
+  if (args.baseMessages === undefined || args.compacted === true) {
+    return sanitizeMessages([...args.history, ...args.steers, promptMessage], fitting);
   }
 
   const durableIds = new Set(
@@ -34,20 +45,33 @@ export function mergeResumedMessages(args: {
   const baseMessages = (snapshotMessages(args.baseMessages) ?? []).filter(
     (message) => message.id === undefined || !durableIds.has(message.id),
   );
-  const transcriptAfterInitialPrompt =
-    args.history[0]?.role === "user" ? args.history.slice(1) : args.history;
-  return sanitizeMessages([
-    ...baseMessages,
-    ...transcriptAfterInitialPrompt,
-    ...args.steers,
-    promptMessage,
-  ]);
+  return sanitizeMessages(
+    [...baseMessages, ...transcriptAfterInitialPrompt(args.history), ...args.steers, promptMessage],
+    fitting,
+  );
+}
+
+/**
+ * The transcript past the prompt the base messages already end with. A notice
+ * told along with that prompt stays: it is what the agent was told it could
+ * load and where it may write, and dropping it would announce everything again.
+ */
+function transcriptAfterInitialPrompt(history: Message[]): Message[] {
+  const [first, ...rest] = history;
+  if (first?.role !== "user") return history;
+  const notices = first.content.filter(
+    (block) =>
+      block.type === "text" &&
+      (block.availabilityNotice !== undefined || block.openingNotice !== undefined),
+  );
+  return notices.length > 0 ? [{ role: "user", content: notices }, ...rest] : rest;
 }
 
 export interface UndrainedSteer {
   message: Message;
   text: string;
   queueId?: string;
+  agentMessage?: AgentMessageAddressing;
 }
 
 /** Ids of the steers already waiting, which is what a resume accepted at this moment. */
@@ -70,6 +94,7 @@ export function drainUndrainedSteers(forkId: string, ids: ReadonlySet<string>): 
       },
       text: queued.text,
       ...(queued.queueId !== undefined ? { queueId: queued.queueId } : {}),
+      ...(queued.agentMessage !== undefined ? { agentMessage: queued.agentMessage } : {}),
     });
   }
   return steers;
@@ -99,6 +124,7 @@ export async function persistResumeSteerRecords(
         model: profile.ctx.model,
         isSidechain: true,
         ...(steer.queueId !== undefined ? { queueId: steer.queueId } : {}),
+        ...(steer.agentMessage !== undefined ? { agentMessage: steer.agentMessage } : {}),
         ...(profile.spec.parentToolCallId !== undefined
           ? { parentToolCallId: profile.spec.parentToolCallId }
           : {}),

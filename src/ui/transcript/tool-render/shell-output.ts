@@ -1,5 +1,18 @@
-import { wrapShellOutput } from "@/ui/transcript/tool-render/format.ts";
+import { pluralize } from "@/kernel/std/text/pluralize.ts";
+import {
+  EXPAND_OUTPUT_HINT,
+  foldOutputRows,
+  outputFoldHint,
+  type TranscriptPresentation,
+} from "@/ui/transcript/presentation.ts";
+import {
+  type OutputBox,
+  wrapShellMessage,
+  wrapShellOutput,
+} from "@/ui/transcript/tool-render/format.ts";
 import type { ToolPayload } from "@/ui/transcript/tool-render/types.ts";
+
+export const BASH_ERROR_MAX_LINES = 10;
 
 export const SANDBOX_VIOLATIONS_BLOCK_PATTERN =
   /\n?<sandbox_violations>[\s\S]*?<\/sandbox_violations>\n?/g;
@@ -50,33 +63,46 @@ export function bashOutputRows(
   payload: BashPayload,
   columns: number,
   isError: boolean,
+  presentation: TranscriptPresentation = "compact",
+  box: OutputBox = "tool",
 ): BashOutputRow[] {
-  const presentation = prepareBashPayload(payload);
+  const prepared = prepareBashPayload(payload);
   return isError
-    ? bashErrorRows(payload, presentation, columns)
-    : bashSuccessRows(payload, presentation, columns);
+    ? bashErrorRows(payload, prepared, columns, presentation)
+    : bashSuccessRows(payload, prepared, columns, presentation, box);
 }
 
 function bashErrorRows(
   payload: BashPayload,
   presentation: BashPayloadPresentation,
   columns: number,
+  mode: TranscriptPresentation,
 ): BashOutputRow[] {
   const rows: BashOutputRow[] = [];
-  if (payload.exitCode > 0 && presentation.bothStreamsEmpty) {
+  if (payload.exitCode > 0) {
     rows.push({ text: `Error: Exit code ${payload.exitCode}`, tone: "error" });
+  }
+  const stderrBody = presentation.cwdResetText
+    ? presentation.cleanStderrWithoutCwdReset.trim()
+    : presentation.cleanStderr.trim();
+  if (stderrBody.length > 0) {
+    for (const raw of wrapShellMessage(stderrBody, columns)) {
+      rows.push({ text: raw, tone: "error" });
+    }
   }
   const stdoutLines =
     presentation.isNoOutput || presentation.isDoneLabel
-      ? [payload.stdout]
-      : wrapShellOutput(payload.stdout, columns);
-  if (payload.stdout.length > 0) {
+      ? []
+      : wrapShellMessage(payload.stdout, columns);
+  if (payload.stdout.length > 0 && stdoutLines.length > 0) {
     for (const raw of stdoutLines) rows.push({ text: raw, tone: "error" });
   }
-  if (payload.stderr.length > 0) {
-    for (const raw of wrapShellOutput(payload.stderr, columns)) {
-      rows.push({ text: raw, tone: "error" });
-    }
+  if (mode === "compact" && rows.length > BASH_ERROR_MAX_LINES) {
+    const hidden = rows.length - BASH_ERROR_MAX_LINES;
+    return [
+      ...rows.slice(0, BASH_ERROR_MAX_LINES),
+      { text: `… +${hidden} ${pluralize(hidden, "line")} ${EXPAND_OUTPUT_HINT}`, tone: "muted" },
+    ];
   }
   return rows;
 }
@@ -85,24 +111,36 @@ function bashSuccessRows(
   payload: BashPayload,
   presentation: BashPayloadPresentation,
   columns: number,
+  mode: TranscriptPresentation,
+  box: OutputBox,
 ): BashOutputRow[] {
   const rows: BashOutputRow[] = [];
+  const expanded = mode !== "compact";
   const stdoutLines =
     presentation.isNoOutput || presentation.isDoneLabel
       ? [payload.stdout]
-      : wrapShellOutput(payload.stdout, columns);
+      : wrapShellOutput(payload.stdout, columns, !expanded, box);
   if (payload.stdout.length > 0) {
     const tone: BashOutputRow["tone"] =
       presentation.isNoOutput || presentation.isDoneLabel ? "muted" : "body";
-    for (const raw of stdoutLines) rows.push({ text: raw, tone });
+    const folded = foldOutputRows(stdoutLines, { expanded });
+    for (const raw of folded.visible) rows.push({ text: raw, tone });
+    if (folded.hidden > 0) {
+      rows.push({ text: outputFoldHint(folded.hidden), tone: "muted" });
+    }
   }
   const stderrBody = presentation.cwdResetText
     ? presentation.cleanStderrWithoutCwdReset.trim()
     : presentation.cleanStderr;
   if (stderrBody.length > 0) {
-    for (const raw of wrapShellOutput(stderrBody, columns)) {
+    const stderrLines = wrapShellOutput(stderrBody, columns, !expanded, box);
+    const folded = foldOutputRows(stderrLines, { expanded });
+    for (const raw of folded.visible) {
       const isSandboxLine = raw.startsWith("[sandbox]") || raw.startsWith("  - ");
       rows.push({ text: raw, tone: isSandboxLine ? "warning" : "body" });
+    }
+    if (folded.hidden > 0) {
+      rows.push({ text: outputFoldHint(folded.hidden), tone: "muted" });
     }
   }
   if (payload.exitCode > 0 && presentation.bothStreamsEmpty) {

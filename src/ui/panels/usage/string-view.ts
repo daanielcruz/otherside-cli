@@ -1,56 +1,45 @@
-import { getProviderConfig, listProviderConfigs } from "@/engine/contract/registry.ts";
-import type { AnthropicUsage } from "@/engine/providers/anthropic/usage.ts";
-import type { AntigravityUsage } from "@/engine/providers/antigravity/usage.ts";
-import { applyCodexQuotaWarning, type CodexUsage } from "@/engine/providers/codex/usage.ts";
-import type { DeepseekBalance } from "@/engine/providers/deepseek/usage.ts";
-import type { KimiUsage } from "@/engine/providers/kimi/usage.ts";
-import {
-  providerUsagePayload,
-  QUOTA_MANUAL_REFRESH_MIN_INTERVAL_MS,
-} from "@/engine/providers/quota-refresh.ts";
+import type { SessionSignInRef } from "@/engine/accounts/session-sign-in.ts";
+import { getActiveSessionId } from "@/engine/background/tasks/output-files.ts";
+import { getProviderConfig } from "@/engine/contract/registry.ts";
+import { type UsageHistory, usageHistory } from "@/engine/session/usage/history.ts";
 import { getUsageLimitSnapshot, type UsageLimitSnapshot } from "@/engine/session/usage/limits.ts";
-import type { PlanQuotaData } from "@/engine/session/usage/plan-quota.ts";
 import { emptyProviderUsage, type UsageByProvider } from "@/engine/session/usage/provider.ts";
 import { listProviderCooldowns } from "@/engine/session/usage/provider-health.ts";
+import { subscribeUsageResets } from "@/engine/session/usage/resets.ts";
 import { allTimeUsageByProviderAsync } from "@/engine/session/usage/store.ts";
-import { errorMessage } from "@/kernel/std/errno.ts";
-import { type ProviderId, providerDisplayName } from "@/kernel/std/types/provider-ids.ts";
-import {
-  type CredentialsBundle,
-  hasCredential,
-  loadAll as loadCredentials,
-  type ProviderSlug,
-} from "@/kernel/storage/credentials.ts";
+import { isProviderId, type ProviderId } from "@/kernel/std/types/provider-ids.ts";
+import { isRecord } from "@/kernel/std/value-guards.ts";
 import { appStore, dispatch } from "@/store/index.ts";
 import type { KeyEventData } from "@/terminal-runtime/input/key-decoder.js";
 import type { StringViewContext } from "@/terminal-runtime/string-view/component.js";
+import { wrapProse } from "@/terminal-runtime/text/ansi-wrap.js";
+import { stringWidth } from "@/terminal-runtime/text/cell-width.js";
 import { renderTextWithStyles } from "@/terminal-runtime/text/color-codes.js";
-import type { TerminalColor } from "@/terminal-runtime/text/style-model.js";
 import { panelKey } from "@/ui/chrome/panel-keys.ts";
 import { cycleTabForKey } from "@/ui/chrome/panel-tabs.ts";
+import { registerFrameClient } from "@/ui/chrome/progress/frame-clients.ts";
 import { readStringViewBrokerState } from "@/ui/chrome/status/string-view-state.ts";
 import {
   FALLBACK_TERMINAL_ROWS,
   type FooterPanelSpec,
+  footerPanelBodyBudget,
+  footerPanelScrollState,
+  panelContentWidth,
   renderFooterPanel,
   renderPanelRowLine,
+  scrollBodyLines,
+  scrollKeyAction,
 } from "@/ui/chrome/string-view-panel.ts";
+import { pickerStepDirection } from "@/ui/chrome/value-picker.ts";
+import { ResetConfirmation, usableResetOffer } from "@/ui/panels/quota/reset-confirm.ts";
 import type { StringViewPanel } from "@/ui/panels/string-view-types.ts";
+import { type AccountView, createAccountView } from "@/ui/panels/usage/account-view.ts";
 import {
-  type AnthropicUsageLoadState,
-  type AntigravityUsageLoadState,
   activityRows,
-  beginUsageLoad,
   blockedRoutingRows,
-  type CodexUsageLoadState,
   cooldownRows,
-  type DeepseekBalanceLoadState,
-  failUsageLoad,
-  initialUsageTab,
-  type KimiUsageLoadState,
-  type PlanQuotaLoadState,
+  historyFooterHints,
   providerRows,
-  restartUsageLoad,
   totalUsage,
   type UsageInitialTab,
   type UsageRow,
@@ -59,194 +48,293 @@ import {
   usageTabIndex,
 } from "@/ui/panels/usage/data.ts";
 import {
-  anthropicPlanLines,
-  antigravityPlanLines,
-  codexPlanLines,
-  deepseekLines,
-  kimiPlanLines,
-  localProviderLines,
-  planQuotaLines,
-} from "@/ui/panels/usage/plan-lines.ts";
+  historyDayLines,
+  historyModelLines,
+  historyTotalRows,
+  PRICE_SOURCE_NOTE,
+  periodDaysText,
+  stepUsagePeriod,
+  summarizeUsageHistory,
+  USAGE_PERIOD_LABELS,
+  type UsagePeriodId,
+  usageHistoryRange,
+  usagePeriod,
+} from "@/ui/panels/usage/history.ts";
+import { type ProviderActivity, readingLines } from "@/ui/panels/usage/plan-lines.ts";
+import { USE_RESET_KEY, withResetHint } from "@/ui/panels/usage/reset-lines.ts";
+import { initialAccountTab, usageHeader, usageTabs } from "@/ui/panels/usage/tabs.ts";
 import { Color } from "@/ui/theme/theme.ts";
 
-/** Every panel load is user-initiated: refresh through the shared gate, serving cache within the manual window. */
-const PANEL_REFRESH_OPTS = { maxAgeMs: QUOTA_MANUAL_REFRESH_MIN_INTERVAL_MS };
 const CONTENT_PAD = 2;
 const ROW_LABEL_WIDTH = 22;
+/** How soon the history tab reads again while older session files are still being folded. */
+const HISTORY_FILL_MS = 1_000;
+
+interface HistoryRead {
+  period: UsagePeriodId;
+  /** The clock the read was asked at; its local days are the ones it shows. */
+  atMs: number;
+  history: UsageHistory;
+}
 
 interface UsagePanelProps {
   initialTab?: UsageInitialTab;
   command?: string;
 }
 
-/**
- * Tabbed provider usage / quota stats on the string model. General tab shows
- * session + all-time token totals, routing, and per-provider summary; each
- * provider tab surfaces plan quota bars (or local token/cost totals). ←/→ or
- * Tab cycles tabs; `r` refreshes the active plan surface; Escape closes.
- *
- * Slash-opened overlays carry no props — session usage, offline totals, codex
- * cache, and the usage-limit snapshot are read from the app store / engine SoT.
- */
 class UsagePanel implements StringViewPanel {
   private ctx: StringViewContext | undefined;
   private unsub: (() => void) | undefined;
-  private alive = true;
+  private unregisterFrameClient: (() => void) | undefined;
+  private alive = false;
+  private scrollOffset = 0;
+  private maxScrollOffset = 0;
+  private scrollPageSize = 1;
 
-  private credentials: CredentialsBundle | null = null;
+  private tabs = usageTabs();
   private selectedTab: UsageTab;
+  private readonly accounts = new Map<UsageTab, AccountView>();
   private readonly command: string;
+  private offlineFallback: UsageByProvider | undefined;
 
-  private anthropicUsageState: AnthropicUsageLoadState = { status: "idle", data: null };
-  private codexUsageState: CodexUsageLoadState = { status: "idle", data: null };
-  private kimiUsageState: KimiUsageLoadState = { status: "idle", data: null };
-  private antigravityUsageState: AntigravityUsageLoadState = { status: "idle", data: null };
-  private glmUsageState: PlanQuotaLoadState = { status: "idle", data: null };
-  private minimaxUsageState: PlanQuotaLoadState = { status: "idle", data: null };
-  private xaiUsageState: PlanQuotaLoadState = { status: "idle", data: null };
-  private deepseekBalanceState: DeepseekBalanceLoadState = { status: "idle", data: null };
+  private historyPeriod: UsagePeriodId = "today";
+  private historyPeriodFocused = false;
+  private historyRead: HistoryRead | null = null;
+  private historyReading = false;
+  private historyGen = 0;
+  private historyFillTimer: ReturnType<typeof setTimeout> | undefined;
+  /** First body row shown when the history is taller than the frame. */
+  private historyScroll = 0;
+  /** Rows one page of the history moves; zero while it fits. */
+  private historyPageRows = 0;
 
-  /** Per-tab load generation — late resolves for a superseded fetch are dropped. */
-  private readonly loadGen: Partial<Record<UsageTab, number>> = {};
-  /** Local offline fallback when the store has not yet been hydrated. */
-  private offlineFallback: UsageByProvider = {};
+  private confirmation: ResetConfirmation | undefined;
+  private unsubscribeResets: (() => void) | undefined;
 
   constructor(
     private readonly close: () => void,
     props?: unknown,
   ) {
     const p = narrowProps(props);
-    const broker = readStringViewBrokerState();
-    this.selectedTab = initialUsageTab(p.initialTab ?? "general", broker.provider);
+    this.selectedTab = initialAccountTab(this.tabs, p.initialTab);
     this.command = p.command ?? "/usage";
-
-    const codex = appStore.getState().usage.codex;
-    if (codex) {
-      applyCodexQuotaWarning(codex);
-      this.codexUsageState = { status: "loaded", data: codex };
-    }
   }
 
   mount(ctx: StringViewContext): void {
     this.ctx = ctx;
     this.alive = true;
+    this.unregisterFrameClient = registerFrameClient(
+      () => this.accounts.get(this.selectedTab)?.loading || this.historyLoading(),
+    );
     this.unsub = appStore.subscribe(() => {
       this.ctx?.requestRender();
     });
-    void this.loadCredentials();
-    void this.hydrateOffline();
-    this.ensureActiveLoads();
-    ctx.requestRender();
+    this.unsubscribeResets = subscribeUsageResets(() => {
+      if (this.confirmation && !this.confirmation.isWorking() && !this.confirmation.liveOffer())
+        this.confirmation = undefined;
+      this.ctx?.requestRender();
+    });
+    this.selectTab(this.selectedTab);
   }
 
   unmount(): void {
     this.alive = false;
+    for (const account of this.accounts.values()) account.dispose();
+    this.accounts.clear();
+    clearTimeout(this.historyFillTimer);
+    this.unregisterFrameClient?.();
+    this.unregisterFrameClient = undefined;
     this.unsub?.();
     this.unsub = undefined;
+    this.unsubscribeResets?.();
+    this.unsubscribeResets = undefined;
     this.ctx = undefined;
   }
 
   render(width: number): string[] {
-    const tabs = this.tabs();
-    const tabIdx = usageTabIndex(tabs, this.selectedTab);
-    const activeTab = tabs[tabIdx]?.id ?? "general";
-    this.selectedTab = activeTab;
-
-    const contentWidth = Math.max(1, Math.floor(width) - CONTENT_PAD * 2);
-    const maxContentWidth = Math.min(Math.max(24, Math.floor(width) - 8), 80);
-    const body =
-      activeTab === "general"
-        ? this.generalBody(contentWidth)
-        : this.providerBody(activeTab, contentWidth, maxContentWidth);
-
-    const refreshable = this.isRefreshable(activeTab);
+    if (this.confirmation) return this.confirmation.render(width);
+    const tabIdx = usageTabIndex(this.tabs, this.selectedTab);
+    const contentWidth = panelContentWidth(width);
+    const header = usageHeader(this.tabs, tabIdx, contentWidth);
+    if (this.selectedTab === "history") {
+      const spec = this.historySpec(header, this.historyBody(contentWidth), width);
+      return renderFooterPanel(spec, width);
+    }
+    const account = this.accounts.get(this.selectedTab);
+    const resetProvider = account?.resetProvider;
     const spec: FooterPanelSpec = {
       command: this.command,
-      tabs: tabs.map((tab) => ({ label: tab.label })),
-      activeTab: tabIdx,
-      // Tabs are the panel's only focusable region, so the header always holds
-      // focus and the active chip renders in the header-focus style.
+      ...header,
       headerFocused: true,
-      footerHints: usageFooterHints({ canRefresh: refreshable }),
+      footerHints: withResetHint(
+        usageFooterHints({ canRefresh: account?.canRefresh ?? false }),
+        !!resetProvider && usableResetOffer(resetProvider) !== undefined,
+      ),
       maxRows: this.terminalRows(),
-      body,
+      scrollOffset: this.scrollOffset,
+      body:
+        this.selectedTab === "general"
+          ? this.generalBody(contentWidth)
+          : (account?.lines(contentWidth, this.providerActivity()) ?? []),
     };
+    const scroll = footerPanelScrollState(spec, width);
+    this.scrollOffset = scroll.offset;
+    this.maxScrollOffset = scroll.maxOffset;
+    this.scrollPageSize = scroll.pageSize;
+    spec.scrollOffset = this.scrollOffset;
     return renderFooterPanel(spec, width);
   }
 
   handleKey(key: KeyEventData): void {
-    const tabs = this.tabs();
-    const tabIdx = usageTabIndex(tabs, this.selectedTab);
-    const activeTab = tabs[tabIdx]?.id ?? "general";
-
+    if (this.confirmation) {
+      this.confirmation.handleKey(key);
+      return;
+    }
     if (panelKey(key) === "close") {
       this.close();
       return;
     }
-
-    if (key.sequence === "r" && this.isRefreshable(activeTab)) {
-      this.refreshActiveUsage(activeTab);
-      return;
+    if (this.selectedTab === "history" && this.handleHistoryKey(key)) return;
+    if (this.selectedTab !== "history") {
+      const nextScroll = scrollKeyAction(key, {
+        offset: this.scrollOffset,
+        maxOffset: this.maxScrollOffset,
+        pageSize: this.scrollPageSize,
+      });
+      if (nextScroll !== undefined && nextScroll !== this.scrollOffset) {
+        this.scrollOffset = nextScroll;
+        this.ctx?.requestRender();
+        return;
+      }
+    }
+    if (!key.ctrl && !key.meta && !key.isPasted) {
+      if (key.sequence?.toLowerCase() === "r") {
+        this.refreshActiveUsage();
+        return;
+      }
+      if (key.sequence === USE_RESET_KEY) {
+        const provider = this.accounts.get(this.selectedTab)?.resetProvider;
+        if (provider) this.confirmReset(provider);
+        return;
+      }
     }
 
     const cycledTab = cycleTabForKey({
       key,
-      activeTab: tabIdx,
-      tabCount: tabs.length,
-      headerFocused: true,
+      activeTab: usageTabIndex(this.tabs, this.selectedTab),
+      tabCount: this.tabs.length,
+      headerFocused: !(this.selectedTab === "history" && this.historyPeriodFocused),
     });
-    if (cycledTab !== undefined) {
-      const next = tabs[cycledTab]?.id ?? "general";
-      if (next !== this.selectedTab) {
-        this.selectedTab = next;
-        this.ensureActiveLoads();
-        this.ctx?.requestRender();
-      }
+    if (cycledTab !== undefined) this.selectTab(this.tabs[cycledTab]!.id);
+  }
+
+  private selectTab(id: UsageTab): void {
+    clearTimeout(this.historyFillTimer);
+    const tab = this.tabs[usageTabIndex(this.tabs, id)]!;
+    this.selectedTab = tab.id;
+    this.scrollOffset = 0;
+    if (tab.account && !this.accounts.has(tab.id)) {
+      const account = createAccountView(tab.account, () => this.ctx?.requestRender());
+      this.accounts.set(tab.id, account);
     }
+    if (!this.alive) return;
+    if (tab.id === "history") {
+      if (!this.historyRead?.history.complete && !this.historyReading) this.readHistory();
+    } else {
+      if (!tab.account?.extraSignInId && !this.offlineFallback) void this.hydrateOffline();
+      this.accounts.get(tab.id)?.load();
+    }
+    this.ctx?.requestRender();
+  }
+
+  private refreshActiveUsage(): void {
+    if (!this.alive || this.selectedTab === "general") return;
+    if (this.selectedTab === "history") {
+      if (!this.historyReading) this.readHistory();
+      return;
+    }
+    this.tabs = usageTabs();
+    const ids = new Set(this.tabs.map((tab) => tab.id));
+    for (const [id, account] of this.accounts) {
+      if (ids.has(id)) continue;
+      account.dispose();
+      this.accounts.delete(id);
+    }
+    if (!ids.has(this.selectedTab)) {
+      this.selectTab("general");
+      return;
+    }
+    this.accounts.get(this.selectedTab)?.refresh();
+    this.ctx?.requestRender();
   }
 
   private terminalRows(): number {
     return this.ctx?.terminalRows?.() ?? FALLBACK_TERMINAL_ROWS;
   }
 
-  private tabs(): { id: UsageTab; label: string }[] {
-    const state = readStringViewBrokerState();
-    const eligible = usageProviderIds().filter((id) =>
-      hasCredential(this.credentials, id as ProviderSlug),
-    );
-    const tabProviders = usageProviderIds().filter(
-      (id) => id === state.provider || eligible.includes(id),
-    );
-    return [
-      { id: "general", label: "General" },
-      ...tabProviders.map((id) => ({ id, label: providerDisplayName(id) })),
-    ];
-  }
-
-  private usageByProvider(): UsageByProvider {
-    return appStore.getState().usage.byProvider;
+  /** Opens the same confirmation the quota stop uses, for the tab's usable reset. */
+  private confirmReset(provider: ProviderId): void {
+    const offer = usableResetOffer(provider);
+    if (!offer) return;
+    this.confirmation = new ResetConfirmation({
+      provider,
+      offer,
+      keep: () => {
+        this.confirmation = undefined;
+        this.ctx?.requestRender();
+      },
+      close: () => {
+        if (this.alive) this.close();
+      },
+      requestRender: () => this.ctx?.requestRender(),
+      terminalRows: () => this.terminalRows(),
+    });
+    this.ctx?.requestRender();
   }
 
   private offlineUsageByProvider(): UsageByProvider {
     const store = appStore.getState().usage.offlineByProvider;
-    return Object.keys(store).length > 0 ? store : this.offlineFallback;
+    return Object.keys(store).length > 0 ? store : (this.offlineFallback ?? {});
   }
 
-  private limitSnapshot(): UsageLimitSnapshot {
+  /** Session and all-time counters have no sign-in dimension. */
+  private providerActivity(): ProviderActivity | undefined {
+    if (!isProviderId(this.selectedTab)) return undefined;
+    const provider = this.selectedTab;
+    const state = readStringViewBrokerState();
+    const { view, usage: sessionUsage } = appStore.getState();
+    const usage = sessionUsage.byProvider[provider] ?? emptyProviderUsage();
+    const active = provider === state.provider;
+    return {
+      provider,
+      model: active ? state.model : (usage.lastModel ?? providerDefaultModel(provider)),
+      usage,
+      offlineUsage: this.offlineUsageByProvider()[provider] ?? emptyProviderUsage(),
+      context: active && !view.contextWarningSuppressed ? sessionUsage.mainLastContext : undefined,
+    };
+  }
+
+  private activeSession(): SessionSignInRef | undefined {
+    const sessionId = getActiveSessionId();
+    return sessionId ? { sessionId } : undefined;
+  }
+
+  private limitSnapshot(session: SessionSignInRef | undefined): UsageLimitSnapshot {
     return (
       (appStore.getState().engine.usageLimitSnapshot as UsageLimitSnapshot | undefined) ??
-      getUsageLimitSnapshot()
+      getUsageLimitSnapshot(session)
     );
   }
 
   private generalBody(contentWidth: number): string[] {
-    const usageByProvider = this.usageByProvider();
+    const usageByProvider = appStore.getState().usage.byProvider;
     const offlineUsageByProvider = this.offlineUsageByProvider();
     const total = totalUsage(usageByProvider);
     const offlineTotal = totalUsage(offlineUsageByProvider);
+    const session = this.activeSession();
     const routingRows = [
-      ...cooldownRows(listProviderCooldowns()),
-      ...blockedRoutingRows(this.limitSnapshot().routing),
+      ...cooldownRows(listProviderCooldowns(session)),
+      ...blockedRoutingRows(this.limitSnapshot(session).routing, session),
     ];
 
     const body: string[] = [];
@@ -255,7 +343,7 @@ class UsagePanel implements StringViewPanel {
     pushSection(body, "All time (all providers)", activityRows(offlineTotal), contentWidth);
     if (routingRows.length > 0) {
       body.push("");
-      pushSection(body, "Routing", routingRows, contentWidth);
+      pushRoutingSection(body, routingRows, contentWidth);
     }
     body.push("");
     pushSection(
@@ -267,153 +355,141 @@ class UsagePanel implements StringViewPanel {
     return body;
   }
 
-  private providerBody(
-    provider: ProviderId,
-    contentWidth: number,
-    maxContentWidth: number,
-  ): string[] {
-    const state = readStringViewBrokerState();
-    const usage = this.usageByProvider()[provider] ?? emptyProviderUsage();
-    const offlineUsage = this.offlineUsageByProvider()[provider] ?? emptyProviderUsage();
-    const active = provider === state.provider;
-    const model = active ? state.model : (usage.lastModel ?? providerDefaultModel(provider));
+  /**
+   * The history tab's frame. A body taller than the frame shows one page with
+   * markers for the rows above and below, and PgUp/PgDn move it a page.
+   */
+  private historySpec(
+    header: ReturnType<typeof usageHeader>,
+    body: string[],
+    width: number,
+  ): FooterPanelSpec {
+    const spec: FooterPanelSpec = {
+      command: this.command,
+      ...header,
+      headerFocused: !this.historyPeriodFocused,
+      footerHints: historyFooterHints({ periodFocused: this.historyPeriodFocused, paged: true }),
+      maxRows: this.terminalRows(),
+      body,
+    };
+    const budget = footerPanelBodyBudget({ ...spec, body: [] }, this.terminalRows(), width);
+    if (body.length <= budget) {
+      this.historyScroll = 0;
+      this.historyPageRows = 0;
+      return {
+        ...spec,
+        footerHints: historyFooterHints({ periodFocused: this.historyPeriodFocused, paged: false }),
+      };
+    }
+    const scrolled = scrollBodyLines({
+      lines: body,
+      offset: this.historyScroll,
+      budgetRows: budget,
+      maxWidth: panelContentWidth(width),
+    });
+    this.historyScroll = scrolled.offset;
+    this.historyPageRows = scrolled.pageSize;
+    return {
+      ...spec,
+      body: scrolled.lines,
+    };
+  }
 
-    if (getProviderConfig(provider)?.usageDetails?.hasPlanPanel) {
-      return anthropicPlanLines(this.anthropicUsageState, maxContentWidth);
+  /** Keys the history tab owns: down reaches the period, up returns, arrows and Enter step it. */
+  private handleHistoryKey(key: KeyEventData): boolean {
+    if ((key.name === "pageup" || key.name === "pagedown") && this.historyPageRows > 0) {
+      this.historyScroll += key.name === "pagedown" ? this.historyPageRows : -this.historyPageRows;
+      this.ctx?.requestRender();
+      return true;
     }
-    if (provider === "codex") {
-      return codexPlanLines(this.codexUsageState, maxContentWidth);
+    if (!this.historyPeriodFocused) {
+      if (key.name !== "down" || key.ctrl || key.meta) return false;
+      this.historyPeriodFocused = true;
+      this.ctx?.requestRender();
+      return true;
     }
-    if (provider === "antigravity") {
-      return antigravityPlanLines(
-        this.antigravityUsageState,
-        provider,
-        model,
-        usage,
-        offlineUsage,
-        maxContentWidth,
+    if (key.name === "up" && !key.ctrl && !key.meta) {
+      this.historyPeriodFocused = false;
+      this.ctx?.requestRender();
+      return true;
+    }
+    const action = panelKey(key);
+    const step =
+      pickerStepDirection(key) ?? (action === "confirm" || action === "toggle" ? 1 : null);
+    if (step === null) return false;
+    this.historyPeriod = stepUsagePeriod(this.historyPeriod, step);
+    this.historyScroll = 0;
+    this.readHistory();
+    return true;
+  }
+
+  private historyLoading(): boolean {
+    return this.selectedTab === "history" && this.historyReading;
+  }
+
+  private historyBody(contentWidth: number): string[] {
+    const period = usagePeriod(this.historyPeriod);
+    const body = [
+      renderPanelRowLine(
+        {
+          label: "Period",
+          value: period.label,
+          choices: USAGE_PERIOD_LABELS,
+          selected: this.historyPeriodFocused,
+        },
         contentWidth,
-      );
+        ROW_LABEL_WIDTH,
+      ),
+    ];
+    const read = this.historyRead;
+    if (read === null || read.period !== this.historyPeriod) {
+      return [...body, "", ...readingLines(true, null)];
     }
-    if (provider === "glm" || provider === "minimax" || provider === "xai") {
-      const usageState =
-        provider === "glm"
-          ? this.glmUsageState
-          : provider === "minimax"
-            ? this.minimaxUsageState
-            : this.xaiUsageState;
-      return planQuotaLines(usageState, maxContentWidth);
-    }
-    if (provider === "kimi") {
-      return kimiPlanLines(this.kimiUsageState, maxContentWidth);
-    }
-    if (provider === "deepseek") {
-      return deepseekLines(this.deepseekBalanceState, usage, offlineUsage, model, contentWidth);
-    }
-    return localProviderLines(provider, model, usage, offlineUsage, contentWidth);
-  }
-
-  private isRefreshable(activeTab: UsageTab): boolean {
-    if (activeTab === "general") return false;
-    if (getProviderConfig(activeTab)?.usageDetails?.hasPlanPanel) return true;
-    return (
-      activeTab === "codex" ||
-      activeTab === "antigravity" ||
-      activeTab === "kimi" ||
-      activeTab === "glm" ||
-      activeTab === "minimax" ||
-      activeTab === "xai" ||
-      activeTab === "deepseek"
+    const summary = summarizeUsageHistory(read.history.rows, period, read.atMs);
+    body.push(
+      renderPanelRowLine(
+        { label: "Days", value: periodDaysText(summary) },
+        contentWidth,
+        ROW_LABEL_WIDTH,
+      ),
+      "",
     );
-  }
-
-  private refreshActiveUsage(activeTab: UsageTab): void {
-    this.loadGen[activeTab] = (this.loadGen[activeTab] ?? 0) + 1;
-    if (activeTab !== "general" && getProviderConfig(activeTab)?.usageDetails?.hasPlanPanel) {
-      this.anthropicUsageState = restartUsageLoad(this.anthropicUsageState);
-    } else if (activeTab === "codex") {
-      this.codexUsageState = restartUsageLoad(this.codexUsageState);
-    } else if (activeTab === "antigravity") {
-      this.antigravityUsageState = restartUsageLoad(this.antigravityUsageState);
-    } else if (activeTab === "kimi") {
-      this.kimiUsageState = restartUsageLoad(this.kimiUsageState);
-    } else if (activeTab === "glm") {
-      this.glmUsageState = restartUsageLoad(this.glmUsageState);
-    } else if (activeTab === "minimax") {
-      this.minimaxUsageState = restartUsageLoad(this.minimaxUsageState);
-    } else if (activeTab === "xai") {
-      this.xaiUsageState = restartUsageLoad(this.xaiUsageState);
-    } else if (activeTab === "deepseek") {
-      this.deepseekBalanceState = restartUsageLoad(this.deepseekBalanceState);
-    }
-    this.ensureActiveLoads();
-    this.ctx?.requestRender();
-  }
-
-  private ensureActiveLoads(): void {
-    const tabs = this.tabs();
-    const tabIdx = usageTabIndex(tabs, this.selectedTab);
-    const activeTab = tabs[tabIdx]?.id ?? "general";
-    if (activeTab === "general") return;
-
-    const viewProvider = activeTab;
-    if (getProviderConfig(viewProvider)?.usageDetails?.hasPlanPanel) {
-      if (this.anthropicUsageState.status === "idle") {
-        void this.loadAnthropic(activeTab);
+    if (summary.models.length === 0) {
+      body.push(mutedText("No usage recorded in this period."));
+    } else {
+      pushSection(body, "Totals", historyTotalRows(summary.totals), contentWidth);
+      body.push("", boldText("By model"), ...historyModelLines(summary.models, contentWidth));
+      if (period.days > 1) {
+        body.push("", boldText("By day"), ...historyDayLines(summary.days, contentWidth));
       }
-      return;
+      body.push("", ...wrapProse(PRICE_SOURCE_NOTE, contentWidth).map(mutedText));
     }
-    if (activeTab === "codex" && this.codexUsageState.status === "idle") {
-      void this.loadCodex(activeTab);
-      return;
+    if (!read.history.complete) {
+      body.push("", mutedText("Older sessions are still being read; this view fills in."));
     }
-    if (activeTab === "kimi" && this.kimiUsageState.status === "idle") {
-      void this.loadKimi(activeTab);
-      return;
-    }
-    if (activeTab === "antigravity" && this.antigravityUsageState.status === "idle") {
-      void this.loadAntigravity(activeTab);
-      return;
-    }
-    if (activeTab === "glm" && this.glmUsageState.status === "idle") {
-      void this.loadPlanQuota("glm", activeTab, (next) => {
-        this.glmUsageState = next;
-      });
-      return;
-    }
-    if (activeTab === "minimax" && this.minimaxUsageState.status === "idle") {
-      void this.loadPlanQuota("minimax", activeTab, (next) => {
-        this.minimaxUsageState = next;
-      });
-      return;
-    }
-    if (activeTab === "xai" && this.xaiUsageState.status === "idle") {
-      void this.loadPlanQuota("xai", activeTab, (next) => {
-        this.xaiUsageState = next;
-      });
-      return;
-    }
-    if (activeTab === "deepseek" && this.deepseekBalanceState.status === "idle") {
-      void this.loadDeepseek(activeTab);
-    }
+    return readingLines(this.historyReading, body);
   }
 
-  private async loadCredentials(): Promise<void> {
-    try {
-      const bundle = await loadCredentials();
-      if (!this.alive) return;
-      this.credentials = bundle;
-      this.ensureActiveLoads();
+  private readHistory(): void {
+    if (!this.alive || this.selectedTab !== "history") return;
+    clearTimeout(this.historyFillTimer);
+    const gen = ++this.historyGen;
+    const period = this.historyPeriod;
+    const atMs = Date.now();
+    this.historyReading = true;
+    this.ctx?.requestRender();
+    void usageHistory(usageHistoryRange(usagePeriod(period), atMs)).then((history) => {
+      if (!this.alive || gen !== this.historyGen) return;
+      this.historyRead = { period, atMs, history };
+      this.historyReading = false;
+      if (!history.complete && this.selectedTab === "history")
+        this.historyFillTimer = setTimeout(() => this.readHistory(), HISTORY_FILL_MS);
       this.ctx?.requestRender();
-    } catch {
-      if (!this.alive) return;
-      this.credentials = {};
-      this.ensureActiveLoads();
-      this.ctx?.requestRender();
-    }
+    });
   }
 
   private async hydrateOffline(): Promise<void> {
+    this.offlineFallback = {};
     try {
       const offline = await allTimeUsageByProviderAsync();
       if (!this.alive) return;
@@ -427,119 +503,6 @@ class UsagePanel implements StringViewPanel {
       // leave store / fallback empty
     }
   }
-
-  private async loadAnthropic(tab: UsageTab): Promise<void> {
-    const gen = this.loadGen[tab] ?? 0;
-    this.anthropicUsageState = beginUsageLoad(this.anthropicUsageState);
-    this.ctx?.requestRender();
-    try {
-      const data = await providerUsagePayload<AnthropicUsage>("anthropic", PANEL_REFRESH_OPTS);
-      if (!this.alive || (this.loadGen[tab] ?? 0) !== gen) return;
-      this.anthropicUsageState = { status: "loaded", data };
-    } catch (err) {
-      if (!this.alive || (this.loadGen[tab] ?? 0) !== gen) return;
-      this.anthropicUsageState = failUsageLoad(this.anthropicUsageState, errorMessage(err));
-    }
-    this.ctx?.requestRender();
-  }
-
-  private async loadCodex(tab: UsageTab): Promise<void> {
-    const gen = this.loadGen[tab] ?? 0;
-    this.codexUsageState = beginUsageLoad(this.codexUsageState);
-    this.ctx?.requestRender();
-    try {
-      const data = await providerUsagePayload<CodexUsage>("codex", PANEL_REFRESH_OPTS);
-      if (!this.alive || (this.loadGen[tab] ?? 0) !== gen) return;
-      this.codexUsageState = { status: "loaded", data };
-      dispatch({ type: "usage/setCodex", value: data });
-    } catch (err) {
-      if (!this.alive || (this.loadGen[tab] ?? 0) !== gen) return;
-      this.codexUsageState = failUsageLoad(this.codexUsageState, errorMessage(err));
-    }
-    this.ctx?.requestRender();
-  }
-
-  private async loadKimi(tab: UsageTab): Promise<void> {
-    const gen = this.loadGen[tab] ?? 0;
-    this.kimiUsageState = beginUsageLoad(this.kimiUsageState);
-    this.ctx?.requestRender();
-    try {
-      const data = await providerUsagePayload<KimiUsage>("kimi", PANEL_REFRESH_OPTS);
-      if (!this.alive || (this.loadGen[tab] ?? 0) !== gen) return;
-      this.kimiUsageState = { status: "loaded", data };
-    } catch (err) {
-      if (!this.alive || (this.loadGen[tab] ?? 0) !== gen) return;
-      this.kimiUsageState = failUsageLoad(this.kimiUsageState, errorMessage(err));
-    }
-    this.ctx?.requestRender();
-  }
-
-  private async loadAntigravity(tab: UsageTab): Promise<void> {
-    const gen = this.loadGen[tab] ?? 0;
-    this.antigravityUsageState = beginUsageLoad(this.antigravityUsageState);
-    this.ctx?.requestRender();
-    try {
-      const data = await providerUsagePayload<AntigravityUsage>("antigravity", PANEL_REFRESH_OPTS);
-      if (!this.alive || (this.loadGen[tab] ?? 0) !== gen) return;
-      this.antigravityUsageState = { status: "loaded", data };
-    } catch (err) {
-      if (!this.alive || (this.loadGen[tab] ?? 0) !== gen) return;
-      this.antigravityUsageState = failUsageLoad(this.antigravityUsageState, errorMessage(err));
-    }
-    this.ctx?.requestRender();
-  }
-
-  private async loadPlanQuota(
-    provider: "glm" | "minimax" | "xai",
-    tab: UsageTab,
-    setState: (next: PlanQuotaLoadState) => void,
-  ): Promise<void> {
-    const gen = this.loadGen[tab] ?? 0;
-    const current =
-      provider === "glm"
-        ? this.glmUsageState
-        : provider === "minimax"
-          ? this.minimaxUsageState
-          : this.xaiUsageState;
-    setState(beginUsageLoad(current));
-    this.ctx?.requestRender();
-    try {
-      const data = await providerUsagePayload<PlanQuotaData>(provider, PANEL_REFRESH_OPTS);
-      if (!this.alive || (this.loadGen[tab] ?? 0) !== gen) return;
-      setState({ status: "loaded", data });
-    } catch (err) {
-      if (!this.alive || (this.loadGen[tab] ?? 0) !== gen) return;
-      const latest =
-        provider === "glm"
-          ? this.glmUsageState
-          : provider === "minimax"
-            ? this.minimaxUsageState
-            : this.xaiUsageState;
-      setState(failUsageLoad(latest, errorMessage(err)));
-    }
-    this.ctx?.requestRender();
-  }
-
-  private async loadDeepseek(tab: UsageTab): Promise<void> {
-    const gen = this.loadGen[tab] ?? 0;
-    this.deepseekBalanceState = beginUsageLoad(this.deepseekBalanceState);
-    this.ctx?.requestRender();
-    try {
-      const data = await providerUsagePayload<DeepseekBalance>("deepseek", PANEL_REFRESH_OPTS);
-      if (!this.alive || (this.loadGen[tab] ?? 0) !== gen) return;
-      this.deepseekBalanceState = { status: "loaded", data };
-    } catch (err) {
-      if (!this.alive || (this.loadGen[tab] ?? 0) !== gen) return;
-      this.deepseekBalanceState = failUsageLoad(this.deepseekBalanceState, errorMessage(err));
-    }
-    this.ctx?.requestRender();
-  }
-}
-
-function usageProviderIds(): ProviderId[] {
-  return listProviderConfigs()
-    .map((c) => c.provider.id)
-    .filter((id) => id !== "openai");
 }
 
 function providerDefaultModel(provider: ProviderId): string {
@@ -547,37 +510,51 @@ function providerDefaultModel(provider: ProviderId): string {
   return typeof raw === "function" ? raw() : (raw ?? "");
 }
 
-function pushSection(body: string[], title: string, rows: UsageRow[], contentWidth: number): void {
-  body.push(renderTextWithStyles(title, { color: Color.text, bold: true }));
+function boldText(text: string): string {
+  return renderTextWithStyles(text, { color: Color.text, bold: true });
+}
+
+function mutedText(text: string): string {
+  return renderTextWithStyles(text, { color: Color.muted });
+}
+
+function pushRoutingSection(body: string[], rows: UsageRow[], width: number): void {
+  const room = width - ROW_LABEL_WIDTH - CONTENT_PAD;
+  if (rows.every((row) => stringWidth(row.value) <= room)) {
+    pushSection(body, "Routing", rows, width);
+    return;
+  }
+  body.push(boldText("Routing"));
+  const indent = "    ";
   for (const row of rows) {
-    body.push(
-      renderPanelRowLine(
-        {
-          label: row.label,
-          value: row.value,
-          muted: row.muted,
-          valueColor: row.valueColor as TerminalColor | undefined,
-        },
-        contentWidth,
-        ROW_LABEL_WIDTH,
-      ),
-    );
+    if (row.label) body.push(renderPanelRowLine({ label: row.label }, width, 0));
+    const color = row.valueColor ?? Color.muted;
+    for (const line of wrapProse(row.value, Math.max(1, width - indent.length))) {
+      body.push(indent + renderTextWithStyles(line, { color }));
+    }
+  }
+}
+
+function pushSection(body: string[], title: string, rows: UsageRow[], contentWidth: number): void {
+  body.push(boldText(title));
+  for (const row of rows) {
+    body.push(renderPanelRowLine(row, contentWidth, ROW_LABEL_WIDTH));
   }
 }
 
 function narrowProps(props: unknown): UsagePanelProps {
-  if (typeof props !== "object" || props === null) return {};
-  const record = props as Record<string, unknown>;
+  if (!isRecord(props)) return {};
   const out: UsagePanelProps = {};
-  if (typeof record.command === "string") out.command = record.command;
+  if (typeof props.command === "string") out.command = props.command;
+  const initial = props.initialTab;
   if (
-    record.initialTab === "general" ||
-    record.initialTab === "per_provider" ||
-    record.initialTab === "current" ||
-    (typeof record.initialTab === "string" &&
-      usageProviderIds().includes(record.initialTab as ProviderId))
+    initial === "general" ||
+    initial === "history" ||
+    initial === "per_provider" ||
+    initial === "current" ||
+    isProviderId(initial)
   ) {
-    out.initialTab = record.initialTab as UsageInitialTab;
+    out.initialTab = initial;
   }
   return out;
 }

@@ -1,11 +1,22 @@
 import { describe, expect, it } from "bun:test";
+import { buildMergedPhases } from "@/engine/background/workflows/runtime/progress/merge.ts";
+import { tallyWorkflowProgress } from "@/engine/background/workflows/runtime/store/progress.ts";
 import type {
   WorkflowAgentStatus,
   WorkflowProgressItem,
 } from "@/engine/background/workflows/runtime/store/types.ts";
 import { stripAnsi } from "@/terminal-runtime/text/presentation-sequences.js";
+import { agentStatusGlyph } from "@/ui/chrome/progress/glyphs.ts";
 import { renderWorkflowDetail } from "@/ui/panels/workflows/detail.ts";
-import type { WorkflowListItem } from "@/ui/panels/workflows/items.ts";
+import {
+  canResumeWorkflow,
+  snapshotItem,
+  type WorkflowListItem,
+} from "@/ui/panels/workflows/items.ts";
+import { Color } from "@/ui/theme/theme.ts";
+import { workflowFailureLabel, workflowFailureReason } from "../failure-reason.ts";
+import { rowMeta } from "../items.ts";
+import { WorkflowRecoveryPicker } from "../recovery.ts";
 
 const WIDTH = 100;
 
@@ -70,6 +81,130 @@ const LONG_OUTCOME = Array.from({ length: 60 }, (_, index) => `outcome line ${in
 function visibleOutcomeRows(lines: string[]): number {
   return lines.map(stripAnsi).filter((row) => row.includes("outcome line ")).length;
 }
+
+describe("deliberately skipped work", () => {
+  it("counts skips separately and paints settled phases as done in every layout", () => {
+    const progress = Array.from({ length: 12 }, (_, index) =>
+      agent({
+        index,
+        label: `Task ${index}`,
+        ...(index === 4 ? { state: "error", skipped: true } : {}),
+      }),
+    );
+    const workflow = { ...item(progress), agentCount: 12 };
+    const totals = tallyWorkflowProgress(progress, 12);
+    expect(totals).toMatchObject({ done: 11, skippedCount: 1, failedCount: 0, complete: true });
+    expect(buildMergedPhases({ workflowProgress: progress })[0]).toMatchObject({
+      status: "done",
+      doneCount: 11,
+      skippedCount: 1,
+      totalCount: 12,
+    });
+    expect(agentStatusGlyph("skipped")).toEqual({ glyph: "–", color: Color.muted });
+    for (const width of [60, 80, 110]) {
+      const text = renderWorkflowDetail({ item: workflow, state: state(), width, terminalRows: 38 })
+        .lines.map(stripAnsi)
+        .join("\n");
+      expect(text).toContain("11/12 · 1 skipped");
+      expect(text).not.toContain("✘ Review");
+      expect(text).toContain("skipped");
+    }
+    expect(rowMeta(workflow)).toContain("11/12 · 1 skipped");
+  });
+});
+
+describe("failure presentation", () => {
+  it("uses human category labels", () => {
+    expect(workflowFailureLabel("refusal")).toBe("refused");
+    expect(workflowFailureLabel("quota_or_routing")).toBe("quota / unavailable");
+    expect(workflowFailureLabel("error")).toBe("error");
+    expect(workflowFailureLabel("schema")).toBe("schema");
+  });
+  it("redacts credentials, personal paths and control sequences before capping the first line", () => {
+    const reason = workflowFailureReason(
+      "\u001b[31mRequest failed Authorization: Bearer fixture-secret\nsecond line",
+    );
+    expect(reason).not.toContain("fixture-secret");
+    expect(reason).not.toContain("second line");
+    expect(reason).not.toContain("\u001b");
+    const privateReason = workflowFailureReason(
+      'password="private-value" token=private-token /home/fixture/project user@example.test ' +
+        "x".repeat(250),
+    );
+    expect(privateReason).not.toContain("private-value");
+    expect(privateReason).not.toContain("private-token");
+    expect(privateReason).not.toContain("/home/fixture");
+    expect(privateReason).not.toContain("user@example.test");
+    expect(privateReason.length).toBeLessThanOrEqual(200);
+  });
+  it("puts a short reason directly under the focused failed row", () => {
+    const workflow = item([
+      agent({
+        state: "error",
+        taskId: "task-a",
+        failureCategory: "refusal",
+        resultPreview: "First reason\nHidden continuation",
+      }),
+      agent({
+        index: 1,
+        label: "second",
+        state: "error",
+        taskId: "task-b",
+        failureCategory: "quota_or_routing",
+        resultPreview: "Quota reason",
+      }),
+    ]);
+    const picker = new WorkflowRecoveryPicker(
+      workflow,
+      () => {},
+      () => {},
+      () => {},
+    );
+    const lines = picker.render(110, 38).map(stripAnsi);
+    const selected = lines.findIndex((line) => line.includes("[ ] auditor"));
+    expect(lines[selected]).toContain("refused");
+    expect(lines[selected + 1]).toContain("First reason");
+    expect(lines.join("\n")).not.toContain("Hidden continuation");
+    expect(lines.join("\n")).toContain("quota / unavailable");
+  });
+});
+
+describe("recoverable runs", () => {
+  it("offers resume for paused, failed, killed and interrupted runs", () => {
+    for (const status of ["paused", "failed", "killed", "interrupted"] as const) {
+      const workflow = { ...item([agent()]), status, scriptPath: "fixture.js" };
+      expect(canResumeWorkflow(workflow)).toBe(true);
+      const lines = renderWorkflowDetail({
+        item: workflow,
+        state: state(),
+        width: WIDTH,
+        terminalRows: 30,
+      })
+        .lines.map(stripAnsi)
+        .join("\n");
+      expect(lines).toContain("resume");
+    }
+  });
+  it("projects a running snapshot without a live lease as interrupted", () => {
+    const workflow = snapshotItem({
+      runId: "wf_fixture",
+      taskId: "fixture",
+      timestamp: "fixture",
+      status: "running",
+      script: "fixture",
+      scriptPath: "fixture.js",
+      startTime: 0,
+      durationMs: 0,
+      agentCount: 0,
+      workflowProgress: [],
+      logs: [],
+      totalTokens: 0,
+      totalToolCalls: 0,
+    });
+    expect(workflow.status).toBe("interrupted");
+    expect(canResumeWorkflow(workflow)).toBe(true);
+  });
+});
 
 describe("the agent card's height", () => {
   it("shows more of the card in a taller terminal", () => {

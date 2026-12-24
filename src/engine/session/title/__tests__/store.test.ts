@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { LITE_READ_BYTES, readSessionLite } from "@/engine/session/lite.ts";
@@ -12,6 +12,7 @@ import {
   seedResumedSessionTitle,
   titlesFromHeadTail,
 } from "@/engine/session/title/store.ts";
+import { removeScratch } from "@/kernel/std/testing/remove-scratch.ts";
 
 describe("title resolution over lite windows", () => {
   let base: string;
@@ -21,7 +22,7 @@ describe("title resolution over lite windows", () => {
   });
 
   afterEach(() => {
-    rmSync(base, { recursive: true, force: true });
+    removeScratch(base);
   });
 
   async function resolveTitle(path: string): Promise<string | undefined> {
@@ -75,6 +76,27 @@ describe("title resolution over lite windows", () => {
     expect(await resolveTitle(path)).toBe("my rename");
   });
 
+  it("re-stamps a title only the head window still shows, so the tail keeps it", async () => {
+    const path = join(base, "head-only.jsonl");
+    const filler = Array.from({ length: 160 }, (_, i) =>
+      JSON.stringify({ type: "assistant", text: `turn ${i} ${"y".repeat(1_000)}` }),
+    );
+    writeFileSync(path, `${[aiTitleLine("head-only", "early title"), ...filler].join("\n")}\n`);
+    await restampSessionTitles(path);
+    expect(readFileSync(path, "utf8").trimEnd().split("\n").at(-1)).toBe(
+      aiTitleLine("head-only", "early title"),
+    );
+  });
+
+  it("appends nothing to a long session that has no title", async () => {
+    const path = join(base, "untitled.jsonl");
+    writeFileSync(path, jsonlWithBuriedTitle('{"type":"user"}'));
+    const sizeBefore = statSync(path).size;
+    await restampSessionTitles(path);
+    await restampSessionTitles(path);
+    expect(statSync(path).size).toBe(sizeBefore);
+  });
+
   it("appends nothing when the lite windows already resolve the true title", async () => {
     const path = join(base, "visible.jsonl");
     writeFileSync(path, [aiTitleLine("visible", "early title"), '{"type":"user"}'].join("\n"));
@@ -97,7 +119,7 @@ describe("seedResumedSessionTitle", () => {
   afterEach(() => {
     if (savedConfigDir === undefined) delete process.env.OTHERSIDE_CONFIG_DIR;
     else process.env.OTHERSIDE_CONFIG_DIR = savedConfigDir;
-    rmSync(base, { recursive: true, force: true });
+    removeScratch(base);
   });
 
   interface SinkRecorder {

@@ -37,13 +37,14 @@ import {
 import type { BrokerState } from "@/kernel/std/types/request.ts";
 
 const state: BrokerState = {
-  provider: "anthropic-cloud",
+  provider: "anthropic",
   model: "claude-sonnet-5-5",
   effort: null,
   fastMode: false,
   permissionMode: "default",
-  orchestrationMode: "disabled",
+  multiProvider: false,
 };
+const measuredFor = { provider: state.provider, model: state.model };
 const billing = {
   inputTokens: 150_000,
   outputTokens: 10_000,
@@ -82,7 +83,7 @@ function fixture() {
   });
   const tracker = createTurnUsageTracker({
     session,
-    turnState: state,
+    producingRoute: () => ({ provider: state.provider, model: state.model }),
     recordProviderUsage: record,
     mergeContextUsageSnapshot,
     setProgressInputTokens: () => {},
@@ -109,14 +110,14 @@ describe("context snapshots stay separate from billed usage", () => {
     const { usage, tracker } = fixture();
     tracker.applyUsageEvent({ ...billing, contextTokens: 50_000 });
     expect(totalTokenTotals(usage.totals)).toBe(200_000);
-    expect(usage.providers["anthropic-cloud"]).toEqual({
+    expect(usage.providers.anthropic).toEqual({
       ...billing,
       thoughtTokens: 0,
       requestCount: 1,
       lastModel: state.model,
     });
     expect(usage.offline).toEqual(usage.providers);
-    expect(usage.context).toEqual({ ...billing, contextTokens: 50_000 });
+    expect(usage.context).toEqual({ ...billing, measuredFor, contextTokens: 50_000 });
     expect(countTokensWithEstimates([], getLastUsage())).toBe(50_000);
     const stamp = tracker.takeRequestUsageStamp();
     expect(stamp).not.toBeNull();
@@ -143,7 +144,7 @@ describe("context snapshots stay separate from billed usage", () => {
     });
     expect(tracker.takeRequestUsageStamp()).toBeNull();
     expect(usage.context.contextTokens).toBe(30_000);
-    expect(usage.providers["anthropic-cloud"]?.requestCount).toBe(1);
+    expect(usage.providers.anthropic?.requestCount).toBe(1);
     expect(totalTokenTotals(usage.totals)).toBe(200_000);
   });
 
@@ -154,7 +155,7 @@ describe("context snapshots stay separate from billed usage", () => {
     expect(countTokensWithEstimates([], getLastUsage())).toBe(0);
     expect(usage.providers).toEqual({});
     expect(tracker.takeRequestUsageStamp()?.request_count).toBe(0);
-    record("anthropic-cloud", state.model, 0, 0, 0, 0, 0, {
+    record("anthropic", state.model, 0, 0, 0, 0, 0, {
       isFork: true,
       countRequest: false,
       contextUsage: { ...billing, contextTokens: 90_000 },
@@ -166,7 +167,7 @@ describe("context snapshots stay separate from billed usage", () => {
   it("keeps event shapes and billing unchanged when no snapshot is provided", () => {
     const { tracker, usage } = fixture();
     tracker.applyUsageEvent(billing);
-    expect(usage.context).toEqual(billing);
+    expect(usage.context).toEqual({ ...billing, measuredFor });
     expect(tracker.takeRequestUsageStamp()).toEqual({
       input_tokens: 150_000,
       output_tokens: 10_000,
@@ -180,7 +181,7 @@ describe("context snapshots stay separate from billed usage", () => {
     tracker.takeRequestUsageStamp();
     tracker.resetForMessageStart();
     tracker.applyUsageEvent(billing);
-    expect(usage.context).toEqual(billing);
+    expect(usage.context).toEqual({ ...billing, measuredFor });
     expect(tracker.takeRequestUsageStamp()).not.toHaveProperty("contextTokens");
   });
 
@@ -215,7 +216,7 @@ describe("context snapshots stay separate from billed usage", () => {
     expect(messages[0]?.usage?.contextTokens).toBe(40_000);
     expect(countTokensWithEstimates(messages, null)).toBe(40_000);
     expect(totalTokenTotals(mainTokenTotalsFromRecords(restored))).toBe(200_000);
-    expect(usageByProviderFromRecords(restored)["anthropic-cloud"]?.requestCount).toBe(1);
+    expect(usageByProviderFromRecords(restored).anthropic?.requestCount).toBe(1);
 
     const consecutive = sessionRecordsToMessages([
       assistant(first),
@@ -263,7 +264,7 @@ describe("context snapshots stay separate from billed usage", () => {
     expect(messages[0]?.usage?.contextTokens).toBeNull();
     expect(countTokensWithEstimates(messages, last)).toBe(10);
     expect(totalTokenTotals(mainTokenTotalsFromRecords(restored))).toBe(200_000);
-    expect(usageByProviderFromRecords(restored)["anthropic-cloud"]?.requestCount).toBe(1);
+    expect(usageByProviderFromRecords(restored).anthropic?.requestCount).toBe(1);
     const { contextTokens: _contextTokens, ...partial } = invalidation;
     const coalesced = sessionRecordsToMessages([
       assistant(first),

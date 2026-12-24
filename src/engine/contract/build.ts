@@ -4,11 +4,19 @@ import {
 } from "@/engine/contract/defaults/fork-compose.ts";
 import { defaultInjectHeaders } from "@/engine/contract/defaults/inject-headers.ts";
 import { prepareRequestImages } from "@/engine/contract/defaults/prepare-request-images.ts";
+import { admitSpeech } from "@/engine/contract/defaults/speech-audio.ts";
 import { mediaItemLimitFor, stripExcessMedia } from "@/engine/contract/defaults/strip-media.ts";
-import type { Provider, ProviderConfig } from "@/engine/contract/types.ts";
+import { withholdRefusals } from "@/engine/contract/defaults/withheld-refusals.ts";
+import {
+  currentValue,
+  providerContentIdleTimeoutMs,
+  providerEmitsKeepalive,
+} from "@/engine/contract/provider-fields.ts";
+import type { Provider, ProviderConfig, ProviderRequest } from "@/engine/contract/types.ts";
 import type { ModelEntry } from "@/engine/model/catalog.ts";
 import type { Api } from "@/engine/translator/dispatch/types.ts";
 import { requestBodyBytes } from "@/engine/transport/_infra/classify/request-size.ts";
+import { reportAttemptProgress } from "@/engine/transport/_infra/classify/waiting.ts";
 import {
   getContentIdleTimeoutMs,
   wrapProviderEventsWithContentIdleTimeout,
@@ -17,6 +25,8 @@ import {
   KEEPALIVE_BYTE_SILENCE_LIMIT_MS,
   maybeGuardByteIterableSilence,
 } from "@/kernel/std/stream/idle-timeout.ts";
+import type { ProviderEvent } from "@/kernel/std/types/events.ts";
+import type { RequestContext } from "@/kernel/std/types/request.ts";
 
 export function buildProvider<A extends Api>(config: ProviderConfig<A>): Provider {
   const fingerprint = requireField(config, "fingerprint");
@@ -48,7 +58,7 @@ export function buildProvider<A extends Api>(config: ProviderConfig<A>): Provide
     shortKey: config.provider.shortKey,
     ...(config.signupHint !== undefined ? { signupHint: config.signupHint } : {}),
     featureFlags: () => featureFlags,
-    modelAvailable: (modelId) => modelAvailable(modelId),
+    modelAvailable: (modelId, ctx) => modelAvailable(modelId, ctx),
     defaultModelId: () =>
       typeof defaultModelId === "function" ? defaultModelId() : defaultModelId,
     fallbackEfforts: () => fallbackEfforts,
@@ -58,8 +68,13 @@ export function buildProvider<A extends Api>(config: ProviderConfig<A>): Provide
     // Requests with too many media items (or too many media bytes) are
     // rejected server-side with a confusing error. Prepare route-safe copies,
     // then silently drop the OLDEST media right before the body is built.
+    // Every body is built here, so this is where refusal wording is withheld.
     translateRequest: (ctx, messages, tools) => {
-      const prepared = prepareRequestImages(messages, {
+      const admitted = admitSpeech(withholdRefusals(messages), {
+        modelListens: config.audioAnalysis?.models.includes(ctx.model) === true,
+        mainConversation: ctx.agentId === undefined && ctx.disableThinking !== true,
+      });
+      const prepared = prepareRequestImages(admitted, {
         provider: ctx.provider,
         model: ctx.model,
       });
@@ -74,17 +89,23 @@ export function buildProvider<A extends Api>(config: ProviderConfig<A>): Provide
       const signal = ctx.abortSignal
         ? AbortSignal.any([ctx.abortSignal, attemptAbort.signal])
         : attemptAbort.signal;
+      const uploadBytes = requestBodyBytes(body);
+      const keepaliveProven = providerEmitsKeepalive(config, ctx);
       const raw = maybeGuardByteIterableSilence(
-        stream(ctx, body, signal),
-        config.streamEmitsKeepalive ? KEEPALIVE_BYTE_SILENCE_LIMIT_MS : undefined,
+        reportingBytes(ctx, stream(ctx, body, signal)),
+        keepaliveProven ? KEEPALIVE_BYTE_SILENCE_LIMIT_MS : undefined,
         (error) => attemptAbort.abort(error),
-        requestBodyBytes(body),
+        uploadBytes,
       );
+      const request: ProviderRequest = { ctx, body };
+      const events = wrapProviderEventsWithContentIdleTimeout(translateResponse(raw, request), {
+        timeoutMs: getContentIdleTimeoutMs(providerContentIdleTimeoutMs(config, ctx)),
+        uploadBytes,
+        keepaliveProven,
+        onTimeout: (error) => attemptAbort.abort(error),
+      });
       return {
-        events: wrapProviderEventsWithContentIdleTimeout(translateResponse(raw), {
-          timeoutMs: getContentIdleTimeoutMs(config.contentIdleTimeoutMs),
-          onTimeout: (error) => attemptAbort.abort(error),
-        }),
+        events: finalizeResponseErrors(events, request),
         abort: (reason) => attemptAbort.abort(reason),
       };
     },
@@ -92,6 +113,10 @@ export function buildProvider<A extends Api>(config: ProviderConfig<A>): Provide
     deferredOverrides: () => deferredOverrides,
     promptAdapter: () => promptAdapter,
     recoverableError,
+    ...(config.createRequestRecovery
+      ? { createRequestRecovery: config.createRequestRecovery }
+      : {}),
+    ...(config.retryBudget ? { retryBudget: config.retryBudget } : {}),
     ...(config.getResumeBody ? { getResumeBody: config.getResumeBody } : {}),
     ...(config.webSearch ? { webSearch: config.webSearch } : {}),
     ...(config.applyTrailingCacheControl
@@ -100,13 +125,36 @@ export function buildProvider<A extends Api>(config: ProviderConfig<A>): Provide
     ...(config.onCompactionSucceeded
       ? { onCompactionSucceeded: config.onCompactionSucceeded }
       : {}),
-    ...(config.onToolTurnStopped ? { onToolTurnStopped: config.onToolTurnStopped } : {}),
-    usageDetails: () => usageDetails,
+    ...(config.onTurnEnd ? { onTurnEnd: config.onTurnEnd } : {}),
+    usageDetails: (ctx) => currentValue(usageDetails, ctx),
     beginLogin: () => beginLogin,
     composeForkSystem,
     composeForkUserBlock,
     composeMessages,
   };
+}
+
+/** Each chunk tells whoever follows the request that data is still arriving. */
+async function* reportingBytes(
+  ctx: RequestContext,
+  source: AsyncIterable<Uint8Array>,
+): AsyncIterable<Uint8Array> {
+  for await (const chunk of source) {
+    reportAttemptProgress(ctx, "data");
+    yield chunk;
+  }
+}
+
+async function* finalizeResponseErrors(
+  events: AsyncIterable<ProviderEvent>,
+  request: ProviderRequest,
+): AsyncIterable<ProviderEvent> {
+  try {
+    yield* events;
+  } catch (error) {
+    if (request.ctx.abortSignal?.aborted || !request.finalizeResponseError) throw error;
+    yield* request.finalizeResponseError(error);
+  }
 }
 
 function requireField<A extends Api, K extends keyof ProviderConfig<A>>(

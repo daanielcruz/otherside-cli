@@ -1,3 +1,4 @@
+import type { PluginNameOwner } from "@/engine/plugins/part-names.ts";
 import type { McpServerSpec } from "@/kernel/mcp/index.ts";
 import type { PermissionMode } from "@/kernel/std/types/permission-mode.ts";
 import type { ParsedHooks, ToolsField } from "./frontmatter.ts";
@@ -23,6 +24,8 @@ export interface SubagentDef {
   // Overrides the parent's permission mode for this agent's run — unless the
   // parent runs in yolo or accept-edits, which always win.
   permissionMode?: PermissionMode;
+  /** A plugin's agent whose short name another plugin holds: never in the roster. */
+  overriddenBy?: PluginNameOwner;
 }
 
 export function mcpServerSpecName(spec: McpServerSpec): string {
@@ -46,6 +49,7 @@ export function get(idOrName: string): SubagentDef | undefined {
   if (direct) return direct;
   const normalized = normalizeAgentKey(idOrName);
   for (const def of registry.values()) {
+    if (def.overriddenBy) continue;
     if (normalizeAgentKey(def.id) === normalized || normalizeAgentKey(def.name) === normalized)
       return def;
   }

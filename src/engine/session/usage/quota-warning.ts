@@ -1,3 +1,4 @@
+import { type QuotaSubject, subjectQuotaAccount } from "@/engine/accounts/quota-account.ts";
 import { formatQuotaWarningMessage } from "@/engine/session/usage/format.ts";
 import {
   type ProviderScopeObservation,
@@ -11,11 +12,13 @@ import {
 } from "@/engine/session/usage/limits.ts";
 import {
   normalizeEpochMs,
+  normalizeReportedPercentage,
   normalizeUtilizationPct,
   type RoutingUsageInput,
 } from "@/engine/session/usage/routing-usage-normalize.ts";
 import { QUOTA_BLOCK_PCT, QUOTA_WARN_PCT } from "@/engine/session/usage/thresholds.ts";
 import type { ProviderId } from "@/kernel/std/types/provider-ids.ts";
+import type { QuotaAccount } from "@/kernel/std/types/quota-account.ts";
 
 export const QUOTA_REFRESH_COOLDOWN_MS = 120_000;
 
@@ -64,7 +67,7 @@ const LEGACY_GLOBAL_SCOPE_KEY = "global";
  * (100%) utilization gate on the raw percentage. Exhaustion is never inferred
  * below 100%.
  *
- * Legacy single-scope compatibility surface (kimi, glm/minimax/xai via
+ * Legacy single-scope compatibility surface (kimi, zai/minimax/xai via
  * plan-quota, and any direct caller) uses the same central warning formatter as
  * first-class scoped providers. Three shapes:
  *  - an explicit `signal` collapses every candidate into ONE "global" scope
@@ -79,29 +82,31 @@ const LEGACY_GLOBAL_SCOPE_KEY = "global";
  * Empty candidates clears the provider entirely.
  */
 export function applyQuotaWarning(
-  provider: ProviderId,
+  subject: QuotaSubject,
   candidates: QuotaCandidate[],
   signal?: ExplicitQuotaSignal,
 ): void {
+  const account = subjectQuotaAccount(subject);
+  const { provider } = account;
   const normalized = normalizeCandidates(candidates);
   if (normalized === null) {
-    replaceProviderQuotaObservations(provider, []);
+    replaceProviderQuotaObservations(account, []);
     return;
   }
 
   if (signal !== undefined) {
-    applyLegacyGlobalScope(provider, normalized, signal);
+    applyLegacyGlobalScope(account, normalized, signal);
     return;
   }
 
   const tagged = normalized.filter((candidate) => candidate.provider !== undefined);
   if (tagged.length === 0) {
-    applyLegacyWarningOnly(provider, normalized);
+    applyLegacyWarningOnly(account, normalized);
     return;
   }
 
   replaceProviderQuotaObservations(
-    provider,
+    account,
     tagged.map((candidate, index) =>
       scopeObservationFromLegacyCandidate(provider, candidate, index),
     ),
@@ -109,21 +114,22 @@ export function applyQuotaWarning(
 }
 
 function applyLegacyGlobalScope(
-  provider: ProviderId,
+  account: QuotaAccount,
   normalized: NormalizedQuotaCandidate[],
   signal: ExplicitQuotaSignal,
 ): void {
+  const { provider } = account;
   const worst = worstCandidate(normalized);
   const exhausted = signal.exhausted;
   const warning = quotaWarningFor(provider, worst, exhausted, signal);
   const routingProvider = worst?.provider ?? (signal.exhausted === true ? provider : undefined);
 
   if (routingProvider === undefined) {
-    replaceProviderQuotaObservations(provider, [legacyGlobalObservation(provider, warning, null)]);
+    replaceProviderQuotaObservations(account, [legacyGlobalObservation(provider, warning, null)]);
     return;
   }
   if (routingProvider === provider) {
-    replaceProviderQuotaObservations(provider, [
+    replaceProviderQuotaObservations(account, [
       legacyGlobalObservation(provider, warning, routingStateFor(worst, exhausted, signal)),
     ]);
     return;
@@ -132,23 +138,24 @@ function applyLegacyGlobalScope(
   // provider than the outer call): the atomic single-scope compat setter can
   // target warning and routing at two different providers, which a single
   // replaceProviderQuotaObservations call cannot.
-  setProviderQuotaObservation(provider, {
+  setProviderQuotaObservation(account, {
     warning,
-    routingProvider,
+    routingSubject: routingProvider,
     routing: routingStateFor(worst, exhausted, signal),
   });
 }
 
 function applyLegacyWarningOnly(
-  provider: ProviderId,
+  account: QuotaAccount,
   normalized: NormalizedQuotaCandidate[],
 ): void {
+  const { provider } = account;
   const worst = worstCandidate(normalized);
   const exhausted =
     worst !== null &&
     (worst.balanceStatus === "exhausted" || worst.normalizedUtilizationPct >= QUOTA_BLOCK_PCT);
   const warning = quotaWarningFor(provider, worst, exhausted, undefined);
-  replaceProviderQuotaObservations(provider, [legacyGlobalObservation(provider, warning, null)]);
+  replaceProviderQuotaObservations(account, [legacyGlobalObservation(provider, warning, null)]);
 }
 
 function legacyGlobalObservation(
@@ -271,15 +278,10 @@ function normalizeCandidates(candidates: QuotaCandidate[]): NormalizedQuotaCandi
   return valid.length > 0 ? valid : null;
 }
 
-function normalizeExplicitPercentage(value: number): number | undefined {
-  if (!Number.isFinite(value)) return undefined;
-  return Math.max(0, Math.min(100, value));
-}
-
 function normalizeCandidate(candidate: QuotaCandidate): NormalizedQuotaCandidate | null {
   const normalizedUtilizationPct =
     candidate.utilizationPct !== undefined
-      ? normalizeExplicitPercentage(candidate.utilizationPct)
+      ? normalizeReportedPercentage(candidate.utilizationPct)
       : normalizeUtilizationPct(candidate.utilization);
   if (normalizedUtilizationPct === undefined) return null;
   return {
@@ -318,12 +320,13 @@ export interface ScopedQuotaCandidate extends QuotaCandidate {
  * exhausted: false }`).
  */
 export function applyScopedQuotaWarnings(
-  provider: ProviderId,
+  subject: QuotaSubject,
   scopes: readonly ScopedQuotaCandidate[],
 ): void {
+  const account = subjectQuotaAccount(subject);
   replaceProviderQuotaObservations(
-    provider,
-    scopes.map((scope) => buildScopedObservation(provider, scope)),
+    account,
+    scopes.map((scope) => buildScopedObservation(account.provider, scope)),
   );
 }
 
@@ -340,7 +343,7 @@ function buildScopedObservation(
 ): ProviderScopeObservation {
   const utilizationPct =
     (scope.utilizationPct !== undefined
-      ? normalizeExplicitPercentage(scope.utilizationPct)
+      ? normalizeReportedPercentage(scope.utilizationPct)
       : normalizeUtilizationPct(scope.utilization)) ?? 0;
   const signal = scope.signal;
   const derivedExhausted =

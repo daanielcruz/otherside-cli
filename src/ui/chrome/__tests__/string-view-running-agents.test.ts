@@ -2,10 +2,14 @@ import { afterAll, afterEach, beforeEach, describe, expect, it, setSystemTime } 
 import chalk from "chalk";
 import { clear as clearAgents, register as registerAgent } from "@/engine/agents/registry.ts";
 import {
+  addUsage,
+  answerParkedTask,
+  appendAction,
   clear as clearBackgroundTasks,
   completeTask,
   resetEmitThrottleForTests,
   setTaskParked,
+  startShellTask,
   startTask,
 } from "@/engine/background/tasks/background.ts";
 import {
@@ -18,12 +22,13 @@ import { overlayStack, overlayStore } from "@/store/overlay-stack/index.ts";
 import { setPromptMenuOpen } from "@/store/prompt/index.ts";
 import { generatorActiveRef } from "@/store/turn-run/index.ts";
 import type { StringViewContext } from "@/terminal-runtime/string-view/component.js";
+import { renderTextWithStyles } from "@/terminal-runtime/text/color-codes.js";
 import { stripAnsi } from "@/terminal-runtime/text/presentation-sequences.js";
 import {
   panelRowAllocation,
   StringViewRunningAgents,
 } from "@/ui/chrome/string-view-running-agents.ts";
-import { Glyph } from "@/ui/theme/theme.ts";
+import { Color, Glyph } from "@/ui/theme/theme.ts";
 
 const originalColorLevel = chalk.level;
 chalk.level = 3;
@@ -193,6 +198,7 @@ describe("StringViewRunningAgents", () => {
     const agentRow = rows.find((row) => row.includes(`${Glyph.bulletHollow} Generalist`));
     expect(agentRow).toBeDefined();
     expect(agentRow).not.toContain("review-auth");
+    expect(agentRow).not.toContain("Anthropic");
     expect(agentRow).toContain("Inspect the renderer");
     expect(agentRow).not.toContain("secret-model-id-must-not-render");
   });
@@ -222,6 +228,58 @@ describe("StringViewRunningAgents", () => {
       .map(stripAnsi)
       .find((row) => row.includes("Waits on a child"));
     expect(wokenRow).toContain("1m");
+  });
+
+  it("reads an agent that answered as done, with nothing running on its row, while its commands keep it", () => {
+    setSystemTime(new Date("2026-01-01T00:00:00.000Z"));
+    const task = startTask({
+      parentToolCallId: "call_answered",
+      agentName: "worker",
+      description: "Serves the preview",
+      isBackgrounded: true,
+    });
+    addUsage(task.id, { inputTokens: 1_000, outputTokens: 500 });
+    startShellTask({
+      shellId: "shell_preview",
+      command: "yarn dev",
+      parentToolCallId: "call_preview",
+      ownerId: task.id,
+    });
+    setSystemTime(new Date("2026-01-01T00:00:07.000Z"));
+    setTaskParked(task.id, true);
+    answerParkedTask(task.id, "Preview is up.");
+    setSystemTime(new Date("2026-01-01T00:02:00.000Z"));
+
+    const raw = new StringViewRunningAgents()
+      .render(120)
+      .find((row) => stripAnsi(row).includes("Serves the preview"));
+    const row = stripAnsi(raw ?? "");
+    expect(row).toContain("waiting on 1 shell · Serves the preview");
+    expect(row).toContain("since ");
+    expect(row).not.toContain("tokens");
+    expect(row).not.toContain("running");
+    expect(raw).not.toContain(
+      renderTextWithStyles(`${Glyph.bulletHollow} `, { color: Color.success, bold: false }),
+    );
+
+    startShellTask({ shellId: "main-shell", command: "pwd", parentToolCallId: "main-call" });
+    startShellTask({
+      shellId: "second-shell",
+      command: "yarn test",
+      parentToolCallId: "second-call",
+      ownerId: task.id,
+    });
+    const rows = () => new StringViewRunningAgents().render(120).map(stripAnsi).join("\n");
+    expect(rows()).toContain("waiting on 2 shells");
+    setTaskParked(task.id, false);
+    expect(rows()).not.toContain("waiting on");
+    completeTask(task.id, { content: "Preview is down.", isError: false });
+    const settled = new StringViewRunningAgents()
+      .render(120)
+      .find((row) => stripAnsi(row).includes("Serves the preview"));
+    expect(settled).toContain(
+      renderTextWithStyles(`${Glyph.bulletHollow} `, { color: Color.success, bold: false }),
+    );
   });
 
   it("keeps the given name when the task carries no resolvable type", () => {
@@ -503,9 +561,7 @@ describe("StringViewRunningAgents", () => {
     dispatch({ type: "view/setViewingAgent", id: null });
   });
 
-  // A nested row whose parent scrolled above the fold renders the continuation
-  // gutter (├), never the closing └ — the branch reads as carried over.
-  it("marks a nested row as a continuation when its parent scrolls off", () => {
+  it("keeps ancestor continuation pipes over the fold and closes the last child", () => {
     const parent = startTask({
       parentToolCallId: "call_fold_parent",
       agentName: "fold-parent",
@@ -521,6 +577,7 @@ describe("StringViewRunningAgents", () => {
         isBackgrounded: true,
       });
     }
+    startTask({ parentToolCallId: "later-root", agentName: "later-root", isBackgrounded: true });
     generatorActiveRef.current = false;
     const panel = new StringViewRunningAgents();
     dispatch({ type: "view/setViewingAgent", id: parent.id });
@@ -531,8 +588,7 @@ describe("StringViewRunningAgents", () => {
     const rows = panel.render(120).map(stripAnsi);
     expect(rows.some((row) => row.includes("fold-parent"))).toBe(false);
     const lastChildRow = rows.find((row) => row.includes("fold-child-5"));
-    expect(lastChildRow).toContain("├");
-    expect(lastChildRow).not.toContain("└");
+    expect(lastChildRow).toStartWith("❯ └─ ");
 
     dispatch({ type: "view/setViewingAgent", id: null });
     dispatch({ type: "view/setPanelFocused", focused: false });
@@ -587,7 +643,7 @@ describe("StringViewRunningAgents", () => {
       const rows = panel.render(120).map(stripAnsi);
       for (const row of rows) {
         if (!row.includes("level two")) continue;
-        expect(row).toMatch(/[├└] /);
+        expect(row).toMatch(/[├└]─ /);
       }
       // Sibling rows with hidden grandchildren keep their badges too.
       for (const row of rows) {
@@ -595,6 +651,67 @@ describe("StringViewRunningAgents", () => {
       }
     }
     panel.unmount();
+  });
+
+  it("keeps top-level rows flush and draws branches only under a parent agent", () => {
+    const root = startTask({
+      parentToolCallId: "root",
+      agentName: "root",
+      description: "root work",
+      isBackgrounded: true,
+    });
+    const branch = startTask({
+      parentToolCallId: "branch",
+      parentTaskId: root.id,
+      agentName: "branch",
+      description: "branch work",
+      isBackgrounded: true,
+    });
+    const lastBranch = startTask({
+      parentToolCallId: "last-branch",
+      parentTaskId: root.id,
+      agentName: "last-branch",
+      description: "last work",
+      isBackgrounded: true,
+    });
+    startTask({
+      parentToolCallId: "leaf-a",
+      parentTaskId: branch.id,
+      agentName: "leaf-a",
+      description: "leaf a work",
+      isBackgrounded: true,
+    });
+    startTask({
+      parentToolCallId: "leaf-b",
+      parentTaskId: branch.id,
+      agentName: "leaf-b",
+      description: "leaf b work",
+      isBackgrounded: true,
+    });
+    startTask({
+      parentToolCallId: "hidden-leaf",
+      parentTaskId: lastBranch.id,
+      agentName: "hidden-leaf",
+      isBackgrounded: true,
+    });
+    dispatch({ type: "view/setViewingAgent", id: branch.id });
+    const panel = new StringViewRunningAgents();
+    const rows = panel.render(160).map(stripAnsi);
+    expect(rows[0]).toStartWith(`  ${Glyph.bulletHollow} main`);
+    expect(rows[1]).toStartWith(`  ${Glyph.bulletHollow} root`);
+    expect(rows[2]).toStartWith(`  ├─ ${Glyph.bullet} branch`);
+    expect(rows[3]).toStartWith(`  │ ├─ ${Glyph.bulletHollow} leaf-a`);
+    expect(rows[4]).toStartWith(`  │ └─ ${Glyph.bulletHollow} leaf-b`);
+    expect(rows[5]).toStartWith(`  └─ ${Glyph.bulletHollow} last-branch (+1)`);
+    const descriptions = ["root work", "branch work", "leaf a work", "leaf b work", "last work"];
+    expect(
+      new Set(descriptions.map((description, index) => rows[index + 1]!.indexOf(description))).size,
+    ).toBe(1);
+    dispatch({ type: "view/setPanelFocused", focused: true });
+    dispatch({ type: "view/setPanelSelection", value: 5 });
+    const selected = panel.render(160).map(stripAnsi);
+    expect(selected[5]).toStartWith(`❯ └─ ${Glyph.bulletHollow} last-branch (+1)`);
+    expect(selected[5]!.slice(2)).toBe(rows[5]!.slice(2));
   });
 
   // While an overlay is open, background emits must not change the strip's
@@ -621,5 +738,64 @@ describe("StringViewRunningAgents", () => {
     overlayStack.closeTop();
     const after = panel.render(120).map(stripAnsi);
     expect(after.some((row) => row.includes("arrived under the overlay"))).toBe(true);
+  });
+});
+
+describe("the token arrow on an agent row", () => {
+  function agentWithTokens(description: string, toolNames: readonly string[]): string {
+    const task = startTask({
+      parentToolCallId: `call_${description}`,
+      agentName: "worker",
+      description,
+      isBackgrounded: true,
+    });
+    addUsage(task.id, { inputTokens: 1_000, outputTokens: 200 });
+    toolNames.forEach((toolName, index) => {
+      appendAction(task.id, {
+        id: `${task.id}_${index}`,
+        toolName,
+        argsLabel: "",
+        running: false,
+        ts: 0,
+      });
+    });
+    return task.id;
+  }
+
+  function rowFor(description: string): string {
+    return (
+      new StringViewRunningAgents()
+        .render(120)
+        .map(stripAnsi)
+        .find((row) => row.includes(description)) ?? ""
+    );
+  }
+
+  it("points down on a running agent that called a tool", () => {
+    agentWithTokens("Reads the code", ["Read"]);
+    expect(rowFor("Reads the code")).toContain("↓ 1.2k tokens");
+  });
+
+  it("points up on a running agent that has called no tool", () => {
+    agentWithTokens("Thinks it over", []);
+    expect(rowFor("Thinks it over")).toContain("↑ 1.2k tokens");
+  });
+
+  it("keeps pointing down once that agent has answered", () => {
+    const id = agentWithTokens("Starts the server", ["Bash"]);
+    setTaskParked(id, true);
+    answerParkedTask(id, "The server is up.");
+    expect(rowFor("Starts the server")).toContain("↓ 1.2k tokens");
+  });
+
+  it("keeps pointing down once that agent has finished", () => {
+    const id = agentWithTokens("Checks the build", ["Bash"]);
+    completeTask(id, { content: "Built.", isError: false });
+    expect(rowFor("Checks the build")).toContain("↓ 1.2k tokens");
+  });
+
+  it("does not count the structured answer as a tool call", () => {
+    agentWithTokens("Fills the schema", ["StructuredOutput"]);
+    expect(rowFor("Fills the schema")).toContain("↑ 1.2k tokens");
   });
 });

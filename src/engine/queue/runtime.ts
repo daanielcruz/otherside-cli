@@ -1,4 +1,12 @@
+import {
+  appendRecord,
+  goalEndedMarker,
+  goalSetMarker,
+  nowIso,
+  type Session,
+} from "@/engine/session/index.ts";
 import { pluralize } from "@/kernel/std/text/pluralize.ts";
+import { formatGoalDuration } from "./runtime/goal-verdict.ts";
 import {
   type ActiveGoal,
   clearActiveGoal,
@@ -6,14 +14,6 @@ import {
   MAX_GOAL_CHARS,
   setActiveGoal,
 } from "./state.ts";
-
-interface GoalRecordLike {
-  type: string;
-  kind?: string;
-  payload?: unknown;
-  ts?: string;
-  attachment?: unknown;
-}
 
 export const BULLSEYE = "◎";
 
@@ -31,11 +31,7 @@ export interface GoalCommandResult {
     | { kind: "goal_cleared"; condition: string };
 }
 
-export function runGoal(
-  sessionId: string,
-  args: string,
-  _opts: { records?: ReadonlyArray<GoalRecordLike> } = {},
-): GoalCommandResult {
+function runGoal(sessionId: string, args: string): GoalCommandResult {
   const trimmed = args.trim();
 
   if (trimmed === "") {
@@ -65,6 +61,22 @@ export function runGoal(
   };
 }
 
+/** Runs `/goal <args>` for the session and writes the status change it made to the transcript. */
+export async function recordGoalCommand(
+  session: Session,
+  args: string,
+): Promise<GoalCommandResult> {
+  const result = runGoal(session.id, args);
+  if (result.event === undefined) return result;
+  const { kind, condition } = result.event;
+  await appendRecord(session, {
+    type: "attachment",
+    ts: nowIso(),
+    attachment: kind === "goal_set" ? goalSetMarker(condition) : goalEndedMarker(condition),
+  });
+  return result;
+}
+
 export function formatGoalStatus(goal: ActiveGoal | undefined): string {
   if (goal === undefined) {
     return "No goal set. Usage: `/goal <condition>`";
@@ -73,13 +85,13 @@ export function formatGoalStatus(goal: ActiveGoal | undefined): string {
     goal.iterations === 0
       ? "not yet evaluated"
       : `${goal.iterations} ${pluralize(goal.iterations, "turn")}`;
-  const reasonSuffix = goal.lastReason ? `\n${formatLastCheck(goal.lastReason)}` : "";
+  const reasonSuffix = goal.lastReason ? `\nLast check: ${lastCheckSummary(goal.lastReason)}` : "";
   return `Goal active: ${goal.condition} (${iterationsLabel})${reasonSuffix}`;
 }
 
-function formatLastCheck(reason: string): string {
-  const firstLine = reason.split("\n")[0] ?? "";
-  return `Last check: ${firstLine.trim()}`;
+/** A check's reason as a status line shows it: its first line. */
+export function lastCheckSummary(reason: string): string {
+  return reason.trim().split("\n", 1)[0] ?? "";
 }
 
 function composeGoalMetaMessage(condition: string): string {
@@ -87,21 +99,10 @@ function composeGoalMetaMessage(condition: string): string {
 }
 
 const SECOND_MS = 1_000;
-const MINUTE_MS = 60 * SECOND_MS;
-const HOUR_MS = 60 * MINUTE_MS;
-const DAY_MS = 24 * HOUR_MS;
-
-/** Coarsest unit that fits the span, so the readout stays one short token. */
-function formatGoalElapsed(elapsedMs: number): string {
-  if (elapsedMs >= DAY_MS) return `${Math.floor(elapsedMs / DAY_MS)}d`;
-  if (elapsedMs >= HOUR_MS) return `${Math.floor(elapsedMs / HOUR_MS)}h`;
-  if (elapsedMs >= MINUTE_MS) return `${Math.floor(elapsedMs / MINUTE_MS)}m`;
-  return `${Math.floor(elapsedMs / SECOND_MS)}s`;
-}
 
 /** The span is omitted for the first second, while it has nothing to say yet. */
 export function formatGoalStatusBar(goal: ActiveGoal, now: number = Date.now()): string {
   const elapsedMs = Math.max(0, now - goal.setAt);
-  const span = elapsedMs < SECOND_MS ? "" : ` (${formatGoalElapsed(elapsedMs)})`;
+  const span = elapsedMs < SECOND_MS ? "" : ` (${formatGoalDuration(elapsedMs)})`;
   return `${BULLSEYE} /goal active${span}`;
 }

@@ -80,7 +80,7 @@ export function normalizeRoutingUsageInput(
   };
 }
 
-function normalizeReportedPercentage(value: number | undefined | null): number | undefined {
+export function normalizeReportedPercentage(value: number | undefined | null): number | undefined {
   if (value === null || value === undefined || !Number.isFinite(value)) return undefined;
   return Math.max(0, Math.min(100, value));
 }

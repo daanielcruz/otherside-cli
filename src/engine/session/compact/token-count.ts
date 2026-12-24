@@ -3,6 +3,7 @@ import type { ContentBlock, Message, MessageUsageSnapshot } from "@/kernel/std/t
 export type UsageSnapshot = MessageUsageSnapshot;
 
 export const IMAGE_BLOCK_TOKEN_ESTIMATE = 2_000;
+const SPEECH_TOKENS_PER_SECOND = 32;
 
 export function estimateTokensFromChars(content: string, bytesPerToken = 4): number {
   return Math.round(content.length / bytesPerToken);
@@ -57,6 +58,8 @@ function estimateBlockTokens(block: ContentBlock): number {
       return estimateTokensFromChars(block.text);
     case "image":
       return IMAGE_BLOCK_TOKEN_ESTIMATE;
+    case "audio":
+      return Math.ceil(block.durationSeconds * SPEECH_TOKENS_PER_SECOND);
     case "tool_use":
       return estimateTokensFromChars(block.name + safeJsonStringify(block.input));
     case "tool_result":

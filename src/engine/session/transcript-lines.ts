@@ -5,6 +5,18 @@ import { parseLineEnvelope } from "./transcript/truncate.ts";
 
 const TRANSCRIPT_SCAN_BUFFER_BYTES = 1_048_576;
 const NEWLINE_BYTE = 0x0a;
+const SCAN_COLLECT_BUDGET_BYTES = 128 * 1024 * 1024;
+
+/** Limit transient memory during one history scan without pausing for small reads. */
+export function pacedScanCollector(): (bytes: number) => void {
+  let pending = 0;
+  return (bytes) => {
+    pending += bytes;
+    if (pending < SCAN_COLLECT_BUDGET_BYTES) return;
+    pending = 0;
+    Bun.gc(true);
+  };
+}
 
 export function transcriptFile(path: string): ReturnType<typeof Bun.file> {
   // Bun streams need extended-length paths on Windows even when file existence checks pass.

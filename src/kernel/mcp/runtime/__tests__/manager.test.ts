@@ -1,8 +1,12 @@
-import { afterEach, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { closeAllClients, setMcpClientSpawnerForTests } from "@/kernel/mcp/client/registry.ts";
+import {
+  clientFor,
+  closeAllClients,
+  setMcpClientSpawnerForTests,
+} from "@/kernel/mcp/client/registry.ts";
 import { loadEnabledMcpConfig } from "@/kernel/mcp/config.ts";
 import { setMcpOAuthFlowStarterForTests } from "@/kernel/mcp/oauth/flow.ts";
 import {
@@ -18,7 +22,9 @@ import {
   mcpToolDescription,
   refreshMcpTools,
   setMcpToolRegistry,
+  syncMcpTools,
 } from "@/kernel/mcp/runtime/manager.ts";
+import { removeScratch } from "@/kernel/std/testing/remove-scratch.ts";
 import type { ToolHandler } from "@/kernel/std/tool-contract.ts";
 import type { RequestContext } from "@/kernel/std/types/request.ts";
 
@@ -224,8 +230,7 @@ describe("buildMcpRuntime auth stubs", () => {
     setMcpClientSpawnerForTests(async () => {
       throw new UnauthorizedError({
         message: "MCP http `remote` initialize → HTTP 401",
-        challenge: 'Bearer realm="mcp"',
-        resourceMetadataUrl: null,
+        challenge: { resourceMetadataUrl: null, scope: null },
       });
     });
 
@@ -290,8 +295,7 @@ describe("buildMcpRuntime auth stubs", () => {
       if (!authorized) {
         throw new UnauthorizedError({
           message: "MCP http `remote` initialize → HTTP 401",
-          challenge: 'Bearer realm="mcp"',
-          resourceMetadataUrl: null,
+          challenge: { resourceMetadataUrl: null, scope: null },
         });
       }
       return new FakeMcpClient([
@@ -304,11 +308,12 @@ describe("buildMcpRuntime auth stubs", () => {
       done: new Promise((resolve) => {
         resolveFlow = resolve;
       }),
-      submitCode: (callbackUrl) => {
+      submitCallbackUrl: (callbackUrl) => {
         submittedCallback = callbackUrl;
         authorized = true;
         resolveFlow?.({ kind: "saved", expiresAt: 0 });
       },
+      checkCallbackUrl: () => undefined,
     }));
 
     try {
@@ -346,7 +351,7 @@ describe("buildMcpRuntime auth stubs", () => {
     } finally {
       if (previousConfigDir === undefined) delete process.env.OTHERSIDE_CONFIG_DIR;
       else process.env.OTHERSIDE_CONFIG_DIR = previousConfigDir;
-      rmSync(root, { recursive: true, force: true });
+      removeScratch(root);
     }
   });
 
@@ -366,6 +371,94 @@ describe("buildMcpRuntime auth stubs", () => {
 
     expect(names).toEqual(["mcp__ida-pro-mcp__check_connection"]);
     expect(names).not.toContain("mcp__ida-pro-mcp__authenticate");
+  });
+});
+
+describe("published MCP tool catalog", () => {
+  const handlers = new Map<string, ToolHandler>();
+  let root = "";
+  let previousConfigDir: string | undefined;
+  let spawnCount = 0;
+
+  function writeServers(names: string[]): void {
+    const mcpServers = Object.fromEntries(names.map((name) => [name, config]));
+    writeFileSync(join(root, "user", "mcp.json"), JSON.stringify({ mcpServers }));
+  }
+
+  async function openServer(name: string): Promise<void> {
+    const configured = (await loadEnabledMcpConfig(root)).mcpServers[name];
+    if (!configured) throw new Error(`${name} is not configured`);
+    await clientFor(name, configured);
+  }
+
+  beforeEach(() => {
+    root = mkdtempSync(join(tmpdir(), "mcp-published-catalog-"));
+    mkdirSync(join(root, "user"), { recursive: true });
+    previousConfigDir = process.env.OTHERSIDE_CONFIG_DIR;
+    process.env.OTHERSIDE_CONFIG_DIR = join(root, "user");
+    writeServers(["alpha", "zeta"]);
+    handlers.clear();
+    spawnCount = 0;
+    setMcpToolRegistry({
+      register: (handler) => handlers.set(handler.schema.name, handler),
+      registerWithNamespace: (_namespace, handler) => handlers.set(handler.schema.name, handler),
+      unregister: (name) => handlers.delete(name),
+    });
+    setMcpClientSpawnerForTests(async (name) => {
+      spawnCount += 1;
+      return new FakeMcpClient([
+        { name: "probe", description: `Probes the fictional ${name}`, inputSchema: {} },
+      ]);
+    });
+  });
+
+  afterEach(async () => {
+    await closeAllClients();
+    writeServers([]);
+    await refreshMcpTools(root);
+    setMcpClientSpawnerForTests(null);
+    setMcpToolRegistry({
+      register: () => {},
+      registerWithNamespace: () => {},
+      unregister: () => {},
+    });
+    if (previousConfigDir === undefined) delete process.env.OTHERSIDE_CONFIG_DIR;
+    else process.env.OTHERSIDE_CONFIG_DIR = previousConfigDir;
+    removeScratch(root);
+  });
+
+  test("a sync publishes what open connections offer and never connects", async () => {
+    await syncMcpTools(root);
+    expect([...handlers.keys()]).toEqual([]);
+    expect(spawnCount).toBe(0);
+
+    await openServer("zeta");
+    await syncMcpTools(root);
+
+    expect([...handlers.keys()]).toEqual(["mcp__zeta__probe"]);
+    expect(spawnCount).toBe(1);
+  });
+
+  test("a server that joins later is offered after the tools already offered", async () => {
+    await openServer("zeta");
+    await syncMcpTools(root);
+    await openServer("alpha");
+    await syncMcpTools(root);
+
+    expect([...handlers.keys()]).toEqual(["mcp__zeta__probe", "mcp__alpha__probe"]);
+
+    await refreshMcpTools(root);
+    expect([...handlers.keys()]).toEqual(["mcp__zeta__probe", "mcp__alpha__probe"]);
+  });
+
+  test("a server that leaves the configuration stops being offered", async () => {
+    await refreshMcpTools(root);
+    expect([...handlers.keys()]).toEqual(["mcp__alpha__probe", "mcp__zeta__probe"]);
+
+    writeServers(["zeta"]);
+    await syncMcpTools(root);
+
+    expect([...handlers.keys()]).toEqual(["mcp__zeta__probe"]);
   });
 });
 
@@ -406,7 +499,7 @@ describe("MCP config normalization", () => {
       else process.env.OTHERSIDE_CONFIG_DIR = previousConfigDir;
       if (previousToken === undefined) delete process.env.MCP_CONFIG_TEST_TOKEN;
       else process.env.MCP_CONFIG_TEST_TOKEN = previousToken;
-      rmSync(root, { recursive: true, force: true });
+      removeScratch(root);
     }
   });
 });

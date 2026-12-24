@@ -6,7 +6,9 @@ import { decryptEvent } from "@/backend/shared/e2ee.ts";
 import {
   authFailureStatus,
   type RatchetCacheEntry,
+  type RemoteSessionEnd,
   ratchetKeyFor,
+  remoteSessionEnd,
 } from "@/backend/shared/session-crypto.ts";
 import {
   answer as answerPermission,
@@ -23,6 +25,36 @@ const DEC = new TextDecoder();
 
 const PROCESSED_EVENT_CAP = 5000;
 const REORDER_WINDOW = 16;
+export const EVENTS_PAGE_LIMIT = 100;
+export const CURSOR_OVERLAP_MS = 5_000;
+export const NIL_UUID = "00000000-0000-0000-0000-000000000000";
+
+let excludeSenderSupported = true;
+
+export function _resetExcludeSenderSupportForTests(): void {
+  excludeSenderSupported = true;
+}
+
+export function isExcludeSenderSupported(): boolean {
+  return excludeSenderSupported;
+}
+
+interface IncomingEventRow {
+  id: string;
+  session_id: string;
+  sender_device_id: string | null;
+  type: string;
+  payload: Record<string, unknown>;
+  counter: number | null;
+  ts: string;
+}
+
+export type IncomingReadResult =
+  | { kind: "ok"; rowsRead: number }
+  | { kind: "not_found" }
+  | { kind: "ended"; end: RemoteSessionEnd }
+  | { kind: "auth"; status: 401 | 403 }
+  | { kind: "retryable"; retryAfterMs?: number };
 
 export interface IncomingSyncState {
   cursorTs: string | null;
@@ -36,15 +68,18 @@ export type QueuedMessageHandler = (
   blocks?: ContentBlock[],
   payload?: unknown,
 ) => void;
+/** A message sent for the conversation; the decrypted event rides along as the payload. */
+export type IncomingMessageHandler = QueuedMessageHandler;
 export type CancelQueuedMessageHandler = (message: { text: string; queueId?: string }) => void;
 
 export interface IncomingRowDeps {
   device: Device;
   session: Session;
+  sessionId?: string;
   sessionKey: Uint8Array;
   broker: Broker;
   state: IncomingSyncState;
-  onIncomingMessage?: ((text: string, blocks?: ContentBlock[]) => void) | undefined;
+  onIncomingMessage?: IncomingMessageHandler | undefined;
   onQueuedMessage?: QueuedMessageHandler | undefined;
   onCancelQueuedMessage?: CancelQueuedMessageHandler | undefined;
 }
@@ -93,8 +128,9 @@ export function applyIncomingEvent(deps: {
   eventType: string;
   parsed: unknown;
   session: Session;
+  sessionId?: string;
   broker: Broker;
-  onIncomingMessage?: ((text: string, blocks?: ContentBlock[]) => void) | undefined;
+  onIncomingMessage?: IncomingMessageHandler | undefined;
   onQueuedMessage?: QueuedMessageHandler | undefined;
   onCancelQueuedMessage?: CancelQueuedMessageHandler | undefined;
 }): void {
@@ -107,19 +143,20 @@ export function applyIncomingEvent(deps: {
     onQueuedMessage,
     onCancelQueuedMessage,
   } = deps;
+  const sessionId = deps.sessionId ?? session.id;
   if (eventType === "queued_input") {
-    const incoming = buildIncomingMessage(session.id, parsed);
+    const incoming = buildIncomingMessage(sessionId, parsed);
     if (!incoming) return;
     onQueuedMessage?.(incoming.text, incoming.blocks, parsed);
     return;
   }
   if (eventType === "user_message") {
-    const incoming = buildIncomingMessage(session.id, parsed);
+    const incoming = buildIncomingMessage(sessionId, parsed);
     if (!incoming) return;
     const exists = session.records.some(
       (r) => r.type === "user_message" && r.content === incoming.text,
     );
-    if (!exists) onIncomingMessage?.(incoming.text, incoming.blocks);
+    if (!exists) onIncomingMessage?.(incoming.text, incoming.blocks, parsed);
     return;
   }
   if (eventType === "cancel_queued_input" || eventType === "queued_input_cancelled") {
@@ -187,6 +224,7 @@ export function isCounterAcceptable(
 
 export function applyIncomingRow(ev: Record<string, unknown>, deps: IncomingRowDeps): void {
   const { device, session, sessionKey, broker, state } = deps;
+  const sessionId = deps.sessionId ?? session.id;
   const ts = typeof ev.ts === "string" ? ev.ts : null;
   if (ts && (!state.cursorTs || ts > state.cursorTs)) state.cursorTs = ts;
 
@@ -206,7 +244,7 @@ export function applyIncomingRow(ev: Record<string, unknown>, deps: IncomingRowD
     const ratchetKey = ratchetKeyFor(state.ratchet, sessionKey, senderDeviceId, counter);
     const plaintextBytes = decryptEvent({
       ratchetKey,
-      sessionId: session.id,
+      sessionId,
       eventType,
       senderDeviceId,
       envelope: {
@@ -221,6 +259,7 @@ export function applyIncomingRow(ev: Record<string, unknown>, deps: IncomingRowD
       eventType,
       parsed,
       session,
+      sessionId,
       broker,
       onIncomingMessage: deps.onIncomingMessage,
       onQueuedMessage: deps.onQueuedMessage,
@@ -240,17 +279,94 @@ export function applyIncomingRow(ev: Record<string, unknown>, deps: IncomingRowD
   }
 }
 
-export async function syncIncomingEvents(deps: {
+function buildEventsPath(args: {
+  sessionId: string;
+  deviceId: string;
+  after: { ts: string; id: string } | null;
+  excludeSelf: boolean;
+}): string {
+  const query = new URLSearchParams();
+  query.set("limit", String(EVENTS_PAGE_LIMIT));
+  if (args.excludeSelf) {
+    query.set("exclude_sender_device_id", args.deviceId);
+  }
+  if (args.after) {
+    query.set("after_ts", args.after.ts);
+    query.set("after_id", args.after.id);
+  }
+  return `/v1/sessions/${args.sessionId}/events?${query.toString()}`;
+}
+
+function overlapAfterCursor(cursorTs: string): { ts: string; id: string } {
+  const parsed = Date.parse(cursorTs);
+  const ts = Number.isFinite(parsed)
+    ? new Date(Math.max(0, parsed - CURSOR_OVERLAP_MS)).toISOString()
+    : cursorTs;
+  return { ts, id: NIL_UUID };
+}
+
+async function fetchEventsPage(args: {
+  sessionId: string;
+  deviceId: string;
+  accessToken: string;
+  after: { ts: string; id: string } | null;
+  signal?: AbortSignal;
+}): Promise<IncomingEventRow[]> {
+  const useExclude = excludeSenderSupported;
+  try {
+    return await cortexFetch<IncomingEventRow[]>(
+      buildEventsPath({
+        sessionId: args.sessionId,
+        deviceId: args.deviceId,
+        after: args.after,
+        excludeSelf: useExclude,
+      }),
+      {
+        method: "GET",
+        token: args.accessToken,
+        ...(args.signal ? { signal: args.signal } : {}),
+      },
+    );
+  } catch (err) {
+    if (
+      useExclude &&
+      err instanceof CortexApiError &&
+      err.httpStatus === 400 &&
+      err.code === "validation_failed"
+    ) {
+      excludeSenderSupported = false;
+      return cortexFetch<IncomingEventRow[]>(
+        buildEventsPath({
+          sessionId: args.sessionId,
+          deviceId: args.deviceId,
+          after: args.after,
+          excludeSelf: false,
+        }),
+        {
+          method: "GET",
+          token: args.accessToken,
+          ...(args.signal ? { signal: args.signal } : {}),
+        },
+      );
+    }
+    throw err;
+  }
+}
+
+export async function readIncomingEvents(deps: {
   device: Device;
   session: Session;
+  sessionId?: string;
+  isLive?: () => boolean;
+  signal?: AbortSignal;
   accessToken: string;
   sessionKey: Uint8Array;
   broker: Broker;
   state: IncomingSyncState;
-  onIncomingMessage?: ((text: string, blocks?: ContentBlock[]) => void) | undefined;
+  onIncomingMessage?: IncomingMessageHandler | undefined;
   onQueuedMessage?: QueuedMessageHandler | undefined;
   onCancelQueuedMessage?: CancelQueuedMessageHandler | undefined;
-}): Promise<401 | 403 | 404 | 410 | null> {
+}): Promise<IncomingReadResult> {
   const {
     device,
     session,
@@ -262,55 +378,100 @@ export async function syncIncomingEvents(deps: {
     onQueuedMessage,
     onCancelQueuedMessage,
   } = deps;
+  const sessionId = deps.sessionId ?? session.id;
+  const isLive = (): boolean => session.id === sessionId && (deps.isLive ? deps.isLive() : true);
+  if (!isLive()) return { kind: "ok", rowsRead: 0 };
+
+  let after = state.cursorTs ? overlapAfterCursor(state.cursorTs) : null;
+  let rowsRead = 0;
+
   try {
-    const events = await cortexFetch<
-      Array<{
-        id: string;
-        session_id: string;
-        sender_device_id: string | null;
-        type: string;
-        payload: Record<string, unknown>;
-        counter: number | null;
-        ts: string;
-      }>
-    >(`/v1/sessions/${session.id}/events`, {
-      method: "GET",
-      token: accessToken,
-    });
-    // Newest-first from cortex keyset — process chronological for ratchet.
-    const ordered = [...events].reverse();
-    for (const ev of ordered) {
-      if (ev.sender_device_id === device.id) continue;
-      if (state.cursorTs && ev.ts < state.cursorTs) continue;
-      applyIncomingRow(
-        {
-          id: ev.id,
-          session_id: ev.session_id,
-          sender_device_id: ev.sender_device_id,
-          type: ev.type,
-          payload: ev.payload,
-          counter: ev.counter,
-          ts: ev.ts,
-        },
-        {
-          device,
-          session,
-          sessionKey,
-          broker,
-          state,
-          onIncomingMessage,
-          onQueuedMessage,
-          onCancelQueuedMessage,
-        },
-      );
+    while (true) {
+      const events = await fetchEventsPage({
+        sessionId,
+        deviceId: device.id,
+        accessToken,
+        after,
+        ...(deps.signal ? { signal: deps.signal } : {}),
+      });
+      if (!isLive()) return { kind: "ok", rowsRead };
+
+      const ordered = after === null ? [...events].reverse() : events;
+      rowsRead += ordered.length;
+      for (const ev of ordered) {
+        if (!isLive()) return { kind: "ok", rowsRead };
+        if (typeof ev.ts === "string" && (!state.cursorTs || ev.ts > state.cursorTs)) {
+          state.cursorTs = ev.ts;
+        }
+        if (ev.sender_device_id === device.id) continue;
+        applyIncomingRow(
+          {
+            id: ev.id,
+            session_id: ev.session_id,
+            sender_device_id: ev.sender_device_id,
+            type: ev.type,
+            payload: ev.payload,
+            counter: ev.counter,
+            ts: ev.ts,
+          },
+          {
+            device,
+            session,
+            sessionId,
+            sessionKey,
+            broker,
+            state,
+            onIncomingMessage,
+            onQueuedMessage,
+            onCancelQueuedMessage,
+          },
+        );
+      }
+
+      if (after === null || ordered.length < EVENTS_PAGE_LIMIT) {
+        return { kind: "ok", rowsRead };
+      }
+      const lastRow = ordered[ordered.length - 1];
+      if (!lastRow || (lastRow.ts === after.ts && lastRow.id === after.id)) {
+        return { kind: "ok", rowsRead };
+      }
+      after = { ts: lastRow.ts, id: lastRow.id };
     }
-    return null;
   } catch (err) {
+    if (!isLive()) return { kind: "ok", rowsRead };
     if (err instanceof CortexApiError) {
-      if (err.code === "session_deleted" || err.httpStatus === 410) return 410;
-      if (err.code === "not_found" || err.httpStatus === 404) return 404;
-      return authFailureStatus(err.httpStatus || (err.code === "unauthorized" ? 401 : 0));
+      const end = remoteSessionEnd(err.code);
+      if (end) return { kind: "ended", end };
+      if (err.code === "not_found" || err.httpStatus === 404) return { kind: "not_found" };
+      const authStatus = authFailureStatus(
+        err.httpStatus || (err.code === "unauthorized" ? 401 : 0),
+      );
+      if (authStatus !== null) return { kind: "auth", status: authStatus };
+      return err.retryAfterMs !== undefined
+        ? { kind: "retryable", retryAfterMs: err.retryAfterMs }
+        : { kind: "retryable" };
     }
-    return null;
+    return { kind: "retryable" };
   }
+}
+
+export async function syncIncomingEvents(deps: {
+  device: Device;
+  session: Session;
+  sessionId?: string;
+  isLive?: () => boolean;
+  signal?: AbortSignal;
+  accessToken: string;
+  sessionKey: Uint8Array;
+  broker: Broker;
+  state: IncomingSyncState;
+  onIncomingMessage?: IncomingMessageHandler | undefined;
+  onQueuedMessage?: QueuedMessageHandler | undefined;
+  onCancelQueuedMessage?: CancelQueuedMessageHandler | undefined;
+}): Promise<401 | 403 | 404 | RemoteSessionEnd | null> {
+  const result = await readIncomingEvents(deps);
+  if (result.kind === "not_found") return 404;
+  if (result.kind === "ended") return result.end;
+  if (result.kind === "auth") return result.status;
+  return null;
 }

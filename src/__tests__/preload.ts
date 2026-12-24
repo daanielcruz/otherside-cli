@@ -12,7 +12,15 @@ const ephemeralSessionsDir = join(scratchRoot, "sessions");
 mkdirSync(configDir, { recursive: true });
 mkdirSync(ephemeralSessionsDir, { recursive: true });
 
+// Bun keeps its transpiled sources under HOME. A child started with a fresh
+// HOME would compile the whole program again and write a cache nobody reads;
+// one cache for the run lets every child reuse the first compile.
+process.env.BUN_RUNTIME_TRANSPILER_CACHE_PATH ??= join(scratchRoot, "transpiler-cache");
+
 function applySuiteIsolation(): void {
+  // Inherited by every process a test starts: the process-group journal refuses
+  // to write outside the temporary directory while it is set.
+  process.env.NODE_ENV = "test";
   process.env.OTHERSIDE_CONFIG_DIR = configDir;
   process.env.OTHERSIDE_EPHEMERAL_SESSIONS_DIR = ephemeralSessionsDir;
 }

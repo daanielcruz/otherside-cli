@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, sep } from "node:path";
 import type { LoadedPlugin } from "@/engine/plugins/loader.ts";
@@ -8,6 +8,7 @@ import type { Skill } from "@/engine/skills/registry.ts";
 import * as skills from "@/engine/skills/registry.ts";
 import { shellQuote } from "@/engine/tools/builtins/exec.ts";
 import type { UserConfig } from "@/kernel/config/config.ts";
+import { removeScratch } from "@/kernel/std/testing/remove-scratch.ts";
 import { dispatch } from "../dispatch.ts";
 import { expandCommand } from "../expansion.ts";
 import type { SlashContext } from "../types.ts";
@@ -59,7 +60,7 @@ beforeEach(() => {
 afterEach(() => {
   skills.clear();
   plugins.clear();
-  rmSync(workspace, { recursive: true, force: true });
+  removeScratch(workspace);
 });
 
 describe("what a command that stands in for words resolves to", () => {

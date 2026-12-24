@@ -5,8 +5,6 @@ import { hasExcludedSubcommand } from "./excluded.ts";
 import {
   cleanupBwrapMountPoints,
   getLinuxDependencyStatus,
-  type LinuxReadConfig,
-  type LinuxWriteConfig,
   wrapCommandWithSandboxLinux,
 } from "./linux/bwrap.ts";
 import { annotateLinuxSandboxStderr } from "./linux/violation-hints.ts";
@@ -163,16 +161,16 @@ function buildReadConfig(settings: SandboxSettings): ReadConfig | undefined {
   };
 }
 
-function buildWriteConfig(settings: SandboxSettings): WriteConfig | undefined {
+function buildWriteConfig(settings: SandboxSettings, projectDir: string): WriteConfig | undefined {
   const fs = settings.filesystem;
   const allowList = fs?.allowWrite;
   const sandboxTmp = getSandboxTmpdir();
-  const worktreeMain = locateWorktreeMainRepo();
+  const worktreeMain = locateWorktreeMainRepo(projectDir);
   if (!allowList) {
     const defaults = [
       ...getDefaultWritePaths(),
       sandboxTmp,
-      process.cwd(),
+      projectDir,
       join(homedir(), ".otherside"),
       ...(worktreeMain ? [worktreeMain] : []),
     ];
@@ -197,27 +195,34 @@ export function shouldUseSandbox(input: ShouldSandboxInput): boolean {
   return !hasExcludedSubcommand(input.command, settings.excludedCommands);
 }
 
+export interface SandboxCommand {
+  command: string;
+  binShell: string;
+  /** The session's project folder: writable by default, its protected files kept read-only. */
+  projectDir: string;
+}
+
 export interface WrapResult {
   wrapped: string;
   logTag: string | null;
   tmpdir: string;
 }
 
-export function wrapWithSandbox(command: string, binShell: string): WrapResult {
+export function wrapWithSandbox(request: SandboxCommand): WrapResult {
   const settings = getSandboxSettings();
   if (settings.enabled && !isSandboxAvailable() && settings.failIfUnavailable === true) {
     throw new Error(
       "[sandbox] sandbox is enabled and failIfUnavailable is true, but sandbox dependencies are not available on this host",
     );
   }
-  if (process.platform === "linux") return wrapWithSandboxLinuxImpl(command, binShell);
-  return wrapWithSandboxMacOSImpl(command, binShell);
+  if (process.platform === "linux") return wrapWithSandboxLinuxImpl(request);
+  return wrapWithSandboxMacOSImpl(request);
 }
 
-function wrapWithSandboxMacOSImpl(command: string, binShell: string): WrapResult {
+function wrapWithSandboxMacOSImpl({ command, binShell, projectDir }: SandboxCommand): WrapResult {
   const settings = getSandboxSettings();
   const readConfig = buildReadConfig(settings);
-  const writeConfig = buildWriteConfig(settings);
+  const writeConfig = buildWriteConfig(settings, projectDir);
   const network = settings.network;
   const needsNetworkRestriction = network?.enabled === false;
   const tmpdir = getSandboxTmpdir();
@@ -226,6 +231,7 @@ function wrapWithSandboxMacOSImpl(command: string, binShell: string): WrapResult
       command,
       binShell,
       needsNetworkRestriction,
+      projectDir,
       ...(readConfig ? { readConfig } : {}),
       ...(writeConfig ? { writeConfig } : {}),
       ...(network?.allowAllUnixSockets ? { allowAllUnixSockets: true } : {}),
@@ -241,10 +247,10 @@ function wrapWithSandboxMacOSImpl(command: string, binShell: string): WrapResult
   return { wrapped: result.wrapped, logTag: result.logTag, tmpdir };
 }
 
-function wrapWithSandboxLinuxImpl(command: string, binShell: string): WrapResult {
+function wrapWithSandboxLinuxImpl({ command, binShell, projectDir }: SandboxCommand): WrapResult {
   const settings = getSandboxSettings();
-  const readConfig = buildReadConfigLinux(settings);
-  const writeConfig = buildWriteConfigLinux(settings);
+  const readConfig = buildReadConfig(settings);
+  const writeConfig = buildWriteConfig(settings, projectDir);
   const network = settings.network;
   const needsNetworkRestriction = network?.enabled === false;
   const tmpdir = getSandboxTmpdir();
@@ -253,6 +259,7 @@ function wrapWithSandboxLinuxImpl(command: string, binShell: string): WrapResult
     binShell,
     needsNetworkRestriction,
     tmpdir,
+    projectDir,
     ...(readConfig ? { readConfig } : {}),
     ...(writeConfig ? { writeConfig } : {}),
     ...(network?.allowAllUnixSockets ? { allowAllUnixSockets: true } : {}),
@@ -264,36 +271,6 @@ function wrapWithSandboxLinuxImpl(command: string, binShell: string): WrapResult
       : {}),
   });
   return { wrapped: result.wrapped, logTag: result.sandboxed ? "linux-sandbox" : null, tmpdir };
-}
-
-function buildReadConfigLinux(settings: SandboxSettings): LinuxReadConfig | undefined {
-  const fs = settings.filesystem;
-  if (!fs?.denyRead || fs.denyRead.length === 0) return undefined;
-  return {
-    denyOnly: fs.denyRead,
-    ...(fs.allowReadWithinDeny ? { allowWithinDeny: fs.allowReadWithinDeny } : {}),
-  };
-}
-
-function buildWriteConfigLinux(settings: SandboxSettings): LinuxWriteConfig | undefined {
-  const fs = settings.filesystem;
-  const allowList = fs?.allowWrite;
-  const sandboxTmp = getSandboxTmpdir();
-  const worktreeMain = locateWorktreeMainRepo();
-  if (!allowList) {
-    const defaults = [
-      ...getDefaultWritePaths(),
-      sandboxTmp,
-      process.cwd(),
-      join(homedir(), ".otherside"),
-      ...(worktreeMain ? [worktreeMain] : []),
-    ];
-    return { allowOnly: defaults };
-  }
-  return {
-    allowOnly: [...allowList, sandboxTmp, ...(worktreeMain ? [worktreeMain] : [])],
-    ...(fs?.denyWriteWithinAllow ? { denyWithinAllow: fs.denyWriteWithinAllow } : {}),
-  };
 }
 
 export function annotateStderrWithSandboxDenials(stderr: string, logTag: string | null): string {
@@ -327,8 +304,8 @@ export function ensureSandboxMonitor(): void {
   }
 }
 
-export function cleanupAfterCommand(commandStartTimeMs: number): string[] {
-  const scrubbed = scrubOrphanGitMetadata(process.cwd(), commandStartTimeMs);
+export function cleanupAfterCommand(commandStartTimeMs: number, projectDir: string): string[] {
+  const scrubbed = scrubOrphanGitMetadata(projectDir, commandStartTimeMs);
   if (process.platform === "linux") cleanupBwrapMountPoints();
   return scrubbed;
 }

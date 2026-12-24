@@ -186,7 +186,7 @@ description: <what the skill does and when to use it>
 <Instructions for Otherside>
 ```
 
-Both the user (`/<skill-name>`) and Otherside can invoke skills by default. For workflows with side effects (e.g., `/deploy`, `/fix-issue 123`), add `disable-model-invocation: true` so only the user can trigger it, and use `$ARGUMENTS` to accept input.
+Both the user (`/<skill-name>`) and Otherside can invoke skills by default. For workflows with side effects (e.g., `/deploy`, `/fix-issue 123`), add `disable-model-invocation: true` so only the user can trigger it, and use `\$ARGUMENTS` to accept input.
 
 ## Phase 7: Suggest additional optimizations
 

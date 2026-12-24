@@ -7,6 +7,7 @@ import {
 } from "@/engine/background/tasks/background.ts";
 import { registerAllProviders } from "@/engine/providers/bootstrap.ts";
 import { dispatch } from "@/store/app-store/index.ts";
+import { setPromptText } from "@/store/prompt/index.ts";
 import { stripAnsi } from "@/terminal-runtime/text/presentation-sequences.ts";
 import { openAgentAddressee } from "@/ui/input/agent-addressee.ts";
 import { StringViewPrompt } from "@/ui/input/string-view-prompt.ts";
@@ -86,6 +87,7 @@ describe("the promptbar while an agent document is open", () => {
 
   afterEach(() => {
     prompt.unmount();
+    setPromptText("");
   });
 
   it("carries the agent identity on the top rule", () => {

@@ -1,7 +1,5 @@
-import {
-  accountFingerprint,
-  sameAccountFingerprint,
-} from "@/engine/providers/_shared/account-identity.ts";
+import { producedAccount, type SessionSignInRef } from "@/engine/accounts/session-sign-in.ts";
+import { sameAccountFingerprint } from "@/engine/providers/_shared/account-identity.ts";
 import { streamErrorToHttpError } from "@/engine/providers/_shared/retry.ts";
 import {
   type ThinkingProvenance,
@@ -11,6 +9,7 @@ import {
   ensureNonEmptyErrorContent,
   sanitizeToolResultContent,
 } from "@/engine/providers/_shared/tool-result.ts";
+import { isPromptSubmitContext } from "@/harness/reminders/prompt-submit-context.ts";
 import { parseSse } from "@/kernel/std/stream/sse.ts";
 import type { ProviderEvent } from "@/kernel/std/types/events.ts";
 import type { ContentBlock, Message } from "@/kernel/std/types/message.ts";
@@ -22,7 +21,7 @@ interface CompatBlock {
 }
 
 interface CompatMessage {
-  role: "user" | "assistant";
+  role: "user" | "assistant" | "system";
   content: CompatBlock[];
 }
 
@@ -94,18 +93,35 @@ function blockToCompat(block: ContentBlock, replay: CompatReplayOpts): CompatBlo
 
 export function buildCompatMessages(
   messages: Message[],
-  currentProvider?: ProviderId,
+  request?: SessionSignInRef & { provider: ProviderId },
 ): {
   system: CompatBlock[] | undefined;
   out: CompatMessage[];
 } {
   // Derived fresh at request build so a credential switch (even mid-turn
   // from another client) gates signature replay on the very next request.
-  const currentAccount = currentProvider ? accountFingerprint(currentProvider) : "";
+  const currentProvider = request?.provider;
+  const currentAccount = request ? producedAccount(request, request.provider) : "";
   const systemBlocks: CompatBlock[] = [];
   const out: CompatMessage[] = [];
   for (const msg of messages) {
     if (msg.role === "system") {
+      // Z.AI accepts mid-conversation system messages. Keep a screened prompt's
+      // context beside that prompt instead of moving it into the system preamble.
+      if (currentProvider === "zai" && out.length > 0 && msg.content.every(isPromptSubmitContext)) {
+        out.push({
+          role: "system",
+          content: msg.content.flatMap((block) => {
+            const translated = blockToCompat(block, {
+              currentProvider,
+              currentAccount,
+              messageProvenance: msg,
+            });
+            return translated ? [translated] : [];
+          }),
+        });
+        continue;
+      }
       for (const b of msg.content) {
         if (b.type !== "text") continue;
         systemBlocks.push({
@@ -139,6 +155,31 @@ export function userIdMetadata(sessionId: string): string {
     account_uuid: "",
     session_id: sessionId,
   });
+}
+
+export const EPHEMERAL_CACHE_CONTROL = { type: "ephemeral" } as const;
+
+export function withTrailingEphemeralCache<T extends { type: string; cache_control?: unknown }>(
+  blocks: T[],
+): T[] {
+  for (let i = blocks.length - 1; i >= 0; i--) {
+    const block = blocks[i];
+    if (!block || block.type === "thinking") continue;
+    const copy = [...blocks];
+    copy[i] = { ...block, cache_control: EPHEMERAL_CACHE_CONTROL };
+    return copy;
+  }
+  return blocks;
+}
+
+export function withLastToolEphemeralCache(tools: unknown[]): unknown[] {
+  if (tools.length === 0) return tools;
+  const last = tools[tools.length - 1];
+  if (!last || typeof last !== "object") return tools;
+  return [
+    ...tools.slice(0, -1),
+    { ...(last as Record<string, unknown>), cache_control: EPHEMERAL_CACHE_CONTROL },
+  ];
 }
 
 export function tagLastToolCache(tools: unknown[]): unknown[] {
@@ -212,6 +253,13 @@ async function* translateCompatResponse(
           const name = String(block.name ?? "");
           tools.set(idx, { id, name, buffer: "" });
           yield { kind: "tool_call_start", id, name };
+        } else if (
+          block &&
+          block.type === "thinking" &&
+          typeof block.signature === "string" &&
+          block.signature.length > 0
+        ) {
+          yield { kind: "thinking_signature", signature: block.signature };
         }
         break;
       }

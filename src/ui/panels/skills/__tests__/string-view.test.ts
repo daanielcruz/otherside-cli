@@ -1,9 +1,10 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import chalk from "chalk";
 import { clear as clearSkills, register, type Skill } from "@/engine/skills/registry.ts";
+import { removeScratch } from "@/kernel/std/testing/remove-scratch.ts";
 import type { KeyEventData } from "@/terminal-runtime/input/key-decoder.ts";
 import { stripAnsi } from "@/terminal-runtime/text/presentation-sequences.ts";
 import { formatHint, hintFor } from "@/ui/chrome/panel-hints.ts";
@@ -38,7 +39,7 @@ afterEach(() => {
   clearSkills();
   if (previousConfigDir === undefined) delete process.env.OTHERSIDE_CONFIG_DIR;
   else process.env.OTHERSIDE_CONFIG_DIR = previousConfigDir;
-  rmSync(configDir, { recursive: true, force: true });
+  removeScratch(configDir);
 });
 
 const skill = (overrides: Partial<Skill> & { name: string }): Skill => ({

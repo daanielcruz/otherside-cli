@@ -1,8 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { projectSlug } from "@/kernel/std/fs/paths.ts";
+import { removeScratch } from "@/kernel/std/testing/remove-scratch.ts";
 import { stripAnsi } from "@/terminal-runtime/text/presentation-sequences.ts";
 import { formatHint, hintFor } from "@/ui/chrome/panel-hints.ts";
 import type { StringViewPanel } from "@/ui/panels/string-view-types.ts";
@@ -46,7 +47,7 @@ afterEach(() => {
   else process.env.OTHERSIDE_CONFIG_DIR = previousConfigDir;
   if (previousEphemeralDir === undefined) delete process.env.OTHERSIDE_EPHEMERAL_SESSIONS_DIR;
   else process.env.OTHERSIDE_EPHEMERAL_SESSIONS_DIR = previousEphemeralDir;
-  rmSync(configDir, { recursive: true, force: true });
+  removeScratch(configDir);
 });
 
 function mountedPanel(terminalRows: () => number): StringViewPanel {

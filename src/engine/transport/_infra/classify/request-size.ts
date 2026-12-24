@@ -1,4 +1,5 @@
 import { formatBytes } from "@/kernel/std/text/format.ts";
+import { jsonByteLength } from "@/kernel/std/text/json-byte-length.ts";
 
 /**
  * Published request-body limits, by provider. A provider that publishes none gets
@@ -19,11 +20,13 @@ export interface RequestBodyAssessment {
 const MEDIA_MIME_PATTERN = /^(?:image\/|application\/pdf)/;
 const DATA_URL_PATTERN = /^data:(?:image\/|application\/pdf)[^;]*;base64,/;
 
-/** Bytes the body takes on the wire, as serialized for sending. */
+/**
+ * Bytes the body takes on the wire, as serialized for sending. Measured without
+ * serializing it, so a body carrying large media is not copied a second time.
+ */
 export function requestBodyBytes(body: unknown): number {
   try {
-    const text = typeof body === "string" ? body : JSON.stringify(body);
-    return text === undefined ? 0 : Buffer.byteLength(text, "utf8");
+    return typeof body === "string" ? Buffer.byteLength(body, "utf8") : (jsonByteLength(body) ?? 0);
   } catch {
     return 0;
   }

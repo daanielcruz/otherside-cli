@@ -1,13 +1,22 @@
 import { afterEach, describe, expect, test } from "bun:test";
+import { closeSessionSignIns, openSessionSignIns } from "@/engine/accounts/session-sign-in.ts";
+import { routeResumedEvent } from "@/engine/background/subagents/resume-events.ts";
 import {
+  agentTaskRoute,
   appendAction,
+  appendShellOutput,
   clear,
+  completeTask,
   get,
   list,
+  reopenTask,
   setUsageSnapshot,
+  startShellTask,
   startTask,
+  taskRunRef,
 } from "@/engine/background/tasks/background.ts";
 import {
+  agentRunRoute,
   aggregateSubtreeProgress,
   ensureChildTaskIdMap,
   resolveTaskIdForForkEvent,
@@ -18,6 +27,71 @@ import type { RequestContext } from "@/kernel/std/types/request.ts";
 
 afterEach(() => {
   clear();
+});
+
+describe("agent run identity", () => {
+  test("uses the task's own complete provider-model pair when its atomic route is absent", () => {
+    const task = { provider: "codex", model: "worker", signInId: "x2" } as const;
+    expect(agentTaskRoute(task)).toEqual(task);
+    expect(agentTaskRoute({ ...task, route: { provider: "codex", model: "canonical" } })).toEqual({
+      ...task,
+      model: "canonical",
+    });
+    expect(agentTaskRoute({ provider: task.provider, signInId: "x2" })).toBeUndefined();
+    expect(agentTaskRoute({ model: task.model })).toBeUndefined();
+    expect(agentTaskRoute(undefined)).toBeUndefined();
+  });
+
+  test("a fork reads the sign-in of its own provider and follows quota reroutes", () => {
+    const sessionId = "route-fixture";
+    openSessionSignIns(sessionId, { anthropic: "x1", codex: "x3" });
+    try {
+      const task = startTask({ parentToolCallId: "call", agentName: "worker" });
+      expect(task.route).toBeUndefined();
+      expect(task.signInId).toBeUndefined();
+      const ref = { sessionId: `${sessionId}/child`, cwd: "/project", model: "shared" };
+      const start = { kind: "fork_start", forkId: task.id, name: task.agentName } as const;
+      routeForkEventToTask(task.id, { ...start, ...agentRunRoute({ ...ref, provider: "codex" }) });
+      expect(get(task.id)?.route).toEqual({ provider: "codex", model: "shared" });
+      expect(get(task.id)?.signInId).toBe("x3");
+      routeForkEventToTask(task.id, { ...start, ...agentRunRoute({ ...ref, provider: "xai" }) });
+      expect(get(task.id)?.route).toEqual({ provider: "xai", model: "shared" });
+      expect(get(task.id)?.signInId).toBeNull();
+      routeForkEventToTask(task.id, { ...start, provider: "anthropic", model: "new" });
+      expect(get(task.id)?.signInId).toBeUndefined();
+    } finally {
+      closeSessionSignIns(sessionId);
+    }
+  });
+
+  test("a resumed task rejects late identity events and keeps a nested fork on its own row", () => {
+    const task = startTask({ parentToolCallId: "call", agentName: "worker" });
+    const first = taskRunRef(task);
+    const event = {
+      kind: "fork_start",
+      forkId: task.id,
+      name: "worker",
+      provider: "codex",
+      model: "m",
+      signInId: "x2",
+    } as const;
+    routeForkEventToTask(task.id, event);
+    completeTask(task.id, { content: "done", isError: false });
+    const resumed = reopenTask(task.id, { provider: "anthropic", model: "other", signInId: null });
+    if (!resumed) throw new Error("expected a resumed task");
+    expect(resumed.signInId).toBeNull();
+    const current = taskRunRef(resumed);
+    routeResumedEvent(current, { ...event, signInId: "x4" });
+    routeResumedEvent(first, event);
+    const child = startTask({
+      parentToolCallId: "nested",
+      parentTaskId: task.id,
+      agentName: "nested",
+    });
+    routeResumedEvent(current, { ...event, forkId: child.id, parentToolCallId: "nested" });
+    expect(get(child.id)?.signInId).toBe("x2");
+    expect(get(task.id)?.signInId).toBe("x4");
+  });
 });
 
 describe("aggregateSubtreeProgress", () => {
@@ -94,6 +168,41 @@ describe("aggregateSubtreeProgress", () => {
     const siblingOnly = aggregateSubtreeProgress(sibling.id, tasks);
     expect(siblingOnly.tokenCount).toBe(999 + 9);
     expect(siblingOnly.toolUses).toBe(0);
+  });
+
+  test("counts the latest request's context plus every request's output, and nothing a shell does", () => {
+    const agent = startTask({ parentToolCallId: "p0", agentName: "Agent", isBackgrounded: true });
+    const usage = (contextTokens: number, outputTokens: number, isSnapshot?: true): ForkEvent => ({
+      kind: "fork_usage",
+      forkId: "f1",
+      inputTokens: contextTokens - 1_000,
+      cacheReadInputTokens: 1_000,
+      outputTokens,
+      ...(isSnapshot ? { isSnapshot } : {}),
+    });
+    routeForkEventToTask(agent.id, usage(30_000, 1, true));
+    routeForkEventToTask(agent.id, usage(30_000, 40));
+    routeForkEventToTask(agent.id, usage(60_000, 1, true));
+    routeForkEventToTask(agent.id, usage(60_000, 40));
+    const settled = aggregateSubtreeProgress(agent.id, list()).tokenCount;
+    expect(settled).toBe(60_000 + 40 + 40);
+
+    routeForkEventToTask(agent.id, {
+      kind: "fork_tool_dispatch_start",
+      forkId: "f1",
+      toolCallId: "t-sleep",
+      toolName: "Bash",
+      input: { command: "sleep 45" },
+    });
+    startShellTask({
+      shellId: "shell-sleep",
+      command: "sleep 45",
+      parentToolCallId: "t-sleep",
+      ownerId: agent.id,
+    });
+    appendShellOutput("shell-sleep", "still sleeping\n");
+
+    expect(aggregateSubtreeProgress(agent.id, list()).tokenCount).toBe(settled);
   });
 });
 

@@ -1,8 +1,36 @@
+export {
+  AccessApprovalError,
+  type AccessApprovalHandle,
+  type AccessMatch,
+  type AccessRequest,
+  type AccessRequestProgress,
+  approveAccess,
+  beginAccessApproval,
+  listOpenAccessRequests,
+  rejectAccess,
+  watchAccessRequests,
+} from "@/backend/app/account-access.ts";
+export {
+  type AccountKeyApprovalHandle,
+  readPublishedAccountKey,
+  requestAccountKeyApproval,
+  restoreAccountKeyWithRecoveryCode,
+} from "@/backend/app/account-admission.ts";
+export {
+  ACCOUNT_ROOT_RESET_ACKNOWLEDGEMENT,
+  type AccountRootChangeResult,
+  type AccountRootSettlement,
+  confirmCurrentRecoveryCode,
+  createFirstAccountRoot,
+  type FirstAccountRootResult,
+  issueRecoveryCode,
+  type RecoveryCodeChangeResult,
+  replaceCurrentAccountRoot,
+  resetCurrentAccountRoot,
+  settleAccountRoot,
+} from "@/backend/app/account-root.ts";
 export { beginPair, type PairHandle, type PairResult } from "@/backend/app/pair.ts";
 export {
-  type ConfirmPairingInput,
-  type ConfirmPairingResult,
-  confirmPairing,
   type UnpairInput,
   type UnpairResult,
   unpair,
@@ -18,6 +46,7 @@ export {
   syncPeersWithBackend,
   touchPeer,
 } from "@/backend/app/peers.ts";
+export { hasRemoteAudience, remoteRecipients } from "@/backend/app/remote-audience.ts";
 export {
   initRemoteSession,
   isAutoEnable,
@@ -30,19 +59,46 @@ export {
   sweepLegacyRemoteSessionState,
 } from "@/backend/app/session/state.ts";
 export {
+  clearRemoteDeletionMarker,
+  computeBackoffDelayMs,
   emitEnvBroadcast,
   emitPushEvent,
   emitQueuedInputDrained,
   getActiveSyncSessionId,
+  getLastRemoteBootstrapFailure,
+  getRemoteSyncRetryAt,
   getRemoteSyncStatus,
+  getSuspendedRemoteSessionId,
   isRemoteSyncSuspended,
+  notifyRemoteInvalidated,
+  pruneOrphanedSessionOwners,
+  REAL_SYNC_CLOCK,
+  rebindSessionOwner,
   resumeRemoteSync,
+  SYNC_BACKOFF_MAX_MS,
+  SYNC_BACKOFF_STEPS_MS,
+  type SyncClock,
   type SyncHandle,
+  setRemoteSyncRetryAt,
   setSessionStatus,
   startSync,
   subscribeRemoteInvalidated,
+  subscribeRemoteSyncRetryAt,
   subscribeRemoteSyncStatus,
+  suspendRemoteSync,
+  WORKFLOW_PROGRESS_MAX_FAILURES,
+  type WorkflowProgressFailure,
+  type WorkflowProgressPayload,
+  type WorkflowProgressPhase,
+  type WorkflowProgressSource,
 } from "@/backend/app/session/sync.ts";
+export {
+  type AccountTrustRevocationNotice,
+  hasAccountKey,
+  hasUnconfirmedRecoveryCode,
+  loadAccountKey,
+  loadAccountTrustRevocationNotice,
+} from "@/backend/shared/account-key-store.ts";
 export {
   type RegisterEnvironmentInput,
   type RegisterEnvironmentResult,

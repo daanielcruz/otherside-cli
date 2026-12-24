@@ -2,8 +2,8 @@ import type { OutputStyleOption } from "@/engine/output-styles/loader.ts";
 import { stringWidth } from "@/terminal-runtime/text/cell-width.js";
 import { renderTextWithStyles } from "@/terminal-runtime/text/color-codes.js";
 import { hintChord, hintFor, type PanelHint } from "@/ui/chrome/panel-hints.ts";
-import { labelColumnWidth, renderPanelRowLine } from "@/ui/chrome/string-view-panel.ts";
-import type { SettingsRow, TabId } from "@/ui/panels/config/rows.ts";
+import { labelColumnWidth, renderPanelRowLines } from "@/ui/chrome/string-view-panel.ts";
+import { rowOpensPanel, type SettingsRow, type TabId } from "@/ui/panels/config/rows.ts";
 import { Color, Glyph } from "@/ui/theme/theme.ts";
 
 const LANGUAGE_PLACEHOLDER = "e.g., Japanese, 日本語, Español…";
@@ -18,20 +18,39 @@ export function settingsColumnWidth(rows: readonly SettingsRow[]): number {
   return labelColumnWidth(rows.map((row) => row.label + (row.labelSuffix ?? "")));
 }
 
-export function renderSettingsRow(
+/** Headings and separators occupy screen lines, not cursor positions. */
+export function isCursorRow(row: SettingsRow): boolean {
+  return row.kind !== "readonly" || row.value !== undefined;
+}
+
+export function renderSettingsRows(
+  rows: readonly SettingsRow[],
+  selected: SettingsRow | undefined,
+  contentWidth: number,
+): string[][] {
+  const columnWidth = settingsColumnWidth(rows);
+  return rows.map((row, index) => {
+    if (row.label.length === 0) return [""];
+    if (isCursorRow(row))
+      return renderSettingsRow(row, row === selected, contentWidth, columnWidth);
+
+    const styledLabel = renderTextWithStyles(row.label, { color: Color.panelAccent });
+    const lines = renderPanelRowLines({ label: row.label, styledLabel }, contentWidth, columnWidth);
+    // The frame supplies the outer margins; separators and adjacent headings share a gap.
+    const previous = rows[index - 1];
+    if (previous && isCursorRow(previous)) lines.unshift("");
+    if (rows[index + 1]?.label) lines.push("");
+    return lines;
+  });
+}
+
+function renderSettingsRow(
   row: SettingsRow,
   selected: boolean,
   contentWidth: number,
   columnWidth: number,
-): string {
-  if (row.label.length === 0) return "";
-  if (row.kind === "modelPanel") {
-    const marker = renderTextWithStyles(selected ? Glyph.chevron : "  ", {
-      color: selected ? Color.panelAccent : Color.steel,
-    });
-    return marker + renderTextWithStyles("More...", { color: Color.steel, bold: true });
-  }
-  return renderPanelRowLine(
+): string[] {
+  return renderPanelRowLines(
     {
       label: row.label,
       ...(row.labelSuffix !== undefined ? { labelSuffix: row.labelSuffix } : {}),
@@ -42,6 +61,8 @@ export function renderSettingsRow(
       active: row.active,
       muted: row.muted,
       valueColor: row.valueColor,
+      choices: row.choices,
+      opensPanel: rowOpensPanel(row),
     },
     contentWidth,
     columnWidth,
@@ -150,7 +171,7 @@ export function footerHints(
   focus: Focus,
   selectedRow: SettingsRow | undefined,
 ): [string, string][] {
-  if (tab !== "config") return [hintFor("switch"), hintFor("close")].map(hintPair);
+  if (tab === "details") return [hintFor("switch"), hintFor("close")].map(hintPair);
   if (focus === "tabs") {
     return [hintFor("switch"), hintFor("return"), hintFor("close")].map(hintPair);
   }
@@ -159,9 +180,8 @@ export function footerHints(
       hintPair,
     );
   }
-  const rowAction: PanelHint =
-    selectedRow?.kind === "modelPanel"
-      ? { keys: ["enter", "space"], label: "to open /model" }
-      : hintFor("change");
-  return [rowAction, hintFor("search"), hintFor("close")].map(hintPair);
+  if (selectedRow?.kind === "readonly" && selectedRow.settingId) {
+    return [hintFor("search"), hintFor("close")].map(hintPair);
+  }
+  return [hintFor("change"), hintFor("search"), hintFor("close")].map(hintPair);
 }

@@ -1,14 +1,19 @@
-import { fetchModelsForConfig, testConfig } from "@/engine/providers/openai/models.ts";
-import { fastModeForProvider, type UserConfig, updateConfig } from "@/kernel/config/config.ts";
-import { loadFor, saveFor } from "@/kernel/storage/credentials.ts";
+import {
+  discoveryFailureMessage,
+  fetchModelsForConfig,
+  normalizeTokenLimitInput,
+  testConfig,
+  testFailureMessage,
+} from "@/engine/providers/openai/models.ts";
+import { saveCustomConfig } from "@/engine/providers/openai/setup.ts";
+import { fastModeForProvider, type UserConfig } from "@/kernel/config/config.ts";
+import { loadFor } from "@/kernel/storage/credentials.ts";
 import type { Broker } from "@/store/app-store/broker.ts";
 import {
   contextWindowText,
-  normalizeContextWindowInput,
-  normalizeOutputTokenLimitInput,
   openAiCustomCredentialsPhase,
   type Phase,
-  registerOpenAiCustomModel,
+  signInRouteNotice,
 } from "@/ui/panels/login/flow";
 
 export interface OpenAiCustomActions {
@@ -85,7 +90,7 @@ export function createOpenAiCustomActions(deps: {
         cursor: 0,
         manual: true,
         failedDiscovery: true,
-        message: `Could not fetch models from ${result.url}: ${result.error ?? "unknown error"}. Type a model id manually.`,
+        message: discoveryFailureMessage(result),
       });
     });
   };
@@ -93,11 +98,9 @@ export function createOpenAiCustomActions(deps: {
   const startOpenAiTest = (current: Extract<Phase, { kind: "custom" }>, model: string) => {
     const trimmedModel = model.trim();
     const contextWindow =
-      "contextWindow" in current ? normalizeContextWindowInput(current.contextWindow) : null;
+      "contextWindow" in current ? normalizeTokenLimitInput(current.contextWindow) : null;
     const outputTokenLimit =
-      "outputTokenLimit" in current
-        ? normalizeOutputTokenLimitInput(current.outputTokenLimit)
-        : null;
+      "outputTokenLimit" in current ? normalizeTokenLimitInput(current.outputTokenLimit) : null;
     if (trimmedModel.length === 0) {
       if (current.step === "model") {
         setPhase({ ...current, message: "model id is required" });
@@ -146,7 +149,7 @@ export function createOpenAiCustomActions(deps: {
           contextWindow: String(contextWindow),
           outputTokenLimit: outputTokenLimit ? String(outputTokenLimit) : "",
           cursor: 0,
-          message: `Test request failed: ${result.error ?? "unknown error"}`,
+          message: testFailureMessage(result),
         });
       },
     );
@@ -170,57 +173,63 @@ export function createOpenAiCustomActions(deps: {
       outputTokenLimit: outputTokenLimit ? String(outputTokenLimit) : "",
       message: "saving…",
     });
-    void saveFor("openai", {
-      apiKey,
-      baseUrl: url,
-      model,
-      contextWindow,
-      ...(outputTokenLimit ? { outputTokenLimit } : {}),
-    })
-      .then(() => {
-        registerOpenAiCustomModel(model, contextWindow);
-        if (config) {
-          const next = {
-            ...config,
-            defaultProvider: "openai" as const,
-            defaultModel: model,
-          };
-          broker?.dispatch({
-            kind: "set_route",
-            route: { provider: "openai", model },
-            fastMode: fastModeForProvider(config, "openai"),
-          });
-          onConfigChange?.(next);
-          void updateConfig((current) => {
-            current.defaultProvider = "openai";
-            current.defaultModel = model;
-          });
-        }
-        setPhase({
-          kind: "custom",
-          step: "success",
-          url,
+    void (async () => {
+      const notice = await saveCustomConfig(
+        {
           apiKey,
+          baseUrl: url,
           model,
-          contextWindow: String(contextWindow),
-          outputTokenLimit: outputTokenLimit ? String(outputTokenLimit) : "",
-          message: successMessage,
-        });
-        setTimeout(() => close(), 700);
-      })
-      .catch((err) => {
-        setPhase({
-          kind: "custom",
-          step: "test_failed",
-          url,
-          apiKey,
-          model,
-          contextWindow: String(contextWindow),
-          outputTokenLimit: outputTokenLimit ? String(outputTokenLimit) : "",
-          cursor: 1,
-          message: err instanceof Error ? err.message : String(err),
-        });
+          contextWindow,
+          ...(outputTokenLimit ? { outputTokenLimit } : {}),
+        },
+        {
+          config,
+          onConfigChange,
+          routing: broker
+            ? {
+                currentProvider: () => broker.read().provider,
+                approve: (model, configurationChanged) =>
+                  signInRouteNotice(
+                    broker,
+                    { provider: "openai", model },
+                    { configurationChanged },
+                  ),
+                activate: (model) =>
+                  broker.dispatch({
+                    kind: "set_route",
+                    source: "picker",
+                    requestedModel: model,
+                    route: { provider: "openai", model },
+                    ...(config ? { fastMode: fastModeForProvider(config, "openai") } : {}),
+                  }),
+              }
+            : undefined,
+        },
+      );
+      setPhase({
+        kind: "custom",
+        step: "success",
+        url,
+        apiKey,
+        model,
+        contextWindow: String(contextWindow),
+        outputTokenLimit: outputTokenLimit ? String(outputTokenLimit) : "",
+        message: notice ?? successMessage,
       });
+      setTimeout(() => close(), 700);
+    })().catch((err) => {
+      setPhase({
+        kind: "custom",
+        step: "test_failed",
+        url,
+        apiKey,
+        model,
+        contextWindow: String(contextWindow),
+        outputTokenLimit: outputTokenLimit ? String(outputTokenLimit) : "",
+        cursor: 1,
+        message: err instanceof Error ? err.message : String(err),
+      });
+    });
   };
 
   return {

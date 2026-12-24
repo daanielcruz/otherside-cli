@@ -1,7 +1,18 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync } from "node:fs";
-import { join } from "node:path";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  statSync,
+} from "node:fs";
+import { join, resolve } from "node:path";
 import { configRoot } from "@/kernel/std/fs/paths.ts";
-import { cloneRepo, cloneRepoSync } from "@/kernel/std/proc/git.ts";
+import { atomicWriteFileSync } from "@/kernel/std/fs/secure-fs.ts";
+import { cloneRepo } from "@/kernel/std/proc/git.ts";
+import { getTrackedCwd } from "@/kernel/std/state/cwd-state.ts";
+import type { PluginInstallScope } from "./identity.ts";
 import { listPluginInstallations } from "./installations.ts";
 import { loadPluginFromDirectory } from "./loader.ts";
 import {
@@ -21,6 +32,12 @@ import {
   OFFICIAL_MARKETPLACE_SOURCE,
 } from "./marketplaces-store.ts";
 import { enrichWithCatalogStats, resetOfficialCatalogStateForTests } from "./official-catalog.ts";
+import {
+  fetchOfficialMarketplaceMirror,
+  INSTALL_IN_PROGRESS,
+  withOfficialInstallLock,
+} from "./official-marketplace-mirror.ts";
+import { isRecord } from "./settings.ts";
 
 export { OFFICIAL_MARKETPLACE_NAME, OFFICIAL_MARKETPLACE_SOURCE };
 
@@ -56,10 +73,17 @@ function isOfficialMarketplaceSource(source: string): boolean {
 
 function readManifestAt(dir: string): MarketplaceManifest | null {
   for (const rel of MANIFEST_PATHS) {
-    const file = join(dir, rel);
+    const file = existsSync(dir) && statSync(dir).isFile() ? dir : join(dir, rel);
     if (!existsSync(file)) continue;
     try {
-      return parseMarketplaceManifest(JSON.parse(readFileSync(file, "utf8")));
+      const raw: unknown = JSON.parse(readFileSync(file, "utf8"));
+      const parsed = parseMarketplaceManifest(raw);
+      return parsed &&
+        isRecord(raw) &&
+        Array.isArray(raw.plugins) &&
+        parsed.plugins.length === raw.plugins.length
+        ? parsed
+        : null;
     } catch {
       return null;
     }
@@ -67,10 +91,24 @@ function readManifestAt(dir: string): MarketplaceManifest | null {
   return null;
 }
 
-export function fetchMarketplace(known: KnownMarketplace): {
+function swapDirectoryIntoPlace(staged: string, finalDir: string): string | null {
+  const backup = `${staged}.previous`;
+  try {
+    if (existsSync(finalDir)) renameSync(finalDir, backup);
+    renameSync(staged, finalDir);
+    rmSync(backup, { recursive: true, force: true });
+    return null;
+  } catch (error) {
+    if (!existsSync(finalDir) && existsSync(backup)) renameSync(backup, finalDir);
+    rmSync(staged, { recursive: true, force: true });
+    return error instanceof Error ? error.message : String(error);
+  }
+}
+
+export async function fetchMarketplace(known: KnownMarketplace): Promise<{
   manifest: MarketplaceManifest | null;
   error?: string;
-} {
+}> {
   if (known.sourceType === "file") {
     const dir = known.installLocation || known.source;
     if (!existsSync(dir)) {
@@ -84,25 +122,47 @@ export function fetchMarketplace(known: KnownMarketplace): {
   if (!target.url) {
     return { manifest: null, error: `cannot resolve git source: ${known.source}` };
   }
-  const dest = cacheDirFor(known.name);
-  const res = cloneRepoSync(
-    target.url,
-    dest,
-    known.name === OFFICIAL_MARKETPLACE_NAME
+  const temp = mkdtempSync(join(marketplacesCacheDir(), ".marketplace-"));
+  const res = await cloneRepo(target.url, temp, {
+    timeoutMs: ADD_CLONE_TIMEOUT_MS,
+    ...(known.name === OFFICIAL_MARKETPLACE_NAME
       ? { sparsePaths: OFFICIAL_MARKETPLACE_SPARSE_PATHS }
-      : {},
-  );
-  if (!res.ok) return { manifest: null, error: res.error ?? "git clone failed" };
-  const manifest = readManifestAt(dest);
-  if (!manifest) return { manifest: null, error: `no marketplace manifest in ${known.source}` };
+      : {}),
+  });
+  if (!res.ok) {
+    rmSync(temp, { recursive: true, force: true });
+    return { manifest: null, error: res.error ?? "git clone failed" };
+  }
+  const manifest = readManifestAt(temp);
+  if (!manifest) {
+    rmSync(temp, { recursive: true, force: true });
+    return { manifest: null, error: `no marketplace manifest in ${known.source}` };
+  }
+  const dest = cacheDirFor(known.name);
+  const swapError = swapDirectoryIntoPlace(temp, dest);
+  if (swapError) return { manifest: null, error: swapError };
   return { manifest };
 }
 
 export async function addMarketplace(
   rawSource: string,
   onProgress?: (message: string) => void,
+  options?: {
+    scope?: PluginInstallScope;
+    sparsePaths?: string[] | undefined;
+    refresh?: KnownMarketplace;
+  },
 ): Promise<AddMarketplaceResult> {
-  const type = detectSourceType(rawSource);
+  const type = /^https?:\/\/.*\.json(?:[?#].*)?$/i.test(rawSource)
+    ? "url"
+    : detectSourceType(rawSource);
+  if (options?.sparsePaths?.length && type !== "git" && type !== "github")
+    return {
+      ok: false,
+      error: `--sparse is only supported for github and git marketplace sources (got: ${type === "file" ? "directory" : type})`,
+    };
+  if (type === "file") rawSource = resolve(getTrackedCwd(), rawSource);
+  const sparsePaths = options?.sparsePaths ?? options?.refresh?.sparsePaths;
   let manifest: MarketplaceManifest | null = null;
   let installLocation = "";
   if (type === "file") {
@@ -112,6 +172,21 @@ export async function addMarketplace(
       return { ok: false, error: "the official marketplace source is fixed" };
     }
     installLocation = rawSource;
+  } else if (type === "url") {
+    const response = await fetch(rawSource, { signal: AbortSignal.timeout(ADD_CLONE_TIMEOUT_MS) });
+    if (!response.ok)
+      return { ok: false, error: `HTTP ${response.status} fetching marketplace: ${rawSource}` };
+    const raw: unknown = await response.json();
+    manifest = parseMarketplaceManifest(raw);
+    if (!manifest) return { ok: false, error: "invalid marketplace manifest" };
+    if (manifest.name === OFFICIAL_MARKETPLACE_NAME)
+      return { ok: false, error: "the official marketplace source is fixed" };
+    installLocation = cacheDirFor(manifest.name);
+    mkdirSync(join(installLocation, ".claude-plugin"), { recursive: true });
+    atomicWriteFileSync(
+      join(installLocation, ".claude-plugin", "marketplace.json"),
+      `${JSON.stringify(raw, null, 2)}\n`,
+    );
   } else {
     const target = cloneTargetFor(rawSource);
     if (!target.url) return { ok: false, error: `cannot resolve git source: ${rawSource}` };
@@ -125,7 +200,10 @@ export async function addMarketplace(
         ? `Refreshing marketplace cache (timeout: ${seconds}s)…`
         : `Cloning repository (timeout: ${seconds}s): ${target.url}`,
     );
-    const res = await cloneRepo(target.url, temp, { timeoutMs: ADD_CLONE_TIMEOUT_MS });
+    const res = await cloneRepo(target.url, temp, {
+      timeoutMs: ADD_CLONE_TIMEOUT_MS,
+      ...(sparsePaths ? { sparsePaths } : {}),
+    });
     if (!res.ok) {
       rmSync(temp, { recursive: true, force: true });
       return { ok: false, error: res.error ?? "git clone failed" };
@@ -141,36 +219,68 @@ export async function addMarketplace(
       return { ok: false, error: "the official marketplace source is fixed" };
     }
     const finalDir = cacheDirFor(manifest.name);
-    const backup = `${temp}.previous`;
-    try {
-      if (existsSync(finalDir)) renameSync(finalDir, backup);
-      renameSync(temp, finalDir);
-      rmSync(backup, { recursive: true, force: true });
-    } catch (error) {
-      if (!existsSync(finalDir) && existsSync(backup)) renameSync(backup, finalDir);
-      rmSync(temp, { recursive: true, force: true });
-      return { ok: false, error: error instanceof Error ? error.message : String(error) };
-    }
+    const swapError = swapDirectoryIntoPlace(temp, finalDir);
+    if (swapError) return { ok: false, error: swapError };
     installLocation = finalDir;
   }
   if (!manifest) return { ok: false, error: "invalid marketplace manifest" };
-  addKnownMarketplace({
-    name: manifest.name,
-    source: rawSource,
-    sourceType: type,
-    installLocation,
-    lastUpdated: new Date().toISOString(),
-  });
+  addKnownMarketplace(
+    {
+      name: manifest.name,
+      source: rawSource,
+      sourceType: type,
+      installLocation,
+      lastUpdated: new Date().toISOString(),
+      ...(sparsePaths ? { sparsePaths } : {}),
+      ...(options?.refresh?.scoped ? { scoped: true } : {}),
+    },
+    options?.refresh ? undefined : (options?.scope ?? "user"),
+  );
   const bumped = countAvailablePluginUpdates(manifest, installLocation);
   return { ok: true, name: manifest.name, count: manifest.plugins.length, bumped };
 }
 
 /**
- * Re-fetch a marketplace from the source it was added with. Adding a source that is
- * already on the roster replaces its checkout, so the add path is the one refresh.
+ * Re-fetch a marketplace from the source it was added with. The official
+ * marketplace tries its mirror archive first before falling back to a sparse
+ * git clone; other marketplaces replace their checkout through the add path.
  */
-export function refreshMarketplace(known: KnownMarketplace): Promise<AddMarketplaceResult> {
-  return addMarketplace(known.source);
+export async function refreshMarketplace(
+  known: KnownMarketplace,
+  onProgress?: (message: string) => void,
+): Promise<AddMarketplaceResult> {
+  if (known.name === OFFICIAL_MARKETPLACE_NAME) {
+    const outcome = await withOfficialInstallLock(marketplacesCacheDir(), async () => {
+      onProgress?.("Refreshing official marketplace…");
+      const installLocation = cacheDirFor(OFFICIAL_MARKETPLACE_NAME);
+      const sha = await fetchOfficialMarketplaceMirror(installLocation, marketplacesCacheDir());
+      if (sha !== null) {
+        const manifest = readManifestAt(installLocation);
+        if (manifest) {
+          try {
+            addKnownMarketplace({
+              name: OFFICIAL_MARKETPLACE_NAME,
+              source: OFFICIAL_MARKETPLACE_SOURCE,
+              sourceType: "github",
+              installLocation,
+              lastUpdated: new Date().toISOString(),
+              builtIn: true,
+            });
+          } catch {}
+          const bumped = countAvailablePluginUpdates(manifest, installLocation);
+          return { ok: true, name: manifest.name, count: manifest.plugins.length, bumped };
+        }
+      }
+      return addMarketplace(known.source, onProgress, {
+        refresh: known,
+        sparsePaths: known.sparsePaths ?? OFFICIAL_MARKETPLACE_SPARSE_PATHS,
+      });
+    });
+    return outcome === INSTALL_IN_PROGRESS
+      ? { ok: false, error: "Official marketplace refresh is already in progress" }
+      : outcome;
+  }
+  return addMarketplace(known.source, onProgress, { refresh: known });
 }
 
 export function getCachedManifest(name: string): MarketplaceManifest | null {
@@ -184,75 +294,23 @@ export function getCachedManifest(name: string): MarketplaceManifest | null {
 /**
  * List plugins from a marketplace checkout manifest.
  *
- * The official checkout is cloned on demand. Install counts and last-updated
+ * The official checkout is put on disk at interactive startup. Install counts and last-updated
  * stamps are a separate overlay from the plugin-stats catalog and never
  * supply Discover entries. The catalog's `marketplace_entry` remains opaque.
  */
 export function listMarketplacePlugins(name: string): MarketplacePluginEntry[] {
-  if (name === OFFICIAL_MARKETPLACE_NAME) ensureOfficialMarketplaceCheckout();
   const cached = getCachedManifest(name)?.plugins ?? [];
   return cached.length > 0 ? enrichWithCatalogStats(name, cached) : [];
 }
 
-// ── Official marketplace checkout bootstrap ─────────────────────────────────
-//
-// Fixed-pointer clone of the official plugins marketplace repo. Discover
-// reads entries from this checkout. The plugin-stats catalog is stats-only.
-
-let officialCheckoutCloneFailed = false;
-
-/**
- * Ensure the official marketplace is cloned into the managed cache.
- * Idempotent: no-ops when a checkout manifest already exists. Attempts at most
- * once per process when the checkout is missing (clone failures are sticky to
- * avoid retrying on every Discover render).
- *
- * @returns true when a checkout manifest is available after the call
- */
-export function ensureOfficialMarketplaceCheckout(): boolean {
-  const existing = getCachedManifest(OFFICIAL_MARKETPLACE_NAME);
-  if (existing) return true;
-  if (officialCheckoutCloneFailed) return false;
-
-  const known = getKnownMarketplace(OFFICIAL_MARKETPLACE_NAME);
-  if (!known) {
-    officialCheckoutCloneFailed = true;
-    return false;
-  }
-
-  const { manifest } = fetchMarketplace(known);
-  if (!manifest) {
-    officialCheckoutCloneFailed = true;
-    return false;
-  }
-
-  const installLocation =
-    known.sourceType === "file" ? known.installLocation : cacheDirFor(OFFICIAL_MARKETPLACE_NAME);
-  addKnownMarketplace({
-    name: OFFICIAL_MARKETPLACE_NAME,
-    source: known.source || OFFICIAL_MARKETPLACE_SOURCE,
-    sourceType: known.sourceType,
-    installLocation,
-    lastUpdated: new Date().toISOString(),
-    builtIn: true,
-  });
-  return true;
-}
-
 /** Whether a real official marketplace checkout (manifest) is on disk. */
 export function hasOfficialMarketplaceCheckout(): boolean {
-  return getCachedManifest(OFFICIAL_MARKETPLACE_NAME) !== null;
+  return readManifestAt(cacheDirFor(OFFICIAL_MARKETPLACE_NAME)) !== null;
 }
 
-/** Test helper: drop catalog memory + force next load from disk; reset checkout failure latch. */
+/** Test helper: drop catalog memory + force next load from disk. */
 export function _resetOfficialCatalogForTesting(): void {
   resetOfficialCatalogStateForTests();
-  officialCheckoutCloneFailed = false;
-}
-
-/** Test helper: prevent a checkout bootstrap attempt. */
-export function _markOfficialCheckoutUnavailableForTesting(): void {
-  officialCheckoutCloneFailed = true;
 }
 
 function countAvailablePluginUpdates(

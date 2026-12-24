@@ -4,10 +4,21 @@ import {
   isNetworkSharePath,
   NETWORK_SHARE_PATH_ERROR,
 } from "@/engine/tools/builtins/path-guards.ts";
+import {
+  FILE_MODIFIED_SINCE_READ_MESSAGE,
+  FILE_NOT_READ_MESSAGE,
+} from "@/engine/tools/builtins/read/requirement.ts";
+import {
+  fileModifiedAt,
+  readScopeKey,
+  readState,
+  updateReadState,
+} from "@/engine/tools/builtins/read/state.ts";
 import type { ToolHandler } from "@/engine/tools/contract.ts";
 import NotebookEditSchema from "@/harness/tools/NotebookEdit/tool.json" with { type: "json" };
 import type { ToolCall, ToolResult } from "@/kernel/std/types/message.ts";
 import type { RequestContext } from "@/kernel/std/types/request.ts";
+import { isRecord } from "@/kernel/std/value-guards.ts";
 import {
   recordFileMutationResult,
   snapshotBeforeFileMutation,
@@ -41,7 +52,7 @@ interface ParsedInput {
 }
 
 function parseInput(raw: unknown): ParsedInput | string {
-  const obj = (raw ?? {}) as Record<string, unknown>;
+  const obj = isRecord(raw) ? raw : {};
   const notebookPath = typeof obj.notebook_path === "string" ? obj.notebook_path : null;
   if (!notebookPath) return "`notebook_path` is required (absolute path to the .ipynb file)";
   if (!isAbsolute(notebookPath)) return `\`notebook_path\` must be absolute: ${notebookPath}`;
@@ -52,25 +63,16 @@ function parseInput(raw: unknown): ParsedInput | string {
     return `\`edit_mode\` must be one of replace|insert|delete (got ${editModeRaw})`;
   }
   const cellId = typeof obj.cell_id === "string" && obj.cell_id.length > 0 ? obj.cell_id : null;
-  const newSource = typeof obj.new_source === "string" ? obj.new_source : "";
-  const cellTypeRaw = typeof obj.cell_type === "string" ? obj.cell_type : null;
-  const cellType =
-    cellTypeRaw === "code" || cellTypeRaw === "markdown" ? (cellTypeRaw as CellType) : null;
-  if (editModeRaw === "delete") {
-    if (!cellId) return "`cell_id` is required for edit_mode: delete";
-    return { notebookPath, cellId, newSource, cellType, editMode: editModeRaw };
+  if (editModeRaw !== "insert" && !cellId) {
+    return `\`cell_id\` is required for edit_mode: ${editModeRaw}`;
   }
-  if (editModeRaw === "replace") {
-    if (!cellId) return "`cell_id` is required for edit_mode: replace";
-    if (typeof obj.new_source !== "string")
-      return "`new_source` is required for edit_mode: replace";
-    return { notebookPath, cellId, newSource, cellType, editMode: editModeRaw };
-  }
-  if (typeof obj.new_source !== "string") return "`new_source` is required for edit_mode: insert";
+  const newSource = obj.new_source;
+  if (typeof newSource !== "string") return "`new_source` is required and must be a string";
+  const cellType = obj.cell_type === "code" || obj.cell_type === "markdown" ? obj.cell_type : null;
   return { notebookPath, cellId, newSource, cellType, editMode: editModeRaw };
 }
 
-function loadNotebook(path: string): Notebook | string {
+function loadNotebook(path: string): { notebook: Notebook; text: string } | string {
   if (!existsSync(path)) return `notebook does not exist: ${path}`;
   let raw: string;
   try {
@@ -88,7 +90,7 @@ function loadNotebook(path: string): Notebook | string {
   if (!obj || !Array.isArray(obj.cells)) {
     return `notebook missing \`cells\` array at ${path}`;
   }
-  return obj;
+  return { notebook: obj, text: raw };
 }
 
 function generateCellId(): string {
@@ -146,13 +148,23 @@ function applyDelete(notebook: Notebook, cellId: string): string | null {
   return null;
 }
 
-function persistNotebook(path: string, notebook: Notebook): string | null {
+function persistNotebook(path: string, text: string): string | null {
   try {
-    writeFileSync(path, `${JSON.stringify(notebook, null, 1)}\n`, "utf8");
+    writeFileSync(path, text, "utf8");
     return null;
   } catch (err) {
     return `failed to write ${path}: ${(err as Error).message}`;
   }
+}
+
+// A cell edit needs the notebook read in this conversation, and unchanged on disk since.
+function staleNotebookRefusal(scope: string, path: string): string | null {
+  const recorded = readState(scope, path);
+  if (recorded === undefined) return FILE_NOT_READ_MESSAGE;
+  const modifiedAt = fileModifiedAt(path);
+  return modifiedAt !== undefined && modifiedAt > recorded.timestamp
+    ? FILE_MODIFIED_SINCE_READ_MESSAGE
+    : null;
 }
 
 export const NotebookEdit: ToolHandler = {
@@ -162,10 +174,16 @@ export const NotebookEdit: ToolHandler = {
     if (typeof parsed === "string") {
       return { tool_use_id: call.id, content: parsed, is_error: true };
     }
-    const notebook = loadNotebook(parsed.notebookPath);
-    if (typeof notebook === "string") {
-      return { tool_use_id: call.id, content: notebook, is_error: true };
+    const scope = readScopeKey(ctx);
+    const staleRefusal = staleNotebookRefusal(scope, parsed.notebookPath);
+    if (staleRefusal !== null) {
+      return { tool_use_id: call.id, content: staleRefusal, is_error: true };
     }
+    const loaded = loadNotebook(parsed.notebookPath);
+    if (typeof loaded === "string") {
+      return { tool_use_id: call.id, content: loaded, is_error: true };
+    }
+    const { notebook, text: oldText } = loaded;
     await snapshotBeforeFileMutation(ctx, parsed.notebookPath);
     const APPLY: Record<EditMode, () => string | null> = {
       replace: () => applyReplace(notebook, parsed.cellId!, parsed.newSource, parsed.cellType),
@@ -176,11 +194,13 @@ export const NotebookEdit: ToolHandler = {
     if (applyError !== null) {
       return { tool_use_id: call.id, content: applyError, is_error: true };
     }
-    const persistError = persistNotebook(parsed.notebookPath, notebook);
+    const notebookText = `${JSON.stringify(notebook, null, 1)}\n`;
+    const persistError = persistNotebook(parsed.notebookPath, notebookText);
     if (persistError !== null) {
       return { tool_use_id: call.id, content: persistError, is_error: true };
     }
     recordFileMutationResult(ctx, parsed.notebookPath);
+    updateReadState(scope, parsed.notebookPath, notebookText);
     const summary =
       parsed.editMode === "replace"
         ? `Replaced cell ${parsed.cellId} in ${parsed.notebookPath}`
@@ -189,6 +209,10 @@ export const NotebookEdit: ToolHandler = {
             ? `Inserted new cell after ${parsed.cellId} in ${parsed.notebookPath}`
             : `Prepended new cell to ${parsed.notebookPath}`
           : `Deleted cell ${parsed.cellId} from ${parsed.notebookPath}`;
-    return { tool_use_id: call.id, content: summary };
+    return {
+      tool_use_id: call.id,
+      content: summary,
+      meta: { kind: "file_edit", path: parsed.notebookPath, oldText, newText: notebookText },
+    };
   },
 };

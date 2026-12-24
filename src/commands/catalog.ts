@@ -1,3 +1,5 @@
+import { AGENT_STORE_LABEL } from "@/engine/import/source.ts";
+import { GOAL_COMMAND_NAME } from "@/engine/queue/state.ts";
 import { userMayInvokeSkill } from "@/engine/skills/overrides.ts";
 import { get as getSkill } from "@/engine/skills/registry.ts";
 import { commandHint } from "./hints.ts";
@@ -12,16 +14,34 @@ export type SlashKind =
   | "auth"
   | "external";
 
+/**
+ * When a command opens a panel only the terminal can show: whatever its
+ * arguments, or only with none or with one of its `panelSubcommands` first.
+ */
+export type PanelOpening = "always" | "bare";
+
 export interface SlashCommand {
   name: string;
   kind: SlashKind;
   description: string;
   argumentHint?: string;
   aliases?: readonly string[];
+  panel?: PanelOpening;
+  panelSubcommands?: readonly string[];
 }
 
+/** `/plugins` subcommands that change something and show their result in the Plugins panel. */
+export const PLUGIN_MUTATING_SUBCOMMANDS: readonly string[] = [
+  "install",
+  "update",
+  "enable",
+  "disable",
+  "uninstall",
+  "remove",
+];
+
 const EARLY_SKILL_ORDER = ["dream", "pr-review", "init", "loop"] as const;
-const LATE_SKILL_ORDER = ["pr-security-review", "deep-security-review", "grill-me"] as const;
+const LATE_SKILL_ORDER = ["pr-security-review", "grill-me", "quorum"] as const;
 
 function skillCommand(name: string): SlashCommand | null {
   const skill = getSkill(name);
@@ -57,6 +77,18 @@ export function buildCatalog(): SlashCommand[] {
       argumentHint: "<path>",
     },
     {
+      name: "open",
+      kind: "instant",
+      description: "open the current directory in the file manager",
+      argumentHint: "[path]",
+    },
+    {
+      name: "code",
+      kind: "instant",
+      description: "open the current directory in VS Code",
+      argumentHint: "[path]",
+    },
+    {
       name: "fast",
       kind: "toggle",
       description: "toggle fast mode - codex only",
@@ -67,17 +99,6 @@ export function buildCatalog(): SlashCommand[] {
       kind: "toggle",
       description: "toggle parallel agent tasks",
       argumentHint: "[on|off]",
-    },
-    {
-      name: "multiprovider",
-      kind: "toggle",
-      description: "set provider orchestration mode",
-      argumentHint: "[disabled|default|feudalism]",
-    },
-    {
-      name: "orchestration",
-      kind: "panel",
-      description: "orchestration mode and tier rosters",
     },
     {
       name: "copy",
@@ -98,6 +119,20 @@ export function buildCatalog(): SlashCommand[] {
     },
     ...skillCommands(EARLY_SKILL_ORDER),
     {
+      name: "voice",
+      kind: "instant",
+      // The microphone and speaker are this computer's: a paired device is refused as for a panel.
+      panel: "always",
+      description: "start or end a spoken conversation",
+    },
+    {
+      name: "computer-use",
+      kind: "instant",
+      panel: "always",
+      description: "turn Computer Use on or off and check macOS permissions",
+      argumentHint: "[stop|off]",
+    },
+    {
       name: "btw",
       kind: "instant",
       description: "Ask a quick side question without interrupting the main conversation",
@@ -112,8 +147,9 @@ export function buildCatalog(): SlashCommand[] {
       argumentHint: "<what to plan>",
     },
     {
-      name: "goal",
+      name: GOAL_COMMAND_NAME,
       kind: "anchor",
+      panel: "bare",
       description: "Set a goal — keep working until the condition is met",
       argumentHint: "[<condition> | clear]",
     },
@@ -140,71 +176,95 @@ export function buildCatalog(): SlashCommand[] {
       kind: "anchor",
       description: "visualize current context usage",
     },
-    { name: "help", kind: "panel", description: "show slash command catalog" },
+    { name: "help", kind: "panel", panel: "always", description: "show slash command catalog" },
     {
       name: "resume",
       kind: "panel",
+      panel: "always",
       description: "pick a past session to continue",
       argumentHint: "[session id or search]",
     },
     {
       name: "rewind",
       kind: "panel",
+      panel: "always",
       description: "restore the code and/or conversation to a previous point",
       aliases: ["checkpoint"],
     },
     {
       name: "config",
       kind: "panel",
+      panel: "always",
       description: "show the config file path",
       argumentHint: "[details]",
     },
     {
       name: "model",
       kind: "panel",
+      panel: "bare",
       description: "show or switch the active model",
       argumentHint: "[model]",
     },
     {
       name: "theme",
       kind: "panel",
+      panel: "always",
       description: "show or switch the active theme",
     },
     {
       name: "effort",
       kind: "panel",
+      panel: "bare",
       description: "tune reasoning effort (low/med/high/xhigh/max/auto)",
       argumentHint: "[low|medium|high|xhigh|max|auto]",
     },
     {
       name: "permissions",
       kind: "panel",
+      panel: "always",
       description: "manage tool permission rules",
     },
     {
       name: "hooks",
       kind: "panel",
+      panel: "always",
       description: "view or edit hooks for tool events",
     },
     {
       name: "diff",
       kind: "panel",
+      panel: "always",
       description: "view uncommitted or per-turn diffs",
     },
-    { name: "skills", kind: "panel", description: "list available skills" },
-    { name: "agents", kind: "panel", description: "manage agent configurations" },
-    { name: "status", kind: "panel", description: "show session status" },
-    { name: "usage", kind: "panel", description: "show provider usage" },
-    { name: "stats", kind: "panel", description: "show provider stats" },
+    { name: "skills", kind: "panel", panel: "always", description: "list available skills" },
+    {
+      name: "memory",
+      kind: "panel",
+      panel: "always",
+      description: "edit OTHERSIDE.md files and memory settings",
+    },
+    {
+      name: "import",
+      kind: "panel",
+      panel: "always",
+      description: `bring sessions in from ${AGENT_STORE_LABEL}, project by project`,
+    },
+    { name: "agents", kind: "panel", panel: "always", description: "manage agent configurations" },
+    { name: "status", kind: "panel", panel: "always", description: "show session status" },
+    { name: "usage", kind: "panel", panel: "always", description: "show provider usage" },
+    { name: "stats", kind: "panel", panel: "always", description: "show provider stats" },
     {
       name: "mcp",
       kind: "panel",
+      panel: "always",
       description: "manage MCP servers",
       argumentHint: "[enable|disable [server-name]]",
     },
     {
       name: "plugins",
       kind: "panel",
+      panel: "bare",
+      panelSubcommands: PLUGIN_MUTATING_SUBCOMMANDS,
       aliases: ["plugin"],
       description: "manage plugins and marketplaces",
       argumentHint: "[install|update|uninstall|enable|disable <plugin@marketplace>|list]",
@@ -233,26 +293,31 @@ export function buildCatalog(): SlashCommand[] {
     {
       name: "tasks",
       kind: "panel",
+      panel: "always",
       description: "list and manage background tasks",
     },
     {
       name: "bashes",
       kind: "panel",
+      panel: "always",
       description: "list and manage background shells",
     },
     {
       name: "workflows",
       kind: "panel",
+      panel: "always",
       description: "list and manage background workflows",
     },
     {
       name: "remote",
       kind: "panel",
+      panel: "always",
       description: "link a phone and manage remote sessions",
     },
     {
       name: "login",
       kind: "auth",
+      panel: "always",
       description: "sign in to a provider",
       argumentHint: "[provider]",
     },
@@ -261,12 +326,6 @@ export function buildCatalog(): SlashCommand[] {
       kind: "auth",
       description: "sign out from a provider",
       argumentHint: "[provider]",
-    },
-    {
-      name: "design",
-      kind: "panel",
-      description: "manage Otherside Design sessions",
-      argumentHint: "[prompt]",
     },
   ];
   return commands.map((command) => ({

@@ -1,13 +1,13 @@
 import type { AuthCredentials, AuthStrategy } from "@/engine/contract/types.ts";
-import type { ProviderId } from "@/kernel/std/types/provider-ids.ts";
-import { loadFor } from "@/kernel/storage/credentials.ts";
+import { loadFor, type ProviderSlug } from "@/kernel/storage/credentials.ts";
 
 export interface OauthTokenLike {
   expiresAt: number;
 }
 
 export interface OauthAuthStrategySpec<TTokens extends OauthTokenLike> {
-  providerId: ProviderId;
+  /** The store key this token set is saved under; a credential-less provider has none. */
+  providerId: ProviderSlug;
   refresh(tokens: TTokens): Promise<TTokens>;
   marginMs?: number;
 }

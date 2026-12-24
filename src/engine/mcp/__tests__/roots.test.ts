@@ -1,9 +1,10 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ROOTS_METHOD, serveRoots, sessionRoots } from "@/engine/mcp/roots.ts";
 import { answerInbound, clearInboundResponders } from "@/kernel/mcp/protocol/inbound.ts";
+import { removeScratch } from "@/kernel/std/testing/remove-scratch.ts";
 
 // Owned by this file: the suite shares one process, so the config dir another
 // file set is that file's to restore.
@@ -24,7 +25,7 @@ afterEach(() => {
   clearInboundResponders();
   if (priorConfigDir === undefined) delete process.env.OTHERSIDE_CONFIG_DIR;
   else process.env.OTHERSIDE_CONFIG_DIR = priorConfigDir;
-  rmSync(base, { recursive: true, force: true });
+  removeScratch(base);
 });
 
 function grantDirectories(directories: string[]): void {

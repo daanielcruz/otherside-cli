@@ -3,7 +3,7 @@ import { mkdir, symlink, unlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, join, normalize, sep } from "node:path";
 import { projectSlug } from "@/kernel/std/fs/paths.ts";
-import { interruptIsClaimed } from "@/kernel/std/proc/interrupt-claim.ts";
+import { installProcessSignalHandlers } from "@/kernel/std/proc/process-shutdown.ts";
 
 const artifactState = {
   selectedFolder: null as string | null,
@@ -38,19 +38,11 @@ function removeSelectedArtifacts(): void {
   } catch {}
 }
 
-function exitAfterCleanup(status: number): void {
-  removeSelectedArtifacts();
-  process.exit(status);
-}
-
 function installArtifactCleanup(): void {
   if (artifactState.cleanupReady) return;
   artifactState.cleanupReady = true;
   process.on("exit", removeSelectedArtifacts);
-  process.on("SIGINT", () => {
-    if (!interruptIsClaimed()) exitAfterCleanup(130);
-  });
-  process.on("SIGTERM", () => exitAfterCleanup(143));
+  installProcessSignalHandlers();
 }
 
 function filesystemToken(value: string): string {
@@ -83,6 +75,11 @@ export function resetTaskOutputPathPins(): void {
 
 export function resolveTaskLogPath(taskId: string): string {
   return join(rememberTaskFolder(taskId), `${filesystemToken(taskId)}.log`);
+}
+
+export function knownTaskLogPath(taskId: string): string | undefined {
+  const folder = artifactState.taskHomes.get(taskId);
+  return folder ? join(folder, `${filesystemToken(taskId)}.log`) : undefined;
 }
 
 export type ShellStreamName = "stdout" | "stderr";
@@ -166,20 +163,4 @@ export function taskResultCharacterBudget(): number {
 
 export function taskResultArchiveBanner(taskId: string): string {
   return `[Truncated. Full output: ${resolveTaskLogPath(taskId)}]\n\n`;
-}
-
-export interface TaskResultForModel {
-  textForModel: string;
-  trimmedForMessage: boolean;
-}
-
-export function renderTaskResultForMessage(sourceText: string, taskId: string): TaskResultForModel {
-  const characterBudget = taskResultCharacterBudget();
-  if (sourceText.length <= characterBudget) {
-    return { textForModel: sourceText, trimmedForMessage: false };
-  }
-
-  const archiveBanner = taskResultArchiveBanner(taskId);
-  const retainedSuffix = sourceText.slice(archiveBanner.length - characterBudget);
-  return { textForModel: archiveBanner.concat(retainedSuffix), trimmedForMessage: true };
 }

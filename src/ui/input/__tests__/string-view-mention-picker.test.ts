@@ -274,3 +274,33 @@ function key(
     isPasted: false,
   };
 }
+
+describe("workspace freshness", () => {
+  test("each new mention reads the workspace again, so a moved session lists its new files", async () => {
+    let workspace = ["old/a.ts"];
+    const reads: string[][] = [];
+    const sources: MentionSources = {
+      loadFiles: async () => {
+        reads.push(workspace);
+        return fileMentionCandidates(workspace);
+      },
+      listAgents: () => [],
+    };
+    picker.unmount();
+    picker = new StringViewMentionPicker(prompt, sources);
+    picker.mount({
+      requestRender: () => {},
+      pushFocus: (target) => focus.push(target),
+      popFocus: (target) => focus.pop(target),
+      currentFocus: () => focus.current(),
+    });
+    await settleSources();
+    workspace = ["new/b.ts"];
+    setPromptText("@");
+    await settleSources();
+    expect(reads.at(-1)).toEqual(["new/b.ts"]);
+    const listed = stripAnsi(picker.render(80).join("\n"));
+    expect(listed).toContain("new/");
+    expect(listed).not.toContain("old/");
+  });
+});

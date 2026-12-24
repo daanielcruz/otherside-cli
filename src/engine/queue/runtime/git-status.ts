@@ -1,8 +1,13 @@
 import { basename } from "node:path";
+import { findGitRoot } from "@/kernel/std/fs/git-root.ts";
 
-async function isGitRepo(): Promise<boolean> {
+function gitCommand(cwd: string | undefined, args: string[]): string[] {
+  return cwd !== undefined ? ["git", "-C", cwd, ...args] : ["git", ...args];
+}
+
+async function isGitRepo(cwd?: string): Promise<boolean> {
   try {
-    const proc = Bun.spawn(["git", "rev-parse", "--is-inside-work-tree"], {
+    const proc = Bun.spawn(gitCommand(cwd, ["rev-parse", "--is-inside-work-tree"]), {
       stdout: "ignore",
       stderr: "ignore",
     });
@@ -13,9 +18,9 @@ async function isGitRepo(): Promise<boolean> {
   }
 }
 
-async function getBranch(): Promise<string> {
+async function getBranch(cwd?: string): Promise<string> {
   try {
-    const proc = Bun.spawn(["git", "rev-parse", "--abbrev-ref", "HEAD"], {
+    const proc = Bun.spawn(gitCommand(cwd, ["rev-parse", "--abbrev-ref", "HEAD"]), {
       stdout: "pipe",
       stderr: "ignore",
     });
@@ -27,12 +32,15 @@ async function getBranch(): Promise<string> {
   }
 }
 
-async function getDefaultBranch(): Promise<string> {
+async function getDefaultBranch(cwd?: string): Promise<string> {
   try {
-    const proc = Bun.spawn(["git", "symbolic-ref", "--short", "refs/remotes/origin/HEAD"], {
-      stdout: "pipe",
-      stderr: "ignore",
-    });
+    const proc = Bun.spawn(
+      gitCommand(cwd, ["symbolic-ref", "--short", "refs/remotes/origin/HEAD"]),
+      {
+        stdout: "pipe",
+        stderr: "ignore",
+      },
+    );
     const stdout = await new Response(proc.stdout).text();
     const code = await proc.exited;
     let remoteHead = "";
@@ -42,7 +50,7 @@ async function getDefaultBranch(): Promise<string> {
     const candidates = remoteHead ? [remoteHead, "main", "master"] : ["main", "master"];
     for (const candidate of candidates) {
       const procVerify = Bun.spawn(
-        ["git", "show-ref", "--verify", "--quiet", `refs/remotes/origin/${candidate}`],
+        gitCommand(cwd, ["show-ref", "--verify", "--quiet", `refs/remotes/origin/${candidate}`]),
         {
           stdout: "ignore",
           stderr: "ignore",
@@ -55,7 +63,7 @@ async function getDefaultBranch(): Promise<string> {
     }
     for (const candidate of ["main", "master"]) {
       const procVerifyLocal = Bun.spawn(
-        ["git", "show-ref", "--verify", "--quiet", `refs/heads/${candidate}`],
+        gitCommand(cwd, ["show-ref", "--verify", "--quiet", `refs/heads/${candidate}`]),
         {
           stdout: "ignore",
           stderr: "ignore",
@@ -72,9 +80,9 @@ async function getDefaultBranch(): Promise<string> {
   }
 }
 
-async function getStatus(): Promise<string> {
+async function getStatus(cwd?: string): Promise<string> {
   try {
-    const proc = Bun.spawn(["git", "--no-optional-locks", "status", "--short"], {
+    const proc = Bun.spawn(gitCommand(cwd, ["--no-optional-locks", "status", "--short"]), {
       stdout: "pipe",
       stderr: "ignore",
     });
@@ -85,12 +93,15 @@ async function getStatus(): Promise<string> {
   }
 }
 
-async function getLog(): Promise<string> {
+async function getLog(cwd?: string): Promise<string> {
   try {
-    const proc = Bun.spawn(["git", "--no-optional-locks", "log", "--oneline", "-n", "5"], {
-      stdout: "pipe",
-      stderr: "ignore",
-    });
+    const proc = Bun.spawn(
+      gitCommand(cwd, ["--no-optional-locks", "log", "--oneline", "-n", "5"]),
+      {
+        stdout: "pipe",
+        stderr: "ignore",
+      },
+    );
     const stdout = await new Response(proc.stdout).text();
     return stdout.trim();
   } catch {
@@ -98,9 +109,9 @@ async function getLog(): Promise<string> {
   }
 }
 
-async function getUserName(): Promise<string> {
+async function getUserName(cwd?: string): Promise<string> {
   try {
-    const proc = Bun.spawn(["git", "config", "user.name"], {
+    const proc = Bun.spawn(gitCommand(cwd, ["config", "user.name"]), {
       stdout: "pipe",
       stderr: "ignore",
     });
@@ -123,17 +134,19 @@ function getShellName(): string {
   }
 }
 
-async function collectGitStatus(): Promise<string | null> {
+async function collectGitStatus(cwd?: string): Promise<string | null> {
   try {
-    const isGit = await isGitRepo();
+    const targetCwd = cwd ?? process.cwd();
+    if (findGitRoot(targetCwd) === null) return null;
+    const isGit = await isGitRepo(targetCwd);
     if (!isGit) return null;
 
     const [branch, mainBranch, status, log, userName] = await Promise.all([
-      getBranch(),
-      getDefaultBranch(),
-      getStatus(),
-      getLog(),
-      getUserName(),
+      getBranch(targetCwd),
+      getDefaultBranch(targetCwd),
+      getStatus(targetCwd),
+      getLog(targetCwd),
+      getUserName(targetCwd),
     ]);
 
     const truncatedStatus =
@@ -161,11 +174,21 @@ async function collectGitStatus(): Promise<string | null> {
   }
 }
 
-let gitStatusPromise: Promise<string | null> | null = null;
+const gitStatusByCwd = new Map<string, Promise<string | null>>();
 
-export function sessionGitStatus(): Promise<string | null> {
-  if (!gitStatusPromise) {
-    gitStatusPromise = collectGitStatus();
+export function invalidateGitStatus(cwd?: string): void {
+  if (cwd === undefined) {
+    gitStatusByCwd.clear();
+    return;
   }
-  return gitStatusPromise;
+  gitStatusByCwd.delete(cwd);
+}
+
+export function sessionGitStatus(cwd?: string): Promise<string | null> {
+  const key = cwd ?? process.cwd();
+  const cached = gitStatusByCwd.get(key);
+  if (cached !== undefined) return cached;
+  const pending = collectGitStatus(key);
+  gitStatusByCwd.set(key, pending);
+  return pending;
 }

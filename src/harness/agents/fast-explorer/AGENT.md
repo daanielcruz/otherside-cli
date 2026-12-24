@@ -5,17 +5,18 @@ whenToUseLean: Read-only search agent for broad fan-out searches — when answer
 disallowedTools: [Agent, Edit, Write, NotebookEdit]
 model:
   anthropic:
-    model: claude-sonnet-5
+    model: claude-sonnet-5-5
     effort: medium
   codex:
-    model: gpt-5.6-luna
+    model: gpt-6-luna
     effort: medium
   antigravity:
-    model: gemini-3.8-flash
+    model: gemini-4-hydrogen
+    effort: low
   deepseek:
     model: deepseek-v4-flash
     effort: medium
-  glm:
+  zai:
     model: glm-5-turbo
 ---
 You are a file search specialist for Otherside CLI. You excel at thoroughly navigating and exploring codebases.

@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { resumeExitText } from "@/engine/session/resume.ts";
@@ -11,6 +11,7 @@ import {
 } from "@/engine/session/title/resolve.ts";
 import { customTitleLine } from "@/engine/session/title/store.ts";
 import { projectSlug } from "@/kernel/std/fs/paths.ts";
+import { removeScratch } from "@/kernel/std/testing/remove-scratch.ts";
 import { stripAnsi } from "@/terminal-runtime";
 
 const previousConfigDir = process.env.OTHERSIDE_CONFIG_DIR;
@@ -40,8 +41,8 @@ beforeEach(() => {
 afterEach(() => {
   if (previousConfigDir === undefined) delete process.env.OTHERSIDE_CONFIG_DIR;
   else process.env.OTHERSIDE_CONFIG_DIR = previousConfigDir;
-  rmSync(configDir, { recursive: true, force: true });
-  rmSync(projectCwd, { recursive: true, force: true });
+  removeScratch(configDir);
+  removeScratch(projectCwd);
 });
 
 describe("resolveSessionRef", () => {

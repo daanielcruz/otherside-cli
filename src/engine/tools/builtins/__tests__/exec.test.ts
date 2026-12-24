@@ -1,18 +1,43 @@
 import { afterEach, describe, expect, it } from "bun:test";
-import { cleanupCwdFile, newCwdFilePath } from "../cwd.ts";
+import { existsSync, readFileSync } from "node:fs";
+import { join } from "node:path";
+import { pathFromShell } from "@/kernel/std/fs/shell-path.ts";
+import { cleanupCwdFile } from "../cwd.ts";
 import { prepareExecCommand, shellSpawnEnvironment } from "../exec.ts";
 import { runForeground } from "../foreground.ts";
 
-async function run(command: string): Promise<{ exitCode: number; stdout: string; stderr: string }> {
-  const cwdFile = newCwdFilePath();
-  const { execCommand, login } = await prepareExecCommand({
+async function run(
+  command: string,
+): Promise<{ exitCode: number; stdout: string; stderr: string; cwd: string | null }> {
+  const {
+    execCommand,
+    login,
+    cwdFilePath: cwdFile,
+  } = await prepareExecCommand({
     command,
     dangerouslyDisableSandbox: true,
-    cwdFilePath: cwdFile,
+    trackCwd: true,
+    projectDir: process.cwd(),
   });
-  const res = await runForeground(execCommand, 10_000, process.cwd(), undefined, undefined, login);
-  cleanupCwdFile(cwdFile);
-  return { exitCode: res.exitCode, stdout: res.stdout, stderr: res.stderr };
+  if (cwdFile === null) throw new Error("Expected a tracked working directory");
+  try {
+    const res = await runForeground(
+      execCommand,
+      10_000,
+      process.cwd(),
+      undefined,
+      undefined,
+      login,
+    );
+    return {
+      exitCode: res.exitCode,
+      stdout: res.stdout,
+      stderr: res.stderr,
+      cwd: existsSync(cwdFile) ? pathFromShell(readFileSync(cwdFile, "utf8").trim()) : null,
+    };
+  } finally {
+    cleanupCwdFile(cwdFile);
+  }
 }
 
 describe("shell subprocess environment", () => {
@@ -58,8 +83,29 @@ describe("prepareExecCommand wrapping", () => {
     expect(stderr).toBe("");
   });
 
-  it("still captures the working directory after the command", async () => {
-    expect((await run("cd /tmp && pwd")).stdout.trim()).toBe("/tmp");
+  it("captures the working directory after a successful command", async () => {
+    expect(await run("cd src && pwd -P")).toMatchObject({
+      exitCode: 0,
+      cwd: join(process.cwd(), "src"),
+    });
+  });
+
+  it.each([
+    "cd src && false",
+    "cd src; false",
+  ])("does not publish a cwd after a failure: %s", async (command) => {
+    expect(await run(command)).toMatchObject({ exitCode: 1, cwd: null });
+  });
+
+  it("uses the final command status rather than any earlier failure", async () => {
+    expect(await run("cd src && false; true")).toMatchObject({
+      exitCode: 0,
+      cwd: join(process.cwd(), "src"),
+    });
+  });
+
+  it("an explicit exit skips the cwd probe even when successful", async () => {
+    expect(await run("cd src && exit 0")).toMatchObject({ exitCode: 0, cwd: null });
   });
 });
 

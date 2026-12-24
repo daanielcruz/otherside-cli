@@ -1,5 +1,9 @@
 import { recordPayloadDiagnostic } from "@/devtools/payload.ts";
+import { noteRequestSigner } from "@/engine/accounts/quota-account.ts";
+import { resolveSessionSignIn } from "@/engine/accounts/session-sign-in.ts";
 import { currentTokens, forceRefreshTokens } from "@/engine/providers/codex/auth.ts";
+import { codexSignInApiKey } from "@/engine/providers/codex/lane.ts";
+import { streamPlatform } from "@/engine/providers/codex/platform/transport.ts";
 import { streamHttp } from "@/engine/providers/codex/transport/http.ts";
 import {
   forceHttpFallback,
@@ -33,6 +37,10 @@ function isWsStreamLevelError(err: unknown): boolean {
   return false;
 }
 
+/**
+ * One Codex request on the lane its sign-in takes: a Platform key goes to the
+ * public Responses API, ChatGPT tokens to the Codex backend.
+ */
 export async function* stream(
   ctx: RequestContext,
   body: unknown,
@@ -43,11 +51,18 @@ export async function* stream(
     toolName: ctx.subagentLabel ? "codex-subagent" : "codex-main",
     toolUseId: ctx.responseRequestId ?? ctx.agentId ?? ctx.turnId ?? ctx.sessionId,
   });
+  const signIn = resolveSessionSignIn(ctx, "codex");
+  const apiKey = codexSignInApiKey(signIn);
+  if (apiKey) {
+    noteRequestSigner(ctx, "codex", signIn);
+    yield* streamPlatform({ credential: apiKey, signIn, body, signal });
+    return;
+  }
   if (getTransport(ctx.sessionId) === "http") {
     yield* streamHttp(transportContext, body);
     return;
   }
-  const initialTokens = await currentTokens().catch(() => null);
+  const initialTokens = await currentTokens(signIn).catch(() => null);
   const initialTokenStr = initialTokens?.accessToken ?? "";
   let hasAttemptedWsHandshakeRecovery = false;
 
@@ -63,9 +78,11 @@ export async function* stream(
         hasAttemptedWsHandshakeRecovery = true;
         // Reload first — another flow may have already refreshed; only hit the
         // OAuth endpoint when the stored token is the one the server rejected.
-        let newTokens = await currentTokens().catch(() => null);
+        let newTokens = await currentTokens(signIn).catch(() => null);
         if (!newTokens || newTokens.accessToken === initialTokenStr) {
-          newTokens = await forceRefreshTokens(initialTokens ?? undefined).catch(() => null);
+          newTokens = await forceRefreshTokens(initialTokens ?? undefined, signIn).catch(
+            () => null,
+          );
         }
         if (newTokens && newTokens.accessToken !== initialTokenStr) {
           try {

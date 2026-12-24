@@ -1,6 +1,7 @@
 import type { SkillListingEntry } from "@/harness/reminders/reminders.ts";
 import type { OutputStyleRecord } from "@/harness/routines/output-styles/built-in.ts";
 import type { CacheControl } from "@/kernel/std/types/message.ts";
+import type { ListedProvider } from "@/kernel/std/types/model-listing.ts";
 import type { RequestContext } from "@/kernel/std/types/request.ts";
 
 // The harness declares the config shape it needs (DIP) — the only fields any
@@ -13,9 +14,12 @@ export interface HarnessConfig {
 }
 
 export interface InjectionQueue {
+  /** Hands every queued entry to the request being built. */
   drain(): string[];
   peek(): readonly string[];
   push(s: string): void;
+  /** Drops every queued entry unsent. */
+  clear(): void;
 }
 
 export interface AgentRowData {
@@ -25,15 +29,21 @@ export interface AgentRowData {
   toolsLabel: string;
 }
 
-export interface AvailableModelsRow {
-  provider: string;
-  models: readonly { id: string; display: string }[];
-}
-
-export interface McpInstructionBlock {
-  server: string;
-  text: string;
-}
+/** System prompt sections that only some models receive. */
+export type ModelPromptSection =
+  | "turn-updates"
+  | "fable-5-2-identity"
+  | "mythos-class-5-2-training"
+  | "release-5-6-training"
+  | "original-games"
+  | "original-works"
+  | "people-in-images"
+  | "legitimate-requests"
+  | "delivering-work"
+  | "writing-for-the-user"
+  | "autonomy"
+  | "finishing-work"
+  | "memory-notes";
 
 // Every runtime fact the engine resolves before composing the harness.
 // This is the ONLY declaration of these fields: LayerContext derives by
@@ -43,29 +53,30 @@ export interface ResolvedHarnessFacts {
   config: HarnessConfig;
   /** Resolved active output style; null for default and unknown names. */
   outputStyle: OutputStyleRecord | null;
-  deferredToolExclusions: ReadonlySet<string>;
-  emitDeferredReminder: boolean;
   emitAgentListing: boolean;
   injections: InjectionQueue;
+  /** The lean prompt asks to confirm before an action that is hard to reverse. */
+  confirmsRiskyActions: boolean;
   /** Reminders leave the user turn as system messages (all Anthropic models). */
   promoteMidSystem: boolean;
-  /** Promoted reminders drop their wrapper; also latches the mid-system wording. */
+  /** Promoted reminders drop their wrapper. */
   supportsMidSystem: boolean;
+  /** The harness tells the model about mid-conversation system turns, not reminder tags. */
+  midSystemWording: boolean;
   lean: boolean;
   modelFamily: "fable" | "sonnet" | "haiku" | "other";
-  availableModels: readonly AvailableModelsRow[];
+  modelSections: readonly ModelPromptSection[];
+  availableModels: readonly ListedProvider[];
   knowledgeCutoff: string | null;
   agentRows: readonly AgentRowData[];
-  deferredToolNames: readonly string[];
-  deferredMcpToolNames: readonly string[];
   memorySection: string | null;
   projectMemorySection: string | null;
-  mcpInstructionBlocks: readonly McpInstructionBlock[];
   skillListing: readonly SkillListingEntry[];
   modelDisplayName?: string;
-  nestedMemory?: { path: string; content: string }[];
   currentDate?: string;
   gitStatus?: string;
+  /** The scratchpad the conversation opened with; absent, the session's own is named. */
+  scratchpad?: string;
 }
 
 export type LayerContext = RequestContext & ResolvedHarnessFacts;

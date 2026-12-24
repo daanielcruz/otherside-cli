@@ -1,25 +1,28 @@
-import { spawn, spawnSync } from "node:child_process";
+import { spawnSync } from "node:child_process";
+import { sharedAudioProcess } from "@/engine/voice/audio-process/index.ts";
+import { embeddedAudioProcess } from "@/engine/voice/audio-process/launch.ts";
+import type { AudioProcess } from "@/engine/voice/audio-process/supervisor.ts";
+import { stopProcessGroup } from "@/kernel/std/proc/process-groups/index.ts";
+import { spawnOwnedProcess } from "@/kernel/std/proc/process-groups/spawn.ts";
 import { Pcm16Resampler } from "./pcm.ts";
 
-interface NativeCapture {
-  startCapture(
-    onData: (error: Error | null, data: Buffer) => void,
-    onError: (error: Error | null, message: string) => void,
-  ): { sampleRate: number; channels: number };
-  stopCapture(): void;
+export interface AudioCaptureOptions {
+  /** Device id from `listConversationDevices`; omitted means the system default. */
+  deviceId?: string;
 }
 
 export interface AudioCapture {
   stop(): void;
 }
 
-function nativeAddon(): NativeCapture | null {
-  try {
-    return require("./native/audio-capture.node") as NativeCapture;
-  } catch {
-    return null;
-  }
+/** Where dictation's microphone is opened: the audio process, or null in a build without it. */
+export interface CaptureSource {
+  audioProcess(): Promise<AudioProcess | null>;
 }
+
+const BUILT_CAPTURE_SOURCE: CaptureSource = {
+  audioProcess: async () => ((await embeddedAudioProcess()) === null ? null : sharedAudioProcess()),
+};
 
 function hasCommand(command: string): boolean {
   return spawnSync(command, ["--version"], { stdio: "ignore", timeout: 2_000 }).error === undefined;
@@ -84,83 +87,140 @@ function recorder(targetRate: number): { command: string; args: string[] } | nul
   return null;
 }
 
+function savedMicrophoneError(error: unknown): Error {
+  const detail = error instanceof Error ? error.message : String(error);
+  const trimmed = detail.replace(/\.$/, "");
+  return new Error(`The Microphone chosen in /config could not be opened: ${trimmed}.`);
+}
+
 function startSubprocessCapture(
   targetRate: number,
   onData: (chunk: Buffer) => void,
   onLevel: (level: number) => void,
   onError: (message: string) => void,
+  deviceId?: string,
 ): AudioCapture {
+  if (deviceId) {
+    throw new Error(
+      "The Microphone chosen in /config needs the audio process; choose System default in /config to use the fallback recorder.",
+    );
+  }
   const selected = recorder(targetRate);
   if (!selected) {
     throw new Error(
       process.platform === "win32"
         ? "native microphone capture is unavailable"
-        : "microphone capture requires the native addon or SoX/arecord/PipeWire",
+        : "microphone capture requires the audio process or SoX/arecord/PipeWire",
     );
   }
-  const child = spawn(selected.command, selected.args, {
-    stdio: ["ignore", "pipe", "pipe"],
-  });
-  child.stdout.on("data", (value: Buffer) => {
-    const chunk = Buffer.from(value);
-    onLevel(levelOfPcm16(chunk));
-    onData(chunk);
-  });
+  // An owned group: a crashed or killed CLI never leaves the microphone recording.
+  const child = spawnOwnedProcess(
+    [selected.command, ...selected.args],
+    { stdin: "ignore", stdout: "pipe", stderr: "pipe" },
+    { kind: "service" },
+  );
+  let stopped = false;
   let stderr = "";
-  child.stderr.on("data", (value: Buffer) => {
-    if (stderr.length < 500) stderr += value.toString();
-  });
-  child.on("error", (error) => onError(error.message));
-  child.on("close", (code) => {
-    if (code && code !== 143) onError(stderr.trim() || `microphone recorder exited with ${code}`);
+  void (async () => {
+    for await (const value of child.stdout) {
+      const chunk = Buffer.from(value);
+      onLevel(levelOfPcm16(chunk));
+      onData(chunk);
+    }
+  })().catch((error: unknown) => onError(error instanceof Error ? error.message : String(error)));
+  void (async () => {
+    for await (const value of child.stderr) {
+      if (stderr.length < 500) stderr += new TextDecoder().decode(value);
+    }
+  })().catch(() => {});
+  void child.exited.then((code) => {
+    if (!stopped && code !== 0) onError(stderr.trim() || `microphone recorder exited with ${code}`);
   });
   return {
     stop() {
-      if (!child.killed) child.kill("SIGTERM");
+      if (stopped) return;
+      stopped = true;
+      void stopProcessGroup(child.pid);
     },
   };
 }
 
-export function startAudioCapture(
+function sampleRateOf(value: unknown): number {
+  if (typeof value === "object" && value !== null) {
+    const rate = (value as Record<string, unknown>).sampleRate;
+    if (typeof rate === "number" && rate > 0) return rate;
+  }
+  throw new Error("the audio process answered the capture with something unreadable");
+}
+
+/**
+ * Dictation from the microphone in the audio process, resampled here to `targetRate` PCM16. The
+ * process opening the device never holds up the cli: a hung one fails the start or, once
+ * started, reports the capture lost through `onError`.
+ */
+async function startProcessCapture(
+  audio: AudioProcess,
+  targetRate: number,
+  callbacks: {
+    onData(chunk: Buffer): void;
+    onLevel(level: number): void;
+    onError(message: string): void;
+  },
+  deviceId: string | undefined,
+): Promise<AudioCapture> {
+  let resampler: Pcm16Resampler | null = null;
+  let stopped = false;
+  const session = audio.open({
+    capture: (samples) => {
+      const encoded = resampler?.push(samples);
+      if (!encoded || stopped) return;
+      callbacks.onLevel(encoded.level);
+      if (encoded.pcm.length > 0) callbacks.onData(encoded.pcm);
+    },
+    event: (event) => {
+      if (!stopped && event.event !== "fallback") callbacks.onError(event.message);
+    },
+    lost: (message) => {
+      if (stopped) return;
+      stopped = true;
+      callbacks.onError(`The microphone stopped: ${message}.`);
+    },
+  });
+  const stop = (): void => {
+    if (stopped) return;
+    stopped = true;
+    session.release();
+    // A stop the process cannot answer ends the process, which releases the microphone too.
+    audio.request("stopCapture", { session: session.id }).catch(() => {});
+  };
+  try {
+    const started = await audio.request("startCapture", {
+      session: session.id,
+      ...(deviceId ? { device: deviceId } : {}),
+    });
+    resampler = new Pcm16Resampler(sampleRateOf(started), targetRate);
+  } catch (error) {
+    stop();
+    if (deviceId) throw savedMicrophoneError(error);
+    throw error;
+  }
+  return { stop };
+}
+
+/**
+ * Starts dictation capture at `targetRate` from the saved microphone, or the system default.
+ * Resolves once the microphone records; rejects when it will not open.
+ */
+export async function startAudioCapture(
   targetRate: number,
   onData: (chunk: Buffer) => void,
   onLevel: (level: number) => void,
   onError: (message: string) => void,
-): AudioCapture {
-  const addon = nativeAddon();
-  if (!addon) return startSubprocessCapture(targetRate, onData, onLevel, onError);
-  let resampler: Pcm16Resampler | null = null;
-  const info = addon.startCapture(
-    (error, data) => {
-      if (error) {
-        onError(error.message);
-        return;
-      }
-      const aligned =
-        data.byteOffset % Float32Array.BYTES_PER_ELEMENT === 0
-          ? { buffer: data.buffer, byteOffset: data.byteOffset }
-          : { buffer: Uint8Array.from(data).buffer, byteOffset: 0 };
-      const floats = new Float32Array(
-        aligned.buffer,
-        aligned.byteOffset,
-        Math.floor(data.byteLength / Float32Array.BYTES_PER_ELEMENT),
-      );
-      const encoded = resampler?.push(floats);
-      if (!encoded) return;
-      onLevel(encoded.level);
-      if (encoded.pcm.length > 0) onData(encoded.pcm);
-    },
-    (error, message) => onError(error?.message || message),
-  );
-  try {
-    resampler = new Pcm16Resampler(info.sampleRate, targetRate);
-  } catch (error) {
-    addon.stopCapture();
-    throw error;
-  }
-  return {
-    stop() {
-      addon.stopCapture();
-    },
-  };
+  options?: AudioCaptureOptions,
+  source: CaptureSource = BUILT_CAPTURE_SOURCE,
+): Promise<AudioCapture> {
+  const deviceId = options?.deviceId || undefined;
+  const audio = await source.audioProcess();
+  if (!audio) return startSubprocessCapture(targetRate, onData, onLevel, onError, deviceId);
+  return startProcessCapture(audio, targetRate, { onData, onLevel, onError }, deviceId);
 }

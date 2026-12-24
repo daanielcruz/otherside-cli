@@ -3,6 +3,8 @@ import type { ContentBlock, Message } from "@/kernel/std/types/message.ts";
 export const FORK_BOILERPLATE_TAG = "fork-boilerplate";
 export const FORK_DIRECTIVE_PREFIX = "Your directive: ";
 export const FORK_PLACEHOLDER_RESULT = "Fork started — processing in background";
+/** A skill's call may be awaited or in the background: its placeholder says neither. */
+export const SKILL_FORK_PLACEHOLDER_RESULT = "Skill started in a separate agent";
 
 export function buildChildMessage(directive: string): string {
   return `<${FORK_BOILERPLATE_TAG}>
@@ -26,6 +28,11 @@ export function buildWorktreeNotice(parentCwd: string, worktreeCwd: string): str
   return `You've inherited the conversation context above from a parent agent working in ${parentCwd}. You are operating in an isolated git worktree at ${worktreeCwd} — same repository, same relative file structure, separate working copy. Paths in the inherited context refer to the parent's working directory; translate them to your worktree root. Re-read files before editing if the parent may have modified them since they appear in the context. Your changes stay in this worktree and will not affect the parent's files.`;
 }
 
+/** Whether there is a conversation to carry: at least one turn the user took. */
+export function hasConversationTurn(messages: readonly Message[]): boolean {
+  return messages.some((message) => message.role === "user");
+}
+
 interface ToolUseRef {
   id: string;
 }
@@ -41,22 +48,26 @@ function collectToolUseIds(assistant: Message): ToolUseRef[] {
   return refs;
 }
 
-export function danglingToolResultPlaceholders(parentMessages: readonly Message[]): ContentBlock[] {
+export function danglingToolResultPlaceholders(
+  parentMessages: readonly Message[],
+  placeholder = FORK_PLACEHOLDER_RESULT,
+): ContentBlock[] {
   const last = parentMessages.at(-1);
   if (!last || last.role !== "assistant") return [];
   return collectToolUseIds(last).map((tu) => ({
     type: "tool_result",
     tool_use_id: tu.id,
-    content: FORK_PLACEHOLDER_RESULT,
+    content: placeholder,
   }));
 }
 
 export function assembleForkMessages(
   directive: string,
   parentMessages: readonly Message[],
+  placeholder = FORK_PLACEHOLDER_RESULT,
 ): Message[] {
   const childText = buildChildMessage(directive);
-  const placeholderResults = danglingToolResultPlaceholders(parentMessages);
+  const placeholderResults = danglingToolResultPlaceholders(parentMessages, placeholder);
   return [
     ...parentMessages,
     {

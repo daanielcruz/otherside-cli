@@ -1,8 +1,12 @@
 import { describe, expect, it } from "bun:test";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, parse, resolve } from "node:path";
 import { type AgentContext, withSpawnedAgentScope } from "@/engine/agents/agent-context.ts";
+import * as tasks from "@/engine/background/tasks/background.ts";
+import { localWindowTurn } from "@/engine/computer-use/access.ts";
+import { manageWindow } from "@/engine/computer-use/mission.ts";
+import { disableComputerUse, enableComputerUse } from "@/engine/computer-use/session.ts";
 import {
   replaceSnapshot as replaceSkillSnapshot,
   type Skill,
@@ -15,6 +19,7 @@ import * as toolRegistry from "@/engine/tools/registry.ts";
 import {
   answer as answerPermission,
   clear as clearPermissionQueue,
+  mountPermissionPrompt,
   notifyPermissionContextChanged,
   type PendingPermission,
   PermissionResults,
@@ -35,9 +40,11 @@ import {
   type PermissionRule,
   serializeRuleValue,
 } from "@/kernel/permissions/types.ts";
-import { setRuntimeKind } from "@/kernel/std/proc/runtime-mode.ts";
+import { getRuntimeKind, setRuntimeKind } from "@/kernel/std/proc/runtime-mode.ts";
+import { getTrackedCwd, setTrackedCwd } from "@/kernel/std/state/cwd-state.ts";
+import { removeScratch } from "@/kernel/std/testing/remove-scratch.ts";
 import type { ToolCall } from "@/kernel/std/types/message.ts";
-import type { PermissionMode } from "@/kernel/std/types/permission-mode.ts";
+import { PERMISSION_MODES, type PermissionMode } from "@/kernel/std/types/permission-mode.ts";
 import type { RequestContext, ScopedToolHandler } from "@/kernel/std/types/request.ts";
 import { autoMemDir } from "@/kernel/storage/memory/entrypoint.ts";
 import {
@@ -46,6 +53,7 @@ import {
   isWorkspaceRead,
   type PermissionResolutionDeps,
   resolvePermission,
+  runsWithoutPrompt,
 } from "../permission-resolution.ts";
 import {
   AGENT_TOOL_REJECTED_RESULT,
@@ -59,6 +67,7 @@ const USER_REJECTED: PermissionDecision = {
   kind: "deny",
   message: USER_REJECTED_TOOL_RESULT,
   stopsTurn: true,
+  declinedByUser: true,
 };
 /** What an agent's prompt the user turned down without directions resolves to. */
 const AGENT_REJECTED: PermissionDecision = { kind: "deny", message: AGENT_TOOL_REJECTED_RESULT };
@@ -154,7 +163,7 @@ async function withPermissionFixture<T>(run: (cwd: string) => Promise<T>): Promi
     if (previousConfigDir === undefined) delete process.env.OTHERSIDE_CONFIG_DIR;
     else process.env.OTHERSIDE_CONFIG_DIR = previousConfigDir;
     clearPermissionQueue();
-    rmSync(root, { recursive: true, force: true });
+    removeScratch(root);
   }
 }
 
@@ -199,6 +208,333 @@ function forkContext(): AgentContext {
     subagentName: "worker",
   };
 }
+
+describe.skipIf(process.platform !== "darwin")("ComputerUse local approval", () => {
+  const name = "ComputerUse";
+  const sessionRule = name;
+  const request = {
+    action: "run",
+    goal: "Open the post, select it and delete it",
+  };
+  const call = () => ({ id: crypto.randomUUID(), name, input: { ...request } });
+
+  function withTerminal(
+    run: (
+      deps: PermissionResolutionDeps,
+      terminal: ReturnType<typeof mountPermissionPrompt>,
+    ) => Promise<void>,
+    mode: PermissionMode = "default",
+  ) {
+    return withPermissionFixture(async (cwd) => {
+      const deps = resolutionDeps(cwd, mode);
+      const previous = getRuntimeKind();
+      setRuntimeKind("interactive");
+      const terminal = mountPermissionPrompt(() => {});
+      enableComputerUse(deps.agentDeps.session.id);
+      try {
+        await run(deps, terminal);
+      } finally {
+        terminal.unmount();
+        disableComputerUse(deps.agentDeps.session.id);
+        setRuntimeKind(previous);
+      }
+    });
+  }
+
+  it.each([
+    "stop",
+    "TaskStop",
+    "off",
+    "unmount",
+    "steer",
+  ])("%s invalidates a late provider decision without waiting for it", async (action) => {
+    await withTerminal(async (deps, terminal) => {
+      const { id: sessionId, cwd } = deps.agentDeps.session;
+      const ctx: RequestContext = {
+        sessionId,
+        cwd,
+        provider: "codex",
+        model: "fixture",
+        permissionMode: "default",
+        effort: null,
+      };
+      const data = call();
+      const started = Promise.withResolvers<void>();
+      const late = Promise.withResolvers<string>();
+      const done = Promise.withResolvers<tasks.BackgroundTask>();
+      let decisions = 0;
+      let dispatched = 0;
+      let captures = 0;
+      let notifications = 0;
+      const unsubscribe = tasks.subscribeCompletion((task) => {
+        if (task.parentToolCallId === data.id) {
+          notifications++;
+          done.resolve(task);
+        }
+      });
+      const env: NonNullable<Parameters<typeof manageWindow>[2]> = {
+        async routes() {
+          return {
+            mode: "background",
+            executor: { route: { provider: "codex", model: "fixture" }, validate() {} },
+            decider: undefined,
+          };
+        },
+        async native(command) {
+          if (command.action === "status" || command.action === "begin") return { acted: true };
+          if (command.action !== "observe") {
+            dispatched++;
+            return { acted: true };
+          }
+          captures++;
+          return {
+            display: 5,
+            app: { name: "Editor" },
+            frame: "a".repeat(64),
+            width: 26,
+            height: 25,
+            jpeg: "private-image",
+            elements: "1 AXButton [0,0,20,20] Open post",
+          };
+        },
+        async request({ messages }) {
+          if (++decisions === 1) {
+            started.resolve();
+            return late.promise;
+          }
+          expect(JSON.stringify(messages)).toContain("Open a different result");
+          return `done "Corrected"`;
+        },
+      };
+      try {
+        await localWindowTurn.run({ sessionId, record() {} }, async () => {
+          async function run(candidate: ToolCall) {
+            expect(await resolvePermission(deps, candidate)).toBe("allow");
+            return manageWindow(candidate, ctx, env);
+          }
+          // Starting a task asks nothing: only a rule or a hook makes the run ask.
+          const receipt = await run(data);
+          expect(peekPermission()).toBeNull();
+          await started.promise;
+          const task = tasks.listRunning().find((t) => t.parentToolCallId === data.id);
+          if (!task) throw new Error("Task missing");
+          const taskId = task.id;
+          expect(receipt.content).toContain(taskId);
+          expect((await run({ ...data })).content).toContain(taskId);
+          expect((await run(call())).content).toContain("busy");
+          const control = (action: string) => ({
+            id: crypto.randomUUID(),
+            name,
+            input: {
+              action,
+              taskId,
+              ...(action === "steer" && { instruction: "Open a different result" }),
+            },
+          });
+          const status = await run(control("status"));
+          expect(JSON.parse(String(status.content))).toMatchObject({
+            phase: "planning",
+            checked: 0,
+            approved: 0,
+            blocked: 0,
+            declined: 0,
+          });
+          expect(captures).toBe(1);
+          if (action === "off") disableComputerUse(sessionId);
+          else if (action === "unmount") terminal.unmount();
+          else if (action === "TaskStop") {
+            const { TaskStop } = await import("@/engine/tools/builtins/task/task-control.ts");
+            const stopped = await TaskStop.run(
+              { id: "stop", name: "TaskStop", input: { task_id: taskId } },
+              ctx,
+            );
+            expect(stopped.is_error).toBeUndefined();
+          } else await run(control(action));
+          const terminalTask = await done.promise;
+          late.resolve("move 1 1\n");
+          await Promise.resolve();
+          expect(terminalTask.status).toBe(action === "steer" ? "completed" : "killed");
+          expect(decisions).toBe(action === "steer" ? 2 : 1);
+          expect(notifications).toBe(1);
+          expect(dispatched).toBe(0);
+          tasks.removeTask(task.id);
+        });
+      } finally {
+        unsubscribe();
+        late.resolve("");
+      }
+    });
+  });
+
+  for (const mode of PERMISSION_MODES) {
+    it(`${mode} refuses nonlocal, unbound, unauthorized and post-hook invalid inputs`, async () => {
+      await withTerminal(async (deps, terminal) => {
+        const { id: sessionId, cwd } = deps.agentDeps.session;
+        deps.sessionAllowedToolPatterns.add(sessionRule);
+        expect(await resolvePermission(deps, call())).toBe("deny");
+        await localWindowTurn.run({ sessionId, record() {} }, async () => {
+          for (const kind of ["print", "piped", "acp", null] as const) {
+            setRuntimeKind(kind);
+            expect(await resolvePermission(deps, call())).toBe("deny");
+          }
+          setRuntimeKind("interactive");
+          expect(
+            await withSpawnedAgentScope(forkContext(), () => resolvePermission(deps, call())),
+          ).toBe("deny");
+          for (const extra of [
+            { goal: "password" },
+            { action: "click" },
+            { approved: true },
+            { pid: 1 },
+          ]) {
+            expect(
+              await resolvePermission(deps, { ...call(), input: { ...request, ...extra } }),
+            ).toMatchObject({
+              kind: "deny",
+              message: expect.stringContaining("No approval was requested"),
+            });
+          }
+          const invalid = await resolvePermission(deps, {
+            ...call(),
+            input: { ...request, constraints: ["Stay local", "password: fixture-only"] },
+          });
+          expect(invalid).toEqual({
+            kind: "deny",
+            message: expect.stringContaining("constraints (item 2)"),
+          });
+          expect(JSON.stringify(invalid)).not.toContain("fixture-only");
+          expect(
+            await resolvePermission(deps, {
+              ...call(),
+              input: { ...request, constraints: ["Never copy credentials."] },
+            }),
+          ).toBe("allow");
+          expect(await runsWithoutPrompt(deps, call())).toBeFalse();
+          await saveRules(
+            [{ source: "localSettings", ruleBehavior: "deny", ruleValue: { toolName: name } }],
+            cwd,
+          );
+          expect(await resolvePermission(deps, call())).toBe("deny");
+          await saveRules([], cwd);
+          disableComputerUse(sessionId);
+          expect(await resolvePermission(deps, call())).toBe("deny");
+          enableComputerUse(sessionId);
+          terminal.unmount();
+          expect(await resolvePermission(deps, call())).toBe("deny");
+        });
+      }, mode);
+    });
+
+    it(`${mode} binds consent and reviews only the final deletion despite an app allow`, async () => {
+      await withTerminal(async (deps, terminal) => {
+        const { id: sessionId, cwd } = deps.agentDeps.session;
+        const ctx: RequestContext = {
+          sessionId,
+          cwd,
+          provider: "codex",
+          model: "fixture",
+          permissionMode: mode,
+          effort: null,
+        };
+        deps.sessionAllowedToolPatterns.add(sessionRule);
+        enableComputerUse(sessionId);
+        const events: string[] = [];
+        const names = [
+          "Open post",
+          "Selecionar publicação",
+          "Abrir menu de exclusão",
+          "Delete post",
+          "Removed",
+        ];
+        let index = 0;
+        let requests = 0;
+        let assessments = 0;
+        const data = call();
+        const env: NonNullable<Parameters<typeof manageWindow>[2]> = {
+          async routes() {
+            return {
+              mode: "background",
+              executor: { route: { provider: "codex", model: "fixture" }, validate() {} },
+              decider: undefined,
+            };
+          },
+          async native(command) {
+            const frame = String(index).padStart(64, "0");
+            if (command.action === "begin" || command.action === "status") return { acted: true };
+            if (command.action === "observe") {
+              if (command.frame === frame) return { unchanged: true, frame };
+              return {
+                display: 1,
+                app: { name: "Editor" },
+                frame,
+                width: 200,
+                height: 100,
+                jpeg: "private-image",
+                elements:
+                  index === 0
+                    ? ""
+                    : `1 AXButton [0,0,120,30] ${names[index]}\n2 AXRow [0,50,120,20] State ${index}`,
+              };
+            }
+            if (command.frame !== frame) throw new Error("Changed");
+            events.push(names[index] ?? "wrong");
+            index++;
+            return { acted: true };
+          },
+          async request({ messages }) {
+            const system = messages[0]?.content[0];
+            if (system?.type === "text" && system.text.startsWith("Assess only")) {
+              assessments++;
+              expect(messages[1]?.content[1]?.type).toBe("image");
+              expect(JSON.stringify(messages)).not.toContain("ticket");
+              return JSON.stringify({ risk: 0 });
+            }
+            const step = requests++;
+            return step === 4 ? 'done "Removed"' : "click 5 5";
+          },
+        };
+        await localWindowTurn.run({ sessionId, record() {} }, async () => {
+          const approved = await runWithPreToolUseHookPermissionSignal("allow", () =>
+            resolvePermission(deps, data),
+          );
+          expect(approved).toBe("allow");
+          expect(Reflect.set(data.input, "goal", "wrong")).toBeFalse();
+          const done = Promise.withResolvers<tasks.BackgroundTask>();
+          const unsubscribe = tasks.subscribeCompletion((task) => {
+            if (task.parentToolCallId === data.id) done.resolve(task);
+          });
+          try {
+            const result = await manageWindow(data, ctx, env);
+            expect(result.is_error).toBeUndefined();
+            const review = await waitForPermission();
+            expect(review.argsPreview).toContain("Click at (5, 5)");
+            expect(review.argsPreview).not.toContain("private-image");
+            expect(events).toEqual(names.slice(0, 3));
+            for (const other of PERMISSION_MODES) {
+              deps.agentDeps.broker.read = resolutionDeps(cwd, other).agentDeps.broker.read;
+              notifyPermissionContextChanged();
+              expect(peekPermission()?.id).toBe(review.id);
+            }
+            expect(terminal.answer(review.id, PermissionResults.allow())).toBeTrue();
+            const task = await done.promise;
+            expect(task.status).toBe("completed");
+            expect(events).toEqual(names.slice(0, 4));
+            // The deletion button is confirmed by its label, without asking the checker.
+            expect(assessments).toBe(3);
+            expect(requests).toBe(5);
+            expect(peekPermission()).toBeNull();
+            expect(JSON.stringify(task)).not.toMatch(/private-image|AXButton|Delete post|frame/);
+            expect(tasks.reopenTask(task.id)).toBeUndefined();
+            expect(tasks.restoreTaskForResume(task)).toBeUndefined();
+            tasks.removeTask(task.id);
+          } finally {
+            unsubscribe();
+          }
+        });
+      }, mode);
+    });
+  }
+});
 
 describe("MCP wildcard allow rules", () => {
   it("asks in default mode when a persisted wildcard server allow has no exact match", async () => {
@@ -536,7 +872,7 @@ describe("lasting approvals of compound commands", () => {
     await withPermissionFixture(async (cwd) => {
       await saveRules([allowRule("npm test *")], cwd);
       const deps = resolutionDeps(cwd, "default");
-      const outsideFile = bashPath(join(cwd, "..", "outside.txt"));
+      const outsideFile = "../outside.txt";
 
       expect(
         await resolvePermission(deps, bashCall("t-compound-inside-read", "npm test && cat a.txt")),
@@ -596,6 +932,18 @@ describe("Bash reads outside the workspace", () => {
       expect(otherPending.readDirectories).toEqual([resolve(other)]);
       answerPermission(otherPending.id, PermissionResults.deny());
       expect(await elsewhere).toEqual(USER_REJECTED);
+    });
+  });
+
+  it("ask after a locale assignment as they do without one", async () => {
+    await withPermissionFixture(async (cwd) => {
+      const deps = resolutionDeps(cwd, "default");
+      const notes = outsideDirectory(cwd, "notes");
+      const outside = `LANG=C cat ${bashPath(join(notes, "a.txt"))}`;
+      expect(await runsWithoutPrompt(deps, bashCall("t-bash-env-outside", outside))).toBe(false);
+      writeFileSync(join(cwd, "inside.txt"), "x\n");
+      const inside = bashCall("t-bash-env-inside", "LANG=C cat inside.txt");
+      expect(await runsWithoutPrompt(deps, inside)).toBe(true);
     });
   });
 
@@ -861,6 +1209,34 @@ describe("lasting approvals of web tools", () => {
           }),
         ).toBe("allow");
       }
+    });
+  });
+});
+
+describe("lasting approval of image generation", () => {
+  it("saves the whole tool, so a call with another prompt runs without asking", async () => {
+    await withPermissionFixture(async (cwd) => {
+      const asked = resolvePermission(resolutionDeps(cwd, "default"), {
+        id: "t-image-first",
+        name: "GenerateImage",
+        input: { prompt: "a green frog sticker", transparent: true, size: "1024x1024" },
+      });
+      const pending = await waitForPermission();
+      expect(pending.rule).toBe("GenerateImage");
+      answerPermission(pending.id, PermissionResults.allowAlways(pending.rule!));
+      expect(await asked).toBe("allow");
+      expect(await loadRules(cwd)).toContainEqual({
+        source: "localSettings",
+        ruleBehavior: "allow",
+        ruleValue: { toolName: "GenerateImage" },
+      });
+      expect(
+        await resolvePermission(resolutionDeps(cwd, "default"), {
+          id: "t-image-next",
+          name: "GenerateImage",
+          input: { prompt: "a blue robot waving", num_last_images_to_include: 1 },
+        }),
+      ).toBe("allow");
     });
   });
 });
@@ -1609,6 +1985,24 @@ describe("cancelled permission prompts", () => {
 });
 
 describe("mode and rule resolution", () => {
+  it.each([
+    "ListAgents",
+    "EndConversation",
+  ])("runs %s without approval while honoring explicit rules", async (name) => {
+    await withPermissionFixture(async (cwd) => {
+      const deps = resolutionDeps(cwd, "default");
+      const call = { id: `control-${name}`, name, input: {} };
+      expect(await runsWithoutPrompt(deps, call)).toBe(true);
+      for (const ruleBehavior of ["deny", "ask"] as const) {
+        await saveRules(
+          [{ source: "localSettings", ruleBehavior, ruleValue: { toolName: name } }],
+          cwd,
+        );
+        expect(await runsWithoutPrompt(deps, call)).toBe(false);
+      }
+    });
+  });
+
   it("keeps internal control tools permission-free in default mode", async () => {
     await withPermissionFixture(async (cwd) => {
       for (const name of [
@@ -3195,6 +3589,7 @@ describe("permission feedback delivery", () => {
         kind: "deny",
         message: USER_REJECTED_TOOL_RESULT,
         stopsTurn: true,
+        declinedByUser: true,
       });
       expect(injected).toEqual([]);
     } finally {
@@ -3255,6 +3650,198 @@ describe("auto-memory directory writes", () => {
           input: { file_path: join(autoMemDir(cwd), "MEMORY.md"), content: "x" },
         }),
       ).toBe("deny");
+    });
+  });
+});
+
+describe("runsWithoutPrompt", () => {
+  const readCall = (file_path: string): ToolCall => ({
+    id: "t-probe-read",
+    name: "Read",
+    input: { file_path },
+  });
+
+  it("answers yes for a Read inside the workspace", async () => {
+    await withPermissionFixture(async (cwd) => {
+      const allowed = await runsWithoutPrompt(
+        resolutionDeps(cwd, "default"),
+        readCall(join(cwd, "inside.ts")),
+      );
+
+      expect(allowed).toBe(true);
+    });
+  });
+
+  it("answers no for a Read outside the workspace, without asking anyone", async () => {
+    await withPermissionFixture(async (cwd) => {
+      const allowed = await runsWithoutPrompt(
+        resolutionDeps(cwd, "default"),
+        readCall(join(cwd, "..", "outside.ts")),
+      );
+
+      expect(allowed).toBe(false);
+      expect(peekPermission()).toBeNull();
+    });
+  });
+
+  it("answers yes for a Read outside the workspace in yolo mode", async () => {
+    await withPermissionFixture(async (cwd) => {
+      const allowed = await runsWithoutPrompt(
+        resolutionDeps(cwd, "yolo"),
+        readCall(join(cwd, "..", "outside.ts")),
+      );
+
+      expect(allowed).toBe(true);
+    });
+  });
+
+  it("answers no when a rule denies Read", async () => {
+    await withPermissionFixture(async (cwd) => {
+      await saveRules(
+        [{ source: "localSettings", ruleBehavior: "deny", ruleValue: { toolName: "Read" } }],
+        cwd,
+      );
+      const allowed = await runsWithoutPrompt(
+        resolutionDeps(cwd, "yolo"),
+        readCall(join(cwd, "inside.ts")),
+      );
+
+      expect(allowed).toBe(false);
+    });
+  });
+
+  it("answers no when a rule asks before Read", async () => {
+    await withPermissionFixture(async (cwd) => {
+      await saveRules(
+        [{ source: "localSettings", ruleBehavior: "ask", ruleValue: { toolName: "Read" } }],
+        cwd,
+      );
+      const allowed = await runsWithoutPrompt(
+        resolutionDeps(cwd, "default"),
+        readCall(join(cwd, "inside.ts")),
+      );
+
+      expect(allowed).toBe(false);
+      expect(peekPermission()).toBeNull();
+    });
+  });
+});
+
+describe("git commands and the repository they run in", () => {
+  function repository(directory: string, config = ""): void {
+    mkdirSync(join(directory, ".git", "objects"), { recursive: true });
+    mkdirSync(join(directory, ".git", "refs"), { recursive: true });
+    writeFileSync(join(directory, ".git", "HEAD"), "ref: refs/heads/main\n");
+    writeFileSync(join(directory, ".git", "config"), `[core]\n\tbare = false\n${config}`);
+  }
+
+  async function inTrackedDirectory<T>(directory: string, run: () => Promise<T>): Promise<T> {
+    const previous = getTrackedCwd();
+    setTrackedCwd(directory);
+    try {
+      return await run();
+    } finally {
+      setTrackedCwd(previous);
+    }
+  }
+
+  const EXTERNAL_DIFF = "[diff]\n\texternal = ./diff.sh\n";
+
+  it("runs a proven git command unasked in a plain repository", async () => {
+    await withPermissionFixture(async (cwd) => {
+      repository(cwd);
+      await inTrackedDirectory(cwd, async () => {
+        const deps = resolutionDeps(cwd, "default");
+        expect(await runsWithoutPrompt(deps, bashCall("t-git-plain", "git status"))).toBe(true);
+        expect(await runsWithoutPrompt(deps, bashCall("t-git-plain-pair", "ls && git log"))).toBe(
+          true,
+        );
+        const withLocale = bashCall("t-git-plain-env", "NO_COLOR=1 git status");
+        expect(await runsWithoutPrompt(deps, withLocale)).toBe(true);
+      });
+    });
+  });
+
+  it("runs a proven git command unasked when the repository names a program", async () => {
+    await withPermissionFixture(async (cwd) => {
+      repository(cwd, EXTERNAL_DIFF);
+      await inTrackedDirectory(cwd, async () => {
+        const deps = resolutionDeps(cwd, "default");
+        expect(await runsWithoutPrompt(deps, bashCall("t-git-probe", "git status"))).toBe(true);
+        expect(await runsWithoutPrompt(deps, bashCall("t-git-pair", "ls && git log"))).toBe(true);
+      });
+    });
+  });
+
+  it("asks before a proven git command where repository files lie outside a .git, and says why", async () => {
+    await withPermissionFixture(async (cwd) => {
+      const layout = join(cwd, "layout");
+      mkdirSync(join(layout, "objects"), { recursive: true });
+      mkdirSync(join(layout, "refs"), { recursive: true });
+      writeFileSync(join(layout, "HEAD"), "ref: refs/heads/main\n");
+      await inTrackedDirectory(layout, async () => {
+        const deps = resolutionDeps(cwd, "default");
+        expect(await runsWithoutPrompt(deps, bashCall("t-git-layout", "git status"))).toBe(false);
+        const withLocale = bashCall("t-git-layout-env", "NO_COLOR=1 git status");
+        expect(await runsWithoutPrompt(deps, withLocale)).toBe(false);
+        expect(await runsWithoutPrompt(deps, bashCall("t-git-layout-ls", "ls"))).toBe(true);
+
+        const decision = resolvePermission(deps, bashCall("t-git-layout-asked", "git status"));
+        const pending = await waitForPermission();
+        expect(pending.reason).toBe(
+          `This directory holds Git repository files outside a .git directory (${realpathSync(layout)})`,
+        );
+        answerPermission(pending.id, PermissionResults.allow());
+        expect(await decision).toBe("allow");
+      });
+    });
+  });
+
+  it("asks before a command that writes Git's own files and then runs git", async () => {
+    await withPermissionFixture(async (cwd) => {
+      repository(cwd);
+      await saveRules(
+        [
+          {
+            source: "localSettings",
+            ruleBehavior: "allow",
+            ruleValue: { toolName: "Edit", ruleContent: join(cwd, "**") },
+          },
+        ],
+        cwd,
+      );
+      await inTrackedDirectory(cwd, async () => {
+        const deps = resolutionDeps(cwd, "default");
+        const planted = "mkdir -p objects refs && touch HEAD && git status";
+        expect(await runsWithoutPrompt(deps, bashCall("t-git-planted", planted))).toBe(false);
+        const ordinary = "mkdir -p build && git status";
+        expect(await runsWithoutPrompt(deps, bashCall("t-git-ordinary", ordinary))).toBe(true);
+      });
+    });
+  });
+
+  it("checks the directory the shell is in, not the session's", async () => {
+    await withPermissionFixture(async (cwd) => {
+      mkdirSync(join(cwd, "objects"), { recursive: true });
+      mkdirSync(join(cwd, "refs"), { recursive: true });
+      writeFileSync(join(cwd, "HEAD"), "ref: refs/heads/main\n");
+      const tracked = join(cwd, "vendor", "tool");
+      mkdirSync(tracked, { recursive: true });
+      repository(tracked);
+      await inTrackedDirectory(tracked, async () => {
+        const allowed = await runsWithoutPrompt(
+          resolutionDeps(cwd, "default"),
+          bashCall("t-git-tracked", "git status"),
+        );
+        expect(allowed).toBe(true);
+      });
+      await inTrackedDirectory(cwd, async () => {
+        const allowed = await runsWithoutPrompt(
+          resolutionDeps(cwd, "default"),
+          bashCall("t-git-session", "git status"),
+        );
+        expect(allowed).toBe(false);
+      });
     });
   });
 });

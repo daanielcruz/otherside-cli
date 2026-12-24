@@ -12,8 +12,8 @@ describe("workflowConcurrencyLimit", () => {
   });
 
   it("resolves a plan-tiered provider by its plan", () => {
-    expect(workflowConcurrencyLimit("glm", "lite")).toBe(1);
-    expect(workflowConcurrencyLimit("glm", "max")).toBe(7);
+    expect(workflowConcurrencyLimit("zai", "lite")).toBe(1);
+    expect(workflowConcurrencyLimit("zai", "max")).toBe(7);
     expect(workflowConcurrencyLimit("minimax", "plus")).toBe(4);
   });
 
@@ -48,20 +48,20 @@ describe("workflowConcurrencyLimit", () => {
 describe("createConcurrencyGate — per-provider isolation", () => {
   it("caps each provider by its own limit, independently", async () => {
     const gate = createConcurrencyGate({
-      limitFor: async (p) => (p === "glm" ? 1 : 3),
+      limitFor: async (p) => (p === "zai" ? 1 : 3),
     });
 
-    // Fill glm to its limit of 1.
-    await gate.acquire("glm");
-    // A second glm acquire must block (limit 1).
-    let secondGlmGranted = false;
-    const secondGlm = gate.acquire("glm").then(() => {
-      secondGlmGranted = true;
+    // Fill zai to its limit of 1.
+    await gate.acquire("zai");
+    // A second zai acquire must block (limit 1).
+    let secondZaiGranted = false;
+    const secondZai = gate.acquire("zai").then(() => {
+      secondZaiGranted = true;
     });
     await flush();
-    expect(secondGlmGranted).toBe(false);
+    expect(secondZaiGranted).toBe(false);
 
-    // A different provider is unaffected by glm being full — runs at its own limit.
+    // A different provider is unaffected by zai being full — runs at its own limit.
     await gate.acquire("codex");
     await gate.acquire("codex");
     await gate.acquire("codex");
@@ -72,10 +72,10 @@ describe("createConcurrencyGate — per-provider isolation", () => {
     await flush();
     expect(fourthCodexGranted).toBe(false); // codex full at 3
 
-    // Releasing glm frees the queued glm waiter, not codex.
-    gate.release("glm");
-    await secondGlm;
-    expect(secondGlmGranted).toBe(true);
+    // Releasing zai frees the queued zai waiter, not codex.
+    gate.release("zai");
+    await secondZai;
+    expect(secondZaiGranted).toBe(true);
     expect(fourthCodexGranted).toBe(false);
 
     // Releasing one codex frees the queued codex waiter.

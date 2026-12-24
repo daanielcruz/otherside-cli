@@ -21,6 +21,8 @@ async function dispatchTurnEvent(event: AgentEvent, observer: TurnObserver): Pro
       return observer.usage_limits?.(event);
     case "text_delta":
       return observer.text_delta?.(event);
+    case "text_phase":
+      return observer.text_phase?.(event);
     case "thinking_delta":
       return observer.thinking_delta?.(event);
     case "thinking_signature":
@@ -45,6 +47,8 @@ async function dispatchTurnEvent(event: AgentEvent, observer: TurnObserver): Pro
       return observer.turn_start?.(event);
     case "tool_dispatch_start":
       return observer.tool_dispatch_start?.(event);
+    case "tool_dispatch_skipped":
+      return observer.tool_dispatch_skipped?.(event);
     case "tool_dispatch_complete":
       return observer.tool_dispatch_complete?.(event);
     case "tool_dispatch_backgrounded":
@@ -69,20 +73,16 @@ async function dispatchTurnEvent(event: AgentEvent, observer: TurnObserver): Pro
       return observer.silent_turn_end_recovery?.(event);
     case "goal_eval_start":
       return observer.goal_eval_start?.(event);
-    case "goal_met":
-      return observer.goal_met?.(event);
-    case "goal_not_met":
-      return observer.goal_not_met?.(event);
+    case "goal_verdict":
+      return observer.goal_verdict?.(event);
     case "goal_continue":
       return observer.goal_continue?.(event);
-    case "goal_paused_bg":
-      return observer.goal_paused_bg?.(event);
     case "fork_start":
       return observer.fork_start?.(event);
+    case "fork_thinking_delta":
+      return observer.fork_thinking_delta?.(event);
     case "fork_text_delta":
       return observer.fork_text_delta?.(event);
-    case "fork_tool_input_delta":
-      return observer.fork_tool_input_delta?.(event);
     case "fork_tool_dispatch_start":
       return observer.fork_tool_dispatch_start?.(event);
     case "fork_tool_dispatch_complete":
@@ -103,6 +103,10 @@ async function dispatchTurnEvent(event: AgentEvent, observer: TurnObserver): Pro
       return observer.turn_notice?.(event);
     case "notification_delivered":
       return observer.notification_delivered?.(event);
+    case "agent_message_delivered":
+      return observer.agent_message_delivered?.(event);
+    case "instructions_loaded":
+      return observer.instructions_loaded?.(event);
     default:
       return assertExhaustive(event);
   }

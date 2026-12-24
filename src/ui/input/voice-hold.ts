@@ -1,9 +1,12 @@
+import { type SessionSignInRef, signInOverrideRef } from "@/engine/accounts/session-sign-in.ts";
+import { getActiveSessionId } from "@/engine/background/tasks/output-files.ts";
 import { type AudioCapture, startAudioCapture } from "@/engine/voice/capture.ts";
 import {
   connectVoiceTranscriber,
-  resolveVoiceProvider,
+  resolveVoiceTarget,
   type VoiceTranscriber,
   voiceSampleRate,
+  voiceSignInGap,
 } from "@/engine/voice/index.ts";
 import {
   dictationLanguageClampMessage,
@@ -12,6 +15,7 @@ import {
 } from "@/engine/voice/language.ts";
 import { loadConfigSync } from "@/kernel/config/config.ts";
 import type { VoiceProviderId } from "@/kernel/std/types/provider-ids.ts";
+import { credentialsSnapshot } from "@/kernel/storage/credentials.ts";
 import { setVoicePhase, submitVoiceError } from "@/store/app-store/right-region-notices.ts";
 import type { KeyEventData } from "@/terminal-runtime/input/key-decoder.js";
 import type { TerminalColor } from "@/terminal-runtime/text/style-model.ts";
@@ -49,21 +53,41 @@ export interface VoiceHoldIo {
 export interface VoiceHoldServices {
   connect: typeof connectVoiceTranscriber;
   startCapture: typeof startAudioCapture;
-  resolveRoute: () => { provider: VoiceProviderId | null; language: string | undefined };
+  resolveRoute: () => VoiceHoldRoute;
 }
 
-function defaultResolveRoute(): { provider: VoiceProviderId | null; language: string | undefined } {
+export interface VoiceHoldRoute {
+  provider: VoiceProviderId | null;
+  /** The session and account that sign the transcriber's connection. */
+  session?: SessionSignInRef;
+  language: string | undefined;
+  /** Why the provider's transcriber cannot connect with the sign-in in use. */
+  signInGap: string | null;
+  inputDevice?: string | undefined;
+}
+
+export function resolveVoiceHoldRoute(): VoiceHoldRoute {
   const cfg = loadConfigSync();
+  const sessionId = getActiveSessionId() ?? undefined;
+  const target = resolveVoiceTarget(cfg, readStringViewBrokerState().provider, sessionId);
+  const provider = target?.provider ?? null;
+  const session: SessionSignInRef = {
+    ...(sessionId ? { sessionId } : {}),
+    ...(provider ? signInOverrideRef(provider, target?.signInId) : {}),
+  };
   return {
-    provider: resolveVoiceProvider(cfg.voiceProvider, readStringViewBrokerState().provider),
+    provider,
+    session,
     language: cfg.language,
+    signInGap: provider ? voiceSignInGap(provider, credentialsSnapshot(), session) : null,
+    inputDevice: cfg.voiceInputDevice,
   };
 }
 
 const defaultServices: VoiceHoldServices = {
   connect: connectVoiceTranscriber,
   startCapture: startAudioCapture,
-  resolveRoute: defaultResolveRoute,
+  resolveRoute: resolveVoiceHoldRoute,
 };
 
 // While a voice phase is active the prompt's voice handler owns Escape
@@ -418,6 +442,10 @@ export class VoiceHold {
     const route = this.services.resolveRoute();
     const provider = route.provider;
     if (!provider || this.phaseValue !== "idle") return;
+    if (route.signInGap !== null) {
+      this.showMessage(route.signInGap);
+      return;
+    }
     this.awaitingSubmit = false;
     this.firstSubmitTap = 0;
     const buffer = this.io.buffer();
@@ -441,7 +469,7 @@ export class VoiceHold {
     this.abort = abort;
     const pendingChunks: Buffer[] = [];
     try {
-      this.capture = this.services.startCapture(
+      const capture = await this.services.startCapture(
         voiceSampleRate(provider),
         (chunk) => {
           if (this.transcriber) this.transcriber.send(chunk);
@@ -455,7 +483,15 @@ export class VoiceHold {
           }
         },
         (message) => this.showMessage(message),
+        route.inputDevice ? { deviceId: route.inputDevice } : undefined,
       );
+      // The microphone opens in the audio process; a hold released or cancelled meanwhile
+      // leaves nothing recording.
+      if (abort.signal.aborted) {
+        capture.stop();
+        return;
+      }
+      this.capture = capture;
       // Recording starts with the microphone, not the transcriber: the level
       // meter goes live immediately while chunks buffer until the connect
       // resolves.
@@ -475,7 +511,10 @@ export class VoiceHold {
           onError: (message) => this.showMessage(message),
         },
         abort.signal,
-        { language: routed.wireCode },
+        {
+          language: routed.wireCode,
+          ...(route.session ? { session: route.session } : {}),
+        },
       );
       if (abort.signal.aborted) {
         transcriber.cancel();

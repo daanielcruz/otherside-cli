@@ -1,15 +1,18 @@
-import { afterEach, describe, expect, it, spyOn } from "bun:test";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { afterEach, describe, expect, it, jest, spyOn } from "bun:test";
+import { mkdtempSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   type BackgroundTask,
+  get as getTask,
   SHELL_OUTPUT_TAIL_CAP,
   subscribeCompletion,
 } from "@/engine/background/tasks/background.ts";
 import { resolveTaskLogPath } from "@/engine/background/tasks/output-files.ts";
 import { emitQueue } from "@/engine/queue/emit.ts";
 import { SpillBuffer } from "@/engine/tools/_infra/spill-buffer.ts";
+import { waitForOwnerProcessGroups } from "@/kernel/std/proc/process-groups/index.ts";
+import { removeScratch } from "@/kernel/std/testing/remove-scratch.ts";
 import {
   type BackgroundShell,
   disposeShellStreams,
@@ -21,10 +24,12 @@ import {
   spawnBackground,
 } from "../background.ts";
 import { createBackgroundOutputLimiter } from "../background-output-limit.ts";
+import * as shellExec from "../exec.ts";
 import { drainStream } from "../exec.ts";
 
 const UNREACHED_DEADLINE_MS = 60_000;
 const SHORT_DEADLINE_MS = 50;
+const MS_PER_HOUR = 3_600_000;
 const LOW_SURROGATE_MIN = 0xdc00;
 const LOW_SURROGATE_MAX = 0xdfff;
 
@@ -42,7 +47,7 @@ afterEach(() => {
     SHELLS.delete(id);
   }
   for (const dir of tempDirs.splice(0)) {
-    rmSync(dir, { recursive: true, force: true });
+    removeScratch(dir);
   }
 });
 
@@ -95,18 +100,6 @@ describe("background shell watchdog lifecycle", () => {
     expect(stops).toBe(1);
   });
 
-  it("stops the agent shell cap when shell streams are disposed", () => {
-    const shell = registerShell("dispose-subagent-cap");
-    let stops = 0;
-    shell.stopSubagentCap = () => {
-      stops += 1;
-    };
-
-    disposeShellStreams(shell);
-
-    expect(stops).toBe(1);
-  });
-
   it("stops watchdogs when a background shell is killed", () => {
     const shell = registerShell("kill-watchdog");
     let stops = 0;
@@ -114,8 +107,8 @@ describe("background shell watchdog lifecycle", () => {
       stops += 1;
     };
 
-    expect(killBackground(shell.id)).toEqual({ ok: true });
-    expect(stops).toBe(2);
+    expect(killBackground(shell.id)).toMatchObject({ ok: true });
+    expect(stops).toBe(1);
   });
 });
 
@@ -179,11 +172,12 @@ describe("spawnBackground completion", () => {
         stdoutController = controller;
       },
     });
-    const spawnSpy = spyOn(Bun, "spawn").mockReturnValue({
+    const actual = shellExec.spawnShell("sleep 300", { cwd: process.cwd() });
+    const spawnSpy = spyOn(shellExec, "spawnShell").mockReturnValue({
       stdout,
       stderr: stringToStream([]),
       exited,
-      pid: 123_456,
+      pid: actual.pid,
       kill: () => {},
     } as never);
     let taskId = "";
@@ -222,6 +216,7 @@ describe("spawnBackground completion", () => {
     } finally {
       unsubscribe();
       spawnSpy.mockRestore();
+      await shellExec.terminateShell(actual);
     }
   });
 
@@ -236,11 +231,15 @@ describe("spawnBackground completion", () => {
         stdoutController = controller;
       },
     });
-    const spawnSpy = spyOn(Bun, "spawn").mockReturnValue({
+    const actual = shellExec.spawnShell("sleep 300", {
+      cwd: process.cwd(),
+      ownerId: "owner-cleanup-test",
+    });
+    const spawnSpy = spyOn(shellExec, "spawnShell").mockReturnValue({
       stdout,
       stderr: stringToStream([]),
       exited,
-      pid: 123_458,
+      pid: actual.pid,
       kill: () => {},
     } as never);
     let completions = 0;
@@ -273,6 +272,7 @@ describe("spawnBackground completion", () => {
     } finally {
       unsubscribe();
       spawnSpy.mockRestore();
+      await shellExec.terminateShell(actual);
     }
   });
 });
@@ -343,6 +343,37 @@ describe("spawnBackground deadline", () => {
 
     expect(task.status).toBe("completed");
     expect(SHELLS.get(taskId)?.stopDeadline).toBeUndefined();
+  });
+});
+
+describe("an agent's background shell", () => {
+  it("has no time limit of its own", async () => {
+    const ownerId = "agent-without-limit";
+    jest.useFakeTimers();
+    let taskId = "";
+    try {
+      const spawned = spawnBackground({
+        execCommand: "sleep 30",
+        command: "sleep 30",
+        displayCommand: "sleep 30",
+        parentToolCallId: "call-agent-shell",
+        ownerId,
+        cwd: process.cwd(),
+      });
+      if ("error" in spawned) throw new Error(spawned.error);
+      taskId = spawned.id;
+      shellIds.push(taskId);
+      jest.advanceTimersByTime(MS_PER_HOUR * 2);
+    } finally {
+      jest.useRealTimers();
+    }
+    try {
+      expect(getTask(taskId)?.status).toBe("running");
+      expect(SHELLS.get(taskId)?.status).toBe("running");
+    } finally {
+      killShellsForOwner(ownerId);
+      await waitForOwnerProcessGroups(ownerId);
+    }
   });
 });
 

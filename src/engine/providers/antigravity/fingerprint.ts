@@ -2,11 +2,9 @@ import { providerEndpoint } from "@/devtools/config.ts";
 import type { WireFingerprint } from "@/engine/contract/types.ts";
 import type { RequestContext } from "@/kernel/std/types/request.ts";
 
-// The model catalog is version-gated server-side: a 1.1.13 client never sees
-// the gemini-4-argon entries. Keep both pinned to the installed Antigravity CLI
-// release; the changelist is the build number that release reports.
-export const CLI_VERSION = "1.3.4";
-const CLI_CHANGELIST = "998275202";
+// The service filters its model catalog by the declared client version and build.
+export const CLI_VERSION = "1.5.14";
+export const CLI_CHANGELIST = "1026970498";
 
 export const PROD_HOST = "https://cloudcode-pa.googleapis.com";
 export const DAILY_HOST = "https://daily-cloudcode-pa.googleapis.com";
@@ -39,6 +37,9 @@ function goarch(): string {
       return process.arch;
   }
 }
+
+/** The gRPC library a stream's User-Agent names after the product string, or alone. */
+export const GRPC_LIBRARY_AGENT = "grpc-go/1.86.0-dev";
 
 export function userAgent(): string {
   // `auth_method=consumer` entered the UA at 1.0.16; our OAuth path is always the

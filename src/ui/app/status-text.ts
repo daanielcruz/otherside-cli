@@ -1,4 +1,8 @@
-import type { BackgroundTask } from "@/engine/background/tasks/background.ts";
+import {
+  type BackgroundTask,
+  list as listBackgroundTasks,
+} from "@/engine/background/tasks/background.ts";
+import { isSessionBackgroundWork } from "@/engine/background/tasks/session-work.ts";
 import { getProviderConfig } from "@/engine/contract/registry.ts";
 import { findModel } from "@/engine/model/catalog.ts";
 import {
@@ -31,15 +35,33 @@ export function computeAutoCompactRemainingPct(
   return Math.max(1, Math.round((1 - usedTokens / threshold) * 100));
 }
 
+/** Background work the status-row pill counts: shells and MCP tool calls; agents have their own strip. */
+export function countsInStatusPill(task: BackgroundTask): boolean {
+  return task.kind !== "agent";
+}
+
 export function bgPillLabelFor(tasks: BackgroundTask[]): string | undefined {
-  const visible = tasks.filter((t) => t.isBackgrounded && t.status === "running" && !t.isSidechain);
+  const visible = tasks.filter(isSessionBackgroundWork);
   if (visible.length === 0) return undefined;
   const n = visible.length;
   const allAgents = visible.every((t) => t.kind === "agent");
-  const allShells = visible.every((t) => t.kind === "shell");
+  const allMonitors = visible.every((t) => t.monitor !== undefined);
+  const allShells = visible.every((t) => t.kind === "shell" && t.monitor === undefined);
+  const allMcpCalls = visible.every((t) => t.kind === "mcp");
   if (allAgents) return n === 1 ? "1 local agent" : `${n} local agents`;
+  if (allMonitors) return n === 1 ? "1 monitor" : `${n} monitors`;
   if (allShells) return n === 1 ? "1 shell" : `${n} shells`;
+  if (allMcpCalls) return n === 1 ? "1 MCP task" : `${n} MCP tasks`;
   return n === 1 ? "1 background task" : `${n} background tasks`;
+}
+
+/**
+ * The pill's label for the background work running now, or undefined when none
+ * runs. The status row and a turn's completion line both name the work by it, so
+ * the two never disagree on what is still running.
+ */
+export function runningBackgroundLabel(): string | undefined {
+  return bgPillLabelFor(listBackgroundTasks().filter(countsInStatusPill));
 }
 
 export function compactDoneText(info: {

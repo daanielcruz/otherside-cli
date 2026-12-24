@@ -87,3 +87,27 @@ describe("marketplace detail update progress", () => {
     expect(body).toContain(renderTextWithStyles("✘ git clone failed", { color: Color.error }));
   });
 });
+
+describe("marketplace removal confirmation", () => {
+  it("asks about the named marketplace and says which keys answer, without a hint row", () => {
+    const confirm = marketplaceDetailView({
+      marketplace,
+      installedPlugins: [],
+      view: "confirm-remove",
+      selection: 0,
+      contentWidth: CONTENT_WIDTH,
+      busy: null,
+      notice: null,
+    });
+
+    expect(confirm.body.map(stripAnsi)).toEqual([
+      "Remove marketplace probe-marketplace?",
+      "",
+      "Press y to confirm or n to cancel",
+    ]);
+    expect(confirm.body[0]).toContain(
+      renderTextWithStyles("probe-marketplace", { color: Color.warning, bold: true, italic: true }),
+    );
+    expect(confirm.footerHints).toEqual([]);
+  });
+});

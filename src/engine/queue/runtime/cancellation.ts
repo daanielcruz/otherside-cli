@@ -1,19 +1,37 @@
 import {
+  type BackgroundTask,
+  list as listBackgroundTasks,
+} from "@/engine/background/tasks/background.ts";
+import { buildBackgroundShellReceipt } from "@/engine/background/tasks/notification.ts";
+import {
+  INTERRUPT_MARKER,
   INTERRUPT_MESSAGE,
   TOOL_INTERRUPT_MESSAGE,
 } from "@/engine/queue/runtime/interruption-text.ts";
 import type { AssistantMessageRecord, UserMessageRecord } from "@/engine/session/record/index.ts";
 import type { TranscriptEntry } from "@/engine/session/record/types.ts";
-import type { ContentBlock } from "@/kernel/std/types/message.ts";
+import {
+  type AssistantPhase,
+  assistantTextBlocksFromRuns,
+  type ContentBlock,
+} from "@/kernel/std/types/message.ts";
+
+/** A tool call the reply committed whose row had not opened when the turn stopped. */
+export interface UndispatchedToolCall {
+  id: string;
+  title: string;
+  input: string;
+}
 
 export interface InterruptionSnapshot {
   entries: readonly TranscriptEntry[];
+  undispatchedTools?: readonly UndispatchedToolCall[] | undefined;
   partialText: string;
+  partialTextRuns?: readonly { text: string; phase?: AssistantPhase }[] | undefined;
   committedLen: number;
   streamingId: string | null;
   currentTurnUserId: string | null;
   showFeedback: boolean;
-  conversationMarker: boolean;
   partialIdFallback: string;
   interruptId: string;
   provider: string;
@@ -39,22 +57,61 @@ export interface InterruptionResult {
   userRecordToAppend: UserMessageRecord | null;
 }
 
-function markOpenToolEntriesInterrupted(entries: readonly TranscriptEntry[]): TranscriptEntry[] {
-  return entries.map((entry) =>
-    entry.kind === "tool" && entry.id.startsWith("t_")
-      ? {
-          ...entry,
-          id: `r_${entry.id.slice(2)}`,
-          text: TOOL_INTERRUPT_MESSAGE,
-          input: entry.input ?? entry.text,
-          isError: true,
-        }
-      : entry,
+function runningMainCommandsByCallId(): Map<string, BackgroundTask> {
+  return new Map(
+    listBackgroundTasks()
+      .filter(
+        (task) =>
+          task.kind === "shell" &&
+          task.mainCommand === true &&
+          task.status === "running" &&
+          task.queued !== true,
+      )
+      .map((task) => [task.parentToolCallId, task]),
   );
 }
 
-function hasOpenToolEntries(entries: readonly TranscriptEntry[]): boolean {
-  return entries.some((entry) => entry.kind === "tool" && entry.id.startsWith("t_"));
+function markOpenToolEntriesInterrupted(
+  entries: readonly TranscriptEntry[],
+  mainCommands: ReadonlyMap<string, BackgroundTask>,
+): TranscriptEntry[] {
+  return entries.map((entry) => {
+    if (entry.kind !== "tool" || !entry.id.startsWith("t_")) return entry;
+    const callId = entry.id.slice(2);
+    const shellTask = mainCommands.get(callId);
+    if (shellTask !== undefined) {
+      return {
+        ...entry,
+        id: `r_${callId}`,
+        text: buildBackgroundShellReceipt(shellTask.id),
+        input: entry.input ?? entry.text,
+        isError: false,
+        resultMeta: {
+          kind: "bash",
+          status: "background",
+          shell_id: shellTask.id,
+          main_command: true,
+        },
+      };
+    }
+    return {
+      ...entry,
+      id: `r_${callId}`,
+      text: TOOL_INTERRUPT_MESSAGE,
+      input: entry.input ?? entry.text,
+      isError: true,
+    };
+  });
+}
+
+function hasOpenToolEntries(
+  entries: readonly TranscriptEntry[],
+  mainCommands: ReadonlyMap<string, BackgroundTask>,
+): boolean {
+  return entries.some(
+    (entry) =>
+      entry.kind === "tool" && entry.id.startsWith("t_") && !mainCommands.has(entry.id.slice(2)),
+  );
 }
 
 export function computeInterruptionResult(snapshot: InterruptionSnapshot): InterruptionResult {
@@ -65,7 +122,6 @@ export function computeInterruptionResult(snapshot: InterruptionSnapshot): Inter
     streamingId,
     currentTurnUserId,
     showFeedback,
-    conversationMarker,
     partialIdFallback,
     interruptId,
     provider,
@@ -73,14 +129,16 @@ export function computeInterruptionResult(snapshot: InterruptionSnapshot): Inter
     nowIso,
   } = snapshot;
 
-  const hadOpenTool = hasOpenToolEntries(entries);
+  const mainCommands = runningMainCommandsByCallId();
+  const undispatchedTools = snapshot.undispatchedTools ?? [];
+  const hadOpenTool = hasOpenToolEntries(entries, mainCommands) || undispatchedTools.length > 0;
   const clampedCommittedLen = Math.min(Math.max(0, committedLen), partialText.length);
   const partialDisplayText =
     clampedCommittedLen > 0 ? partialText.slice(clampedCommittedLen) : partialText;
   const hasInterruptedWork = partialText.length > 0 || currentTurnUserId !== null;
   const partialId = streamingId ?? partialIdFallback;
 
-  const nextEntries = markOpenToolEntriesInterrupted(entries);
+  const nextEntries = markOpenToolEntriesInterrupted(entries, mainCommands);
   if (partialDisplayText.length > 0) {
     nextEntries.push({
       id: partialId,
@@ -89,73 +147,62 @@ export function computeInterruptionResult(snapshot: InterruptionSnapshot): Inter
       ...(clampedCommittedLen > 0 ? { continuation: true } : {}),
     });
   }
+  for (const call of undispatchedTools) {
+    if (nextEntries.some((entry) => entry.id === `r_${call.id}`)) continue;
+    nextEntries.push({
+      id: `r_${call.id}`,
+      kind: "tool",
+      title: call.title,
+      text: TOOL_INTERRUPT_MESSAGE,
+      input: call.input,
+      isError: true,
+    });
+  }
   if (showFeedback && !hadOpenTool && hasInterruptedWork) {
     nextEntries.push({ id: interruptId, kind: "system", text: INTERRUPT_MESSAGE });
   }
 
   const emitsAssistant = partialText.length > 0 && !hadOpenTool;
-  const emitsUser = showFeedback && !hadOpenTool && conversationMarker && hasInterruptedWork;
+  // The marker stays in the conversation even when queued input goes next; only a
+  // quiet stop (sending the queue now) leaves it out.
+  const emitsUser = showFeedback && !hadOpenTool && hasInterruptedWork;
+  const cleanRuns = snapshot.partialTextRuns
+    ?.filter((run) => run.text.length > 0)
+    .map((run) => ({
+      text: run.text,
+      ...(run.phase !== undefined ? { phase: run.phase } : {}),
+    }));
 
   return {
     nextEntries,
     assistantMessageToPush: emitsAssistant
-      ? { role: "assistant", content: [{ type: "text", text: partialText }] }
+      ? {
+          role: "assistant",
+          content: assistantTextBlocksFromRuns(cleanRuns, partialText),
+        }
       : null,
     assistantRecordToAppend: emitsAssistant
-      ? { type: "assistant_message", ts: nowIso, content: partialText, provider, model }
+      ? {
+          type: "assistant_message",
+          ts: nowIso,
+          content: partialText,
+          ...(cleanRuns && cleanRuns.length > 0 ? { textRuns: cleanRuns } : {}),
+          provider,
+          model,
+        }
       : null,
     userMessageToPush: emitsUser
-      ? { role: "user", content: [{ type: "text", text: INTERRUPT_MESSAGE }] }
+      ? { role: "user", content: [{ type: "text", text: INTERRUPT_MARKER }] }
       : null,
     userRecordToAppend: emitsUser
       ? {
           type: "user_message",
           ts: nowIso,
-          content: INTERRUPT_MESSAGE,
+          content: INTERRUPT_MARKER,
           provider,
           model,
           isMeta: true,
         }
       : null,
-  };
-}
-
-export interface RestoreUnansweredSnapshot {
-  turnHadVisibleOutput: boolean;
-  streamingTextLength: number;
-  entries: readonly TranscriptEntry[];
-  promptTextLength: number;
-  queueLength: number;
-  currentTurnUserId: string | null;
-  currentTurnPrompt: string | null;
-}
-
-export type RestoreUnansweredResult =
-  | { shouldRestore: false }
-  | {
-      shouldRestore: true;
-      userIdToRemove: string;
-      promptToRestore: string;
-      resetRenderSurface: boolean;
-    };
-
-export function computeRestoreUnansweredResult(
-  snapshot: RestoreUnansweredSnapshot,
-): RestoreUnansweredResult {
-  if (snapshot.turnHadVisibleOutput) return { shouldRestore: false };
-  if (snapshot.streamingTextLength > 0) return { shouldRestore: false };
-  if (hasOpenToolEntries(snapshot.entries)) return { shouldRestore: false };
-  if (snapshot.promptTextLength > 0) return { shouldRestore: false };
-  if (snapshot.queueLength > 0) return { shouldRestore: false };
-  const userId = snapshot.currentTurnUserId;
-  const promptToRestore = snapshot.currentTurnPrompt;
-  if (userId === null || promptToRestore === null) return { shouldRestore: false };
-  const lastEntry = snapshot.entries[snapshot.entries.length - 1];
-  const echoWasSettled = lastEntry?.id !== userId;
-  return {
-    shouldRestore: true,
-    userIdToRemove: userId,
-    promptToRestore,
-    resetRenderSurface: echoWasSettled,
   };
 }

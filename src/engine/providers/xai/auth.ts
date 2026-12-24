@@ -1,4 +1,8 @@
+import { extraTokenSlot } from "@/engine/accounts/extra-sign-in-support.ts";
+import { type SessionSignIn, STANDARD_SIGN_IN } from "@/engine/accounts/session-sign-in.ts";
+import { notSignedInMessage } from "@/engine/accounts/sign-in-guidance.ts";
 import type { AuthStrategy } from "@/engine/contract/types.ts";
+import { signInConnectionInit } from "@/engine/providers/_shared/connection.ts";
 import { buildOauthAuthStrategy } from "@/engine/providers/_shared/oauth/auth-strategy.ts";
 import {
   CLIENT_ID,
@@ -9,6 +13,8 @@ import {
   OAUTH_TOKEN_URL,
   SCOPE,
 } from "@/engine/providers/xai/fingerprint.ts";
+import { sleep } from "@/kernel/std/sleep.ts";
+import { isRecord } from "@/kernel/std/value-guards.ts";
 import { loadFor, saveFor, type XaiTokens } from "@/kernel/storage/credentials.ts";
 
 const REFRESH_SAFETY_MARGIN_MS = 60_000;
@@ -45,6 +51,9 @@ interface DeviceCodeResponse {
 interface DeviceLoginHandle {
   url: string;
   message: string;
+  userCode: string;
+  verificationUrl: string;
+  cancel: () => void;
   result: Promise<XaiTokens>;
 }
 
@@ -109,12 +118,13 @@ function formHeaders(): Record<string, string> {
   };
 }
 
-async function requestDeviceCode(): Promise<DeviceCodeResponse> {
+async function requestDeviceCode(signal: AbortSignal): Promise<DeviceCodeResponse> {
   const form = new URLSearchParams();
   form.set("client_id", CLIENT_ID);
   form.set("scope", SCOPE);
   form.set("referrer", OAUTH_REFERRER);
   const resp = await fetch(DEVICE_AUTH_URL, {
+    signal,
     method: "POST",
     headers: formHeaders(),
     body: form.toString(),
@@ -142,9 +152,10 @@ export function expiresMsFor(seconds: number | undefined): number {
   return Math.min(serverMs, DEVICE_MAX_POLL_MS);
 }
 
-const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
-
-async function pollDeviceToken(device: DeviceCodeResponse): Promise<TokenResponse> {
+async function pollDeviceToken(
+  device: DeviceCodeResponse,
+  signal: AbortSignal,
+): Promise<TokenResponse> {
   const deadline = Date.now() + expiresMsFor(device.expires_in);
   let intervalMs = intervalMsFor(device.interval);
 
@@ -157,6 +168,7 @@ async function pollDeviceToken(device: DeviceCodeResponse): Promise<TokenRespons
       method: "POST",
       headers: formHeaders(),
       body: form.toString(),
+      signal,
     });
     if (resp.ok) return (await resp.json()) as TokenResponse;
 
@@ -166,32 +178,33 @@ async function pollDeviceToken(device: DeviceCodeResponse): Promise<TokenRespons
     };
     const remaining = Math.max(0, deadline - Date.now());
     if (body.error === "authorization_pending") {
-      await sleep(Math.min(intervalMs + DEVICE_POLL_SAFETY_MARGIN_MS, remaining));
+      await sleep(Math.min(intervalMs + DEVICE_POLL_SAFETY_MARGIN_MS, remaining), signal);
       continue;
     }
     if (body.error === "slow_down") {
       intervalMs += DEVICE_SLOW_DOWN_INCREMENT_MS;
-      await sleep(Math.min(intervalMs + DEVICE_POLL_SAFETY_MARGIN_MS, remaining));
+      await sleep(Math.min(intervalMs + DEVICE_POLL_SAFETY_MARGIN_MS, remaining), signal);
       continue;
     }
     if (body.error === "access_denied" || body.error === "authorization_denied") {
       throw new Error("xai device authorization was denied");
     }
     if (body.error === "expired_token") {
-      throw new Error("xai device code expired — re-run `otherside login --provider xai`");
+      throw new DOMException("Sign-in expired.", "TimeoutError");
     }
     const detail = body.error_description ?? body.error ?? "";
     throw new Error(`xai device token exchange ${resp.status}${detail ? `: ${detail}` : ""}`);
   }
-  throw new Error("xai device login timed out — re-run `otherside login --provider xai`");
+  throw new DOMException("Sign-in expired.", "TimeoutError");
 }
 
-async function refreshTokens(refreshToken: string): Promise<TokenResponse> {
+async function refreshTokens(refreshToken: string, init: RequestInit): Promise<TokenResponse> {
   const form = new URLSearchParams();
   form.set("grant_type", "refresh_token");
   form.set("refresh_token", refreshToken);
   form.set("client_id", CLIENT_ID);
   const resp = await fetch(OAUTH_TOKEN_URL, {
+    ...init,
     method: "POST",
     headers: formHeaders(),
     body: form.toString(),
@@ -222,68 +235,174 @@ function tokensFromResponse(resp: TokenResponse, prior?: XaiTokens): XaiTokens {
   return out;
 }
 
-// Single-flight refresh: xAI consumes the presented refresh token and issues a
-// rotated one, so two concurrent refreshes from the same stored token would
-// leave one caller holding an already-invalidated token. Collapse them onto a
-// single HTTP call.
-let refreshInFlight: Promise<XaiTokens> | null = null;
-
-async function executeRefresh(prior?: XaiTokens, opts?: { force?: boolean }): Promise<XaiTokens> {
-  try {
-    const stored = await loadFor("xai");
-    if (!stored) {
-      throw new Error("not logged in — run `otherside login --provider xai`");
-    }
-    // A token pair written by another flow won the rotation race. Use it instead
-    // of spending the single-use refresh token the caller originally observed.
-    if (prior && tokensChanged(stored, prior)) return stored;
-    if (!opts?.force && stored.expiresAt - REFRESH_SAFETY_MARGIN_MS > Date.now()) {
-      return stored;
-    }
-    try {
-      const refreshed = await refreshTokens(stored.refreshToken);
-      const next = tokensFromResponse(refreshed, stored);
-      await saveFor("xai", next);
-      return next;
-    } catch (err) {
-      // A different process can win the rotating-refresh race after our initial
-      // storage read. Reload once and continue with its persisted token pair.
-      if (isInvalidGrantError(err)) {
-        const reloaded = await loadFor("xai");
-        if (reloaded && tokensChanged(reloaded, stored)) return reloaded;
-      }
-      throw err;
-    }
-  } finally {
-    refreshInFlight = null;
-  }
+/** Where one sign-in's tokens are read and its renewals written. */
+interface XaiTokenSlot {
+  read(): Promise<XaiTokens | null>;
+  /** Stores renewed tokens; `spent` is the refresh token they replace. */
+  save(tokens: XaiTokens, spent: string): Promise<void>;
+  /** The failure when the slot holds no tokens. */
+  missing(): Error;
+  /** The failure when the token service refused the refresh token and no other flow renewed it. */
+  refused(error: Error): Error;
+  /** Options every renewal request of this sign-in carries. */
+  requestInit: RequestInit;
 }
 
-function runRefresh(prior?: XaiTokens, opts?: { force?: boolean }): Promise<XaiTokens> {
-  if (!refreshInFlight) refreshInFlight = executeRefresh(prior, opts);
-  return refreshInFlight;
+const standardSlot: XaiTokenSlot = {
+  read: async () => (await loadFor("xai")) ?? null,
+  save: (tokens) => saveFor("xai", tokens),
+  missing: () => new Error(notSignedInMessage("xai")),
+  refused: (error) => error,
+  requestInit: {},
+};
+
+function createXaiOAuth(slot: XaiTokenSlot) {
+  // Single-flight refresh: xAI consumes the presented refresh token and issues a
+  // rotated one, so two concurrent refreshes from the same stored token would
+  // leave one caller holding an already-invalidated token. Collapse them onto a
+  // single HTTP call.
+  let refreshInFlight: Promise<XaiTokens> | null = null;
+
+  async function executeRefresh(prior?: XaiTokens, opts?: { force?: boolean }): Promise<XaiTokens> {
+    try {
+      const stored = await slot.read();
+      if (!stored) throw slot.missing();
+      // A token pair written by another flow won the rotation race. Use it instead
+      // of spending the single-use refresh token the caller originally observed.
+      if (prior && tokensChanged(stored, prior)) return stored;
+      if (!opts?.force && stored.expiresAt - REFRESH_SAFETY_MARGIN_MS > Date.now()) {
+        return stored;
+      }
+      try {
+        const refreshed = await refreshTokens(stored.refreshToken, slot.requestInit);
+        const next = tokensFromResponse(refreshed, stored);
+        await slot.save(next, stored.refreshToken);
+        return next;
+      } catch (err) {
+        // A different process can win the rotating-refresh race after our initial
+        // storage read. Reload once and continue with its persisted token pair.
+        if (isInvalidGrantError(err)) {
+          const reloaded = await slot.read();
+          if (reloaded && tokensChanged(reloaded, stored)) return reloaded;
+          throw slot.refused(err);
+        }
+        throw err;
+      }
+    } finally {
+      refreshInFlight = null;
+    }
+  }
+
+  function runRefresh(prior?: XaiTokens, opts?: { force?: boolean }): Promise<XaiTokens> {
+    if (!refreshInFlight) refreshInFlight = executeRefresh(prior, opts);
+    return refreshInFlight;
+  }
+
+  async function currentTokens(): Promise<XaiTokens> {
+    const tokens = await slot.read();
+    if (!tokens) throw slot.missing();
+    if (tokens.expiresAt - REFRESH_SAFETY_MARGIN_MS <= Date.now()) return runRefresh(tokens);
+    return tokens;
+  }
+
+  return { runRefresh, currentTokens };
+}
+
+const standardOAuth = createXaiOAuth(standardSlot);
+
+/** Each extra sign-in renews its own tokens, one renewal at a time, written to its entry only. */
+const entryOAuth = new Map<string, ReturnType<typeof createXaiOAuth>>();
+
+function oauthOf(signIn: SessionSignIn): ReturnType<typeof createXaiOAuth> {
+  if (signIn.kind === "standard") return standardOAuth;
+  const id = signIn.entry.id;
+  let flow = entryOAuth.get(id);
+  if (!flow) {
+    const slot = extraTokenSlot("xai", id, isXaiTokens);
+    flow = createXaiOAuth({
+      ...slot,
+      refused: () => slot.refused(),
+      requestInit: signInConnectionInit("xai", signIn),
+    });
+    entryOAuth.set(id, flow);
+  }
+  return flow;
+}
+
+/** Whether a stored value has the shape of xAI tokens. */
+export function isXaiTokens(credential: unknown): credential is XaiTokens {
+  return (
+    isRecord(credential) &&
+    typeof credential.accessToken === "string" &&
+    typeof credential.refreshToken === "string" &&
+    typeof credential.expiresAt === "number"
+  );
 }
 
 // Server-driven 401 recovery: the token looked valid locally but the server
 // rejected it, so the expiry margin must not short-circuit the refresh.
-export function forceRefreshTokens(prior?: XaiTokens): Promise<XaiTokens> {
-  return runRefresh(prior, { force: true });
+export function forceRefreshTokens(
+  prior?: XaiTokens,
+  signIn: SessionSignIn = STANDARD_SIGN_IN,
+): Promise<XaiTokens> {
+  return oauthOf(signIn).runRefresh(prior, { force: true });
 }
 
-export async function beginLogin(): Promise<DeviceLoginHandle> {
-  const device = await requestDeviceCode();
-  const result = (async (): Promise<XaiTokens> => {
-    const exchanged = await pollDeviceToken(device);
+export function beginLogin(signal?: AbortSignal): Promise<DeviceLoginHandle> {
+  return runDeviceLogin(signal, async (exchanged, storeSignal) => {
     const prior = (await loadFor("xai")) ?? undefined;
     const next = tokensFromResponse(exchanged, prior);
-    await saveFor("xai", next);
+    await saveFor("xai", next, storeSignal);
     return next;
-  })();
-  return {
-    url: device.verification_uri_complete ?? device.verification_uri,
-    message: `Open ${device.verification_uri} on any device and enter code: ${device.user_code}`,
-    result,
+  });
+}
+
+/** The device sign-in of an extra entry: its tokens go to `store` instead of the standard sign-in. */
+export function beginExtraLogin(
+  store: (tokens: XaiTokens, signal?: AbortSignal) => Promise<void>,
+  signal?: AbortSignal,
+): Promise<DeviceLoginHandle> {
+  return runDeviceLogin(signal, async (exchanged, storeSignal) => {
+    const tokens = tokensFromResponse(exchanged);
+    await store(tokens, storeSignal);
+    return tokens;
+  });
+}
+
+async function runDeviceLogin(
+  signal: AbortSignal | undefined,
+  keep: (exchanged: TokenResponse, signal: AbortSignal) => Promise<XaiTokens>,
+): Promise<DeviceLoginHandle> {
+  const controller = new AbortController();
+  const abort = (): void => controller.abort(signal?.reason);
+  signal?.throwIfAborted();
+  signal?.addEventListener("abort", abort, { once: true });
+  const timer = setTimeout(
+    () => controller.abort(new DOMException("Sign-in expired.", "TimeoutError")),
+    DEVICE_MAX_POLL_MS,
+  );
+  const dispose = (): void => {
+    clearTimeout(timer);
+    signal?.removeEventListener("abort", abort);
   };
+  try {
+    const device = await requestDeviceCode(controller.signal);
+    const result = (async (): Promise<XaiTokens> => {
+      const exchanged = await pollDeviceToken(device, controller.signal);
+      return keep(exchanged, controller.signal);
+    })().finally(dispose);
+    return {
+      url: device.verification_uri_complete ?? device.verification_uri,
+      message: `Open ${device.verification_uri} on any device and enter code: ${device.user_code}`,
+      userCode: device.user_code,
+      verificationUrl: device.verification_uri,
+      cancel: () => controller.abort(),
+      result,
+    };
+  } catch (error) {
+    dispose();
+    throw error;
+  }
 }
 
 export async function login(): Promise<XaiTokens> {
@@ -293,16 +412,10 @@ export async function login(): Promise<XaiTokens> {
 
 export const Auth: AuthStrategy = buildOauthAuthStrategy<XaiTokens>({
   providerId: "xai",
-  refresh: async (prior) => runRefresh(prior),
+  refresh: async (prior) => standardOAuth.runRefresh(prior),
 });
 
-export async function currentTokens(): Promise<XaiTokens> {
-  const tokens = await loadFor("xai");
-  if (!tokens) {
-    throw new Error("not logged in — run `otherside login --provider xai`");
-  }
-  if (tokens.expiresAt - REFRESH_SAFETY_MARGIN_MS <= Date.now()) {
-    return runRefresh(tokens);
-  }
-  return tokens;
+/** The tokens a sign-in's request signs with, renewed first when they are about to expire. */
+export function currentTokens(signIn: SessionSignIn = STANDARD_SIGN_IN): Promise<XaiTokens> {
+  return oauthOf(signIn).currentTokens();
 }

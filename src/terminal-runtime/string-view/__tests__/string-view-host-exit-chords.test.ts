@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, spyOn } from "bun:test";
 import { Buffer } from "node:buffer";
 import * as fs from "node:fs";
+import { lastInteractionTime, noteInteraction } from "@/kernel/std/state/interaction-clock.ts";
 import type { StringComponent } from "@/terminal-runtime/string-view/component.ts";
 import {
   EXIT_HINT_HOLD_MS,
@@ -96,6 +97,23 @@ function silenceRestoreWrites(): void {
 }
 
 describe("string-view host exit chords", () => {
+  it("records keyboard activity but not terminal focus reports", async () => {
+    silenceRestoreWrites();
+    const previous = lastInteractionTime();
+    const { input, controller } = openHost();
+    try {
+      noteInteraction(1);
+      input.send("\x1b[I");
+      expect(lastInteractionTime()).toBe(1);
+      const before = Date.now();
+      input.send("a");
+      expect(lastInteractionTime()).toBeGreaterThanOrEqual(before);
+    } finally {
+      controller.close();
+      await controller.finished();
+      noteInteraction(previous);
+    }
+  });
   it("arms a Ctrl+D hint and exits on the second press", async () => {
     silenceRestoreWrites();
     const { input, controller, hints } = openHost();

@@ -1,5 +1,4 @@
 import type { UsageWarning } from "@/engine/session/usage/limits.ts";
-import type { ErrorMeta } from "@/engine/transport/error-meta.ts";
 import type { RemoteSyncStatus } from "@/kernel/std/types/remote-sync-status.ts";
 import type { SpinnerMode } from "@/kernel/std/types/spinner-mode.ts";
 import type { AppAction } from "@/store/app-store/types.ts";
@@ -17,12 +16,6 @@ export interface RetryStatusLine {
   message?: string;
 }
 
-export interface ErrorPanelState {
-  meta: ErrorMeta;
-  attemptCount: number;
-  rawExpanded: boolean;
-}
-
 export type TranscriptScreen = "prompt" | "detailed";
 
 export interface TranscriptViewState {
@@ -36,14 +29,12 @@ export interface TranscriptViewState {
 
 export interface PanelViewState {
   readonly quotaPanel: true | null;
-  readonly errorPanel: ErrorPanelState | null;
   readonly usageWarning: UsageWarning | null;
   readonly panelFocus: string | null;
   readonly workflowDetailOpen: boolean;
   readonly bgPillFocused: boolean;
   readonly panelFocused: boolean;
   readonly panelSelection: number;
-  readonly tasksExpanded: boolean;
   readonly bgTasksOpen: boolean;
   readonly configInitialTab: "details" | "config" | undefined;
 }
@@ -57,6 +48,7 @@ export interface TurnViewState {
   readonly contextWarningSuppressed: boolean;
   readonly turnTipIndex: number | null;
   readonly busy: boolean;
+  readonly queryCompletedAt: number;
   readonly progressStartedAt: number | null;
 }
 
@@ -69,7 +61,6 @@ export type ViewSlice = TranscriptViewState & PanelViewState & TurnViewState & R
 
 export const initialViewSlice: ViewSlice = {
   quotaPanel: null,
-  errorPanel: null,
   usageWarning: null,
   logEpoch: 0,
   retryStatus: null,
@@ -90,10 +81,10 @@ export const initialViewSlice: ViewSlice = {
   bgPillFocused: false,
   panelFocused: false,
   panelSelection: 0,
-  tasksExpanded: false,
   bgTasksOpen: false,
   configInitialTab: undefined,
   busy: false,
+  queryCompletedAt: 0,
   progressStartedAt: null,
 };
 
@@ -103,26 +94,6 @@ export function viewReducer(prev: ViewSlice, action: AppAction): ViewSlice {
       return prev.quotaPanel === true ? prev : { ...prev, quotaPanel: true };
     case "view/hideQuota":
       return prev.quotaPanel === null ? prev : { ...prev, quotaPanel: null };
-    case "view/showErrorPanel":
-      return { ...prev, errorPanel: { meta: action.meta, attemptCount: 1, rawExpanded: false } };
-    case "view/bumpErrorAttempt":
-      return {
-        ...prev,
-        errorPanel: {
-          meta: action.meta,
-          attemptCount: (prev.errorPanel?.attemptCount ?? 1) + 1,
-          rawExpanded: prev.errorPanel?.rawExpanded ?? false,
-        },
-      };
-    case "view/toggleErrorRaw":
-      return prev.errorPanel
-        ? {
-            ...prev,
-            errorPanel: { ...prev.errorPanel, rawExpanded: !prev.errorPanel.rawExpanded },
-          }
-        : prev;
-    case "view/hideErrorPanel":
-      return prev.errorPanel === null ? prev : { ...prev, errorPanel: null };
     case "view/setUsageWarning":
       return prev.usageWarning === action.warning
         ? prev
@@ -203,8 +174,6 @@ export function viewReducer(prev: ViewSlice, action: AppAction): ViewSlice {
       return prev.panelSelection === action.value
         ? prev
         : { ...prev, panelSelection: action.value };
-    case "view/setTasksExpanded":
-      return prev.tasksExpanded === action.value ? prev : { ...prev, tasksExpanded: action.value };
     case "view/setBgTasksOpen":
       return prev.bgTasksOpen === action.open ? prev : { ...prev, bgTasksOpen: action.open };
     case "view/setConfigInitialTab":
@@ -213,6 +182,8 @@ export function viewReducer(prev: ViewSlice, action: AppAction): ViewSlice {
         : { ...prev, configInitialTab: action.tab };
     case "view/setBusy":
       return prev.busy === action.busy ? prev : { ...prev, busy: action.busy };
+    case "view/queryCompleted":
+      return prev.queryCompletedAt === action.at ? prev : { ...prev, queryCompletedAt: action.at };
     case "view/setProgressStartedAt":
       return prev.progressStartedAt === action.startedAt
         ? prev

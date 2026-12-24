@@ -129,6 +129,45 @@ const MATRIX: ReadonlyArray<{ label: string; ctx: RequestContext }> = [
 ];
 
 describe("anthropic beta feature gates", () => {
+  it("does not emit the retired system-message beta", () => {
+    for (const model of [
+      "claude-sonnet-5-5",
+      "claude-opus-5-5",
+      "claude-opus-4-8",
+      "claude-fable-5-2",
+      "claude-mythos-5-2",
+    ]) {
+      for (const overrides of [{}, { agentic: false }, { agentOwnerId: "child-fixture" }]) {
+        const ctx = context({ model, ...overrides });
+        const body = translateRequestAnthropic(ctx, MESSAGES, TOOLS);
+        expect(fingerprint(ctx, body).betaHeaders).not.toContain(
+          "mid-conversation-system-2026-04-07",
+        );
+      }
+    }
+  });
+
+  it("places thinking token counts after cache and context betas", () => {
+    for (const model of [
+      "claude-sonnet-5-5",
+      "claude-opus-5-5",
+      "claude-opus-4-8",
+      "claude-fable-5-2",
+      "claude-mythos-5-2",
+    ]) {
+      const ctx = context({ model });
+      const body = translateRequestAnthropic(ctx, MESSAGES, TOOLS);
+      const betas = fingerprint(ctx, body).betaHeaders ?? [];
+      const orderedBetas = [
+        "context-management-2025-06-27",
+        "prompt-caching-scope-2026-01-05",
+        "thinking-token-count-2026-05-13",
+        "advanced-tool-use-2025-11-20",
+      ];
+      expect(betas.filter((beta) => orderedBetas.includes(beta))).toEqual(orderedBetas);
+    }
+  });
+
   it("emits advanced tool use only with deferred tool loading", () => {
     const ctx = context({});
     const withDeferredLoading = translateRequestAnthropic(ctx, MESSAGES, TOOLS);

@@ -4,12 +4,16 @@ import {
   parseMcpResource,
   parseMcpTool,
 } from "@/kernel/mcp/protocol/parse.ts";
+import { RequestDeadline } from "@/kernel/mcp/protocol/request-deadline.ts";
+import { type ToolCallLimits, toolCallBudget } from "@/kernel/mcp/protocol/tool-call-budget.ts";
 import type {
   McpDirectoryListPage,
   McpPromptInfo,
   McpResourceInfo,
   McpToolInfo,
+  McpToolProgress,
 } from "@/kernel/mcp/protocol/types.ts";
+import type { NoticeIntake } from "./notice-intake.ts";
 
 type RpcSend = (method: string, params: unknown) => Promise<unknown>;
 
@@ -67,11 +71,45 @@ export async function getPromptVia(
   return send("prompts/get", { name: options.name, arguments: options.args });
 }
 
+/** Sends one request held to `deadline` rather than the connection's request timeout. */
+type BudgetedSend = (
+  method: string,
+  params: unknown,
+  deadline: RequestDeadline,
+) => Promise<unknown>;
+
+/**
+ * `tools/call` under the server's tool-call limits. The call carries a progress
+ * token, and every report the server sends under it shows the call is alive.
+ */
 export async function callToolVia(
-  send: RpcSend,
-  options: { name: string; args: unknown },
+  send: BudgetedSend,
+  options: {
+    name: string;
+    args: unknown;
+    limits: ToolCallLimits;
+    notices: NoticeIntake;
+    onProgress?: ((progress: McpToolProgress) => void) | undefined;
+  },
 ): Promise<unknown> {
-  return send("tools/call", { name: options.name, arguments: options.args ?? {} });
+  const deadline = new RequestDeadline(toolCallBudget(options.limits, options.name));
+  const progress = options.notices.followProgress((update) => {
+    deadline.touch();
+    options.onProgress?.(update);
+  });
+  try {
+    return await send(
+      "tools/call",
+      {
+        name: options.name,
+        arguments: options.args ?? {},
+        _meta: { progressToken: progress.token },
+      },
+      deadline,
+    );
+  } finally {
+    progress.stop();
+  }
 }
 
 export async function readResourceVia(send: RpcSend, uri: string): Promise<unknown> {

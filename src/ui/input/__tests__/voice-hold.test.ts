@@ -1,8 +1,14 @@
 import { describe, expect, it } from "bun:test";
+import { mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import type { VoiceTranscriber, VoiceTranscriberCallbacks } from "@/engine/voice/index.ts";
+import { configRoot } from "@/kernel/std/fs/paths.ts";
+import { appStore } from "@/store/app-store/index.ts";
+import { resetRightRegion } from "@/store/app-store/right-region-notices.ts";
 import type { KeyEventData } from "@/terminal-runtime/input/key-decoder.js";
 import {
   insertVoiceTranscript,
+  resolveVoiceHoldRoute,
   VoiceHold,
   type VoiceHoldServices,
   voiceCaptureActiveRef,
@@ -77,13 +83,26 @@ interface Harness {
     finished: boolean;
     cancelled: boolean;
   };
-  capture: { stopped: boolean; emitChunk(chunk: Buffer): void; emitLevel(level: number): void };
+  capture: {
+    started: boolean;
+    stopped: boolean;
+    deviceIds: Array<string | undefined>;
+    emitChunk(chunk: Buffer): void;
+    emitLevel(level: number): void;
+  };
+  connects: number;
   pressHold(): void;
 }
 
 function harness(
   initial: { buffer: string; cursor: number } = { buffer: "hello world", cursor: 5 },
-  options: { connectGate?: Promise<void>; provider?: "anthropic" | "xai" | null } = {},
+  options: {
+    connectGate?: Promise<void>;
+    provider?: "anthropic" | "xai" | null;
+    signInGap?: string;
+    inputDevice?: string;
+    captureError?: Error;
+  } = {},
 ): Harness {
   const state = { ...initial };
   const submitted: string[] = [];
@@ -96,8 +115,11 @@ function harness(
   };
   let onChunk: ((chunk: Buffer) => void) | null = null;
   let onLevel: ((level: number) => void) | null = null;
+  let connects = 0;
   const capture = {
+    started: false,
     stopped: false,
+    deviceIds: [] as Array<string | undefined>,
     emitChunk(chunk: Buffer) {
       onChunk?.(chunk);
     },
@@ -109,8 +131,13 @@ function harness(
     resolveRoute: () => ({
       provider: options.provider === undefined ? "anthropic" : options.provider,
       language: undefined,
+      signInGap: options.signInGap ?? null,
+      ...(options.inputDevice !== undefined ? { inputDevice: options.inputDevice } : {}),
     }),
-    startCapture: (_rate, chunk, level, _error) => {
+    startCapture: async (_rate, chunk, level, _error, captureOpts) => {
+      capture.deviceIds.push(captureOpts?.deviceId);
+      if (options.captureError) throw options.captureError;
+      capture.started = true;
       onChunk = chunk;
       onLevel = level;
       return {
@@ -120,6 +147,7 @@ function harness(
       };
     },
     connect: async (_provider, callbacks): Promise<VoiceTranscriber> => {
+      connects += 1;
       if (options.connectGate) await options.connectGate;
       transcriber.callbacks = callbacks;
       return {
@@ -158,6 +186,9 @@ function harness(
     submitted,
     transcriber,
     capture,
+    get connects() {
+      return connects;
+    },
     pressHold() {
       for (let press = 0; press < 5; press++) {
         hold.handleKey(spaceKey(), { slashOpen: false, suspended: false });
@@ -191,6 +222,20 @@ describe("space push-to-talk", () => {
     expect(voiceCaptureActiveRef.current).toBe(true);
     h.hold.dispose();
     expect(voiceCaptureActiveRef.current).toBe(false);
+  });
+
+  it("says why instead of recording when the sign-in in use cannot dictate", async () => {
+    resetRightRegion();
+    const gap = "Anthropic dictation needs the subscription sign-in; an API key cannot dictate.";
+    const h = harness({ buffer: "hi", cursor: 2 }, { signInGap: gap });
+    h.pressHold();
+    await settle();
+    expect(h.hold.phase()).toBe("idle");
+    expect(h.capture.started).toBe(false);
+    expect(h.connects).toBe(0);
+    expect(appStore.getState().rightRegion.ephemeralCurrent?.text).toBe(gap);
+    h.hold.dispose();
+    resetRightRegion();
   });
 
   it("keeps recording while repeats land and finishes on their absence", async () => {
@@ -349,5 +394,59 @@ describe("space push-to-talk", () => {
     expect(cell?.char.length).toBe(1);
     h.hold.dispose();
     expect(h.hold.meterCell()).toBeNull();
+  });
+
+  it("passes the saved microphone device to capture", async () => {
+    const h = harness({ buffer: "", cursor: 0 }, { inputDevice: "coreaudio:fixture-mic" });
+    h.pressHold();
+    await settle();
+    expect(h.capture.deviceIds).toEqual(["coreaudio:fixture-mic"]);
+    expect(h.hold.phase()).toBe("recording");
+    h.hold.dispose();
+  });
+
+  it("passes no microphone device when none is saved", async () => {
+    const h = harness({ buffer: "", cursor: 0 });
+    h.pressHold();
+    await settle();
+    expect(h.capture.deviceIds).toEqual([undefined]);
+    expect(h.hold.phase()).toBe("recording");
+    h.hold.dispose();
+  });
+
+  it("reports the error and records nothing when opening the chosen microphone fails", async () => {
+    resetRightRegion();
+    const message = "The Microphone chosen in /config is not connected.";
+    const h = harness(
+      { buffer: "keep", cursor: 4 },
+      { inputDevice: "coreaudio:fixture-missing", captureError: new Error(message) },
+    );
+    h.pressHold();
+    await settle();
+    expect(h.capture.deviceIds).toEqual(["coreaudio:fixture-missing"]);
+    expect(h.capture.started).toBe(false);
+    expect(h.connects).toBe(0);
+    expect(h.hold.phase()).toBe("idle");
+    expect(h.state.buffer).toBe("keep");
+    expect(appStore.getState().rightRegion.ephemeralCurrent?.text).toBe(message);
+    h.hold.dispose();
+    resetRightRegion();
+  });
+
+  it("reads voiceInputDevice from settings on each hold without restart", () => {
+    const settingsPath = join(configRoot(), "settings.json");
+    mkdirSync(configRoot(), { recursive: true });
+    try {
+      writeFileSync(settingsPath, JSON.stringify({ voiceInputDevice: "coreaudio:fixture-mic-a" }));
+      expect(resolveVoiceHoldRoute().inputDevice).toBe("coreaudio:fixture-mic-a");
+
+      writeFileSync(settingsPath, JSON.stringify({ voiceInputDevice: "coreaudio:fixture-mic-b" }));
+      expect(resolveVoiceHoldRoute().inputDevice).toBe("coreaudio:fixture-mic-b");
+
+      writeFileSync(settingsPath, JSON.stringify({}));
+      expect(resolveVoiceHoldRoute().inputDevice).toBeUndefined();
+    } finally {
+      rmSync(settingsPath, { force: true });
+    }
   });
 });

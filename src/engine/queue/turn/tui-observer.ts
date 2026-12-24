@@ -1,18 +1,20 @@
 import { foldLoopTick } from "@/engine/background/loop/tick.ts";
 import { getProviderConfig } from "@/engine/contract/registry.ts";
 import { applyCodexQuotaWarning, type CodexUsage } from "@/engine/providers/codex/usage.ts";
+import type { UndispatchedToolCall } from "@/engine/queue/runtime/cancellation.ts";
 import { createGoalEventHandlers } from "@/engine/queue/turn/goal-events.ts";
 import type { TurnObserver } from "@/engine/queue/turn/observer.ts";
 import { emptyProgressState } from "@/engine/queue/turn/progress.ts";
+import { turnIsSpoken } from "@/engine/queue/turn/spoken-turn.ts";
 import { createStreamCommitter } from "@/engine/queue/turn/stream-committer.ts";
 import { createToolDispatchHandlers } from "@/engine/queue/turn/tool-dispatch-handlers.ts";
+import type { TurnFailure } from "@/engine/queue/turn/turn-error.ts";
 import { createTurnUsageTracker } from "@/engine/queue/turn/usage-tracker.ts";
 import { pickVerbForTurn } from "@/engine/queue/turn/verb.ts";
-import { estimateHarnessTokens } from "@/engine/session/compact/harness-baseline.ts";
 import { clearLastUsage } from "@/engine/session/compact/last-usage.ts";
 import { MICRO_COMPACT_CLEARED_MESSAGE } from "@/engine/session/compact/micro.ts";
-import { estimateConversationTokens } from "@/engine/session/compact/token-count.ts";
-import { appendRecord, nowIso, type Session } from "@/engine/session/index.ts";
+import { nowIso, type Session } from "@/engine/session/index.ts";
+import type { UserMessageRecord } from "@/engine/session/record/index.ts";
 import {
   applyAgentIdentityToTranscript,
   rewriteClearedToolResults,
@@ -22,16 +24,24 @@ import type {
   TranscriptEntry,
   TranscriptWrite,
 } from "@/engine/session/record/types.ts";
+import { estimatedMainContext } from "@/engine/session/usage/main-context.ts";
 import { emptyTokenTotals, type TokenTotals } from "@/engine/session/usage/provider.ts";
+import { readResetStatusAtStop, resetProviderAtStop } from "@/engine/session/usage/resets.ts";
 import type { ContextUsageSnapshot } from "@/engine/session/usage/snapshot.ts";
-import type { ErrorMeta } from "@/engine/transport/error-meta.ts";
+import { spokenRowText } from "@/engine/voice/voice-chat.ts";
 import { emitQueuedInputDrained } from "@/kernel/channels/session-events.ts";
 import { mcpCallIdentity } from "@/kernel/mcp/index.ts";
 import type { MacrotaskBatch } from "@/kernel/std/perf/macrotask-batch.ts";
-import type { ToolResultMeta } from "@/kernel/std/types/message.ts";
-import type { ProviderId, ProviderModelRoute } from "@/kernel/std/types/provider-ids.ts";
+import type { DrainedQueuedMessage } from "@/kernel/std/types/events.ts";
+import type { AssistantPhase, Message, ToolResultMeta } from "@/kernel/std/types/message.ts";
+import type {
+  AgentRunRoute,
+  ProviderId,
+  ProviderModelRoute,
+} from "@/kernel/std/types/provider-ids.ts";
 import type { BrokerHandle } from "@/kernel/std/types/request.ts";
 import type { SpinnerMode } from "@/kernel/std/types/spinner-mode.ts";
+import { isRecord } from "@/kernel/std/value-guards.ts";
 
 type SetState<T> = (value: T | ((prev: T) => T)) => void;
 type Ref<T> = { current: T };
@@ -79,10 +89,10 @@ export interface TuiTurnObserverDeps {
   setStreamingCommittedLen: SetState<number>;
   setStreamingId: SetState<string | null>;
   setTranscript: (value: TranscriptWrite) => void;
+  getTranscriptEntries: () => readonly TranscriptEntry[];
   transcriptBatch: MacrotaskBatch;
   setProgressInputTokens: SetState<number>;
   setProgressStartedAt: SetState<number | null>;
-  setTasksExpanded: SetState<boolean>;
   setCodexUsage: SetState<CodexUsage | null>;
   setMainTokenTotals: SetState<TokenTotals>;
   setMainLastContext: SetState<ContextUsageSnapshot>;
@@ -91,8 +101,8 @@ export interface TuiTurnObserverDeps {
     callId: string,
     mutator: (entries: NestedToolEntry[]) => NestedToolEntry[],
   ) => void;
-  setAgentBackgrounded: (callId: string, route?: ProviderModelRoute) => void;
-  agentModelByCallIdRef: Ref<Map<string, ProviderModelRoute>>;
+  setAgentBackgrounded: (callId: string, route?: AgentRunRoute) => void;
+  agentModelByCallIdRef: Ref<Map<string, AgentRunRoute>>;
   activeToolsRef: Ref<number>;
   forkActionRef: Ref<Map<string, { count: number; lastLabel: string; backgrounded: boolean }>>;
   currentAgentCallIdRef: Ref<string | null>;
@@ -101,8 +111,9 @@ export interface TuiTurnObserverDeps {
   turnSeedRef: Ref<number>;
   endThinkingStatus: () => void;
   beginThinkingStatus: () => void;
-  handleQuotaExhausted: (resetEpochMs: number | null) => void;
-  showErrorPanel: (meta: ErrorMeta) => void;
+  /** `provider` names the conversation's own stop; a delegated agent's stop leaves it out. */
+  handleQuotaExhausted: (resetEpochMs: number | null, provider?: string) => void;
+  reportTurnError: (failure: TurnFailure) => Promise<void>;
   agentBlockText: (toolName: string, callId: string, input: unknown) => string;
   askAnswerEntry: (content: string, id: string, meta?: ToolResultMeta) => TranscriptEntry | null;
   silentToolNames: ReadonlySet<string>;
@@ -111,12 +122,22 @@ export interface TuiTurnObserverDeps {
   emitPushEvent: (eventType: string, plaintext: string) => void;
 }
 
+export interface TurnFreeze {
+  textRuns: Array<{ text: string; phase?: AssistantPhase }>;
+  undispatchedTools: UndispatchedToolCall[];
+}
+
 export interface TuiTurnHandle {
   observer: TurnObserver;
   flushAssistant: (opts?: { allowEmpty?: boolean }) => Promise<TranscriptEntry[]>;
+  /** Settles the reply streamed so far and opens a new entry for what streams next. */
+  settleLiveReply: () => Promise<void>;
   flushUsage: () => void;
   flushTurnEnd: () => void;
-  freeze: () => void;
+  /** Stops the turn's view: nothing it streams later opens a live row. */
+  freeze: () => TurnFreeze;
+  /** Removes the rows of calls that never started once the turn has ended. */
+  dropUnstartedRows: () => void;
   snapshot: () => {
     acc: string;
     accThinking: string;
@@ -138,10 +159,10 @@ export function makeTuiTurnObserver(deps: TuiTurnObserverDeps): TuiTurnHandle {
     setStreamingCommittedLen,
     setStreamingId,
     setTranscript,
+    getTranscriptEntries,
     transcriptBatch,
     setProgressInputTokens,
     setProgressStartedAt,
-    setTasksExpanded,
     setCodexUsage,
     setMainTokenTotals,
     setMainLastContext,
@@ -158,7 +179,7 @@ export function makeTuiTurnObserver(deps: TuiTurnObserverDeps): TuiTurnHandle {
     endThinkingStatus,
     beginThinkingStatus,
     handleQuotaExhausted,
-    showErrorPanel,
+    reportTurnError,
     agentBlockText,
     askAnswerEntry,
     silentToolNames,
@@ -167,15 +188,18 @@ export function makeTuiTurnObserver(deps: TuiTurnObserverDeps): TuiTurnHandle {
     emitPushEvent,
   } = deps;
 
-  // The provider that opened the CURRENT stream attempt (stamped on its
+  // The route that opened the CURRENT stream attempt (stamped on its
   // message_start). Defaults to the turn-start snapshot until the first
-  // attempt reports in.
-  let attemptProvider = turnState.provider as ProviderId;
+  // attempt reports in. Records label what an attempt produced with it, so a
+  // model switch between rounds of one turn relabels only the rounds after it.
+  let attemptRoute: ProviderModelRoute = { provider: turnState.provider, model: turnState.model };
+  const producingRoute = (): ProviderModelRoute => attemptRoute;
   let settleBeforeNextRound = false;
+  let turnHasSpoken = Array.isArray(session.records) && turnIsSpoken(session.records);
 
   const usageTracker = createTurnUsageTracker({
     session,
-    turnState,
+    producingRoute,
     recordProviderUsage,
     mergeContextUsageSnapshot,
     setProgressInputTokens,
@@ -184,7 +208,7 @@ export function makeTuiTurnObserver(deps: TuiTurnObserverDeps): TuiTurnHandle {
   const committer = createStreamCommitter({
     startId,
     session,
-    turnState,
+    producingRoute,
     setStreamingText,
     setStreamingThinking,
     setStreamingCommittedLen,
@@ -199,7 +223,7 @@ export function makeTuiTurnObserver(deps: TuiTurnObserverDeps): TuiTurnHandle {
     // message_start), never by the live broker: a mid-stream route switch must
     // not flip headline stripping while the old provider's bytes still arrive.
     reasoningHeadlinesEnabled: () =>
-      getProviderConfig(attemptProvider)?.featureFlags?.reasoningHeadlines === true,
+      getProviderConfig(attemptRoute.provider)?.featureFlags?.reasoningHeadlines === true,
   });
   // Settle the live reply and give whatever streams next its own transcript entry.
   const settleIntoNextEntry = async (nextId: string): Promise<void> => {
@@ -208,16 +232,22 @@ export function makeTuiTurnObserver(deps: TuiTurnObserverDeps): TuiTurnHandle {
     committer.setCurId(nextId);
     setStreamingId(nextId);
   };
+  const settleLiveReply = (): Promise<void> =>
+    settleIntoNextEntry(`a_${session.eventSeq}_${Date.now()}`);
+  // Calls the reply committed whose rows have not opened yet: a stop in that gap
+  // closes them itself, since their start arrives only after the stop.
+  const undispatchedTools = new Map<string, UndispatchedToolCall>();
+  let stopped = false;
   const toolHandlers = createToolDispatchHandlers({
     session,
-    turnState,
+    producingRoute,
     endThinkingStatus,
     setSpinnerMode: (mode) => dispatch({ type: "view/setSpinnerMode", mode }),
     flushAssistant: committer.flushAssistant,
     setStreamingId,
     setTranscript,
+    getTranscriptEntries,
     transcriptBatch,
-    setTasksExpanded,
     setAgentBackgrounded,
     agentModelByCallIdRef,
     activeToolsRef,
@@ -227,14 +257,47 @@ export function makeTuiTurnObserver(deps: TuiTurnObserverDeps): TuiTurnHandle {
     agentBlockText,
     askAnswerEntry,
     silentToolNames,
+    isStopped: () => stopped,
+    onToolRowOpened: (callId) => {
+      undispatchedTools.delete(callId);
+    },
   });
+
+  // Every call of a round shows from the moment the round ends, in the order the
+  // model wrote them, each waiting until its own start stamps its clock.
+  const openWaitingRows = (): void => {
+    const recorded = recordedToolUseIds(session.messages);
+    const waiting = [...undispatchedTools.values()].filter(
+      (call) => recorded.has(call.id) && !silentToolNames.has(call.title),
+    );
+    if (waiting.length === 0) return;
+    turnHadVisibleOutputRef.current = true;
+    setTranscript((entries) => [
+      ...entries,
+      ...waiting
+        .filter((call) => !entries.some((entry) => toolCallIdOf(entry) === call.id))
+        .map(waitingRow),
+    ]);
+  };
+  // A call whose row opened but never started, because the turn ended some other
+  // way than a decline, leaves no row: the conversation holds no record of it.
+  const dropUnstartedRows = (): void => {
+    if (stopped || undispatchedTools.size === 0) return;
+    const unstarted = new Set(undispatchedTools.keys());
+    setTranscript((entries) =>
+      entries.filter(
+        (entry) => !(entry.id.startsWith("t_") && unstarted.has(entry.id.slice("t_".length))),
+      ),
+    );
+  };
 
   const goalHandlers = createGoalEventHandlers({
     session,
     setTranscript,
     turnHadVisibleOutputRef,
-    settleLiveReply: () => settleIntoNextEntry(`a_${session.eventSeq}_${Date.now()}`),
+    settleLiveReply,
   });
+  const provisionalToolIds = new Set<string>();
   const observer: TurnObserver = {
     onAny: (ev) => {
       usageTracker.applyToProgress(ev);
@@ -246,7 +309,13 @@ export function makeTuiTurnObserver(deps: TuiTurnObserverDeps): TuiTurnHandle {
       endThinkingStatus();
       dispatch({ type: "view/setSpinnerMode", mode: "responding" });
       turnHadVisibleOutputRef.current = true;
-      committer.addText(ev.text);
+      committer.addText(ev.text, {
+        ...(ev.phase !== undefined ? { phase: ev.phase } : {}),
+        ...(ev.itemId !== undefined ? { itemId: ev.itemId } : {}),
+      });
+    },
+    text_phase: (ev) => {
+      committer.setTextPhase(ev.itemId, ev.phase);
     },
     thinking_delta: (ev) => {
       dispatch({ type: "view/setSpinnerMode", mode: "thinking" });
@@ -263,15 +332,18 @@ export function makeTuiTurnObserver(deps: TuiTurnObserverDeps): TuiTurnHandle {
       // reply is its own entry.
       if (settleBeforeNextRound) {
         settleBeforeNextRound = false;
-        await settleIntoNextEntry(`a_${session.eventSeq}_${Date.now()}`);
+        await settleLiveReply();
       }
-      const previousAttemptProvider = attemptProvider;
-      if (ev.provider !== undefined) attemptProvider = ev.provider;
+      const previousAttemptProvider = attemptRoute.provider;
+      attemptRoute = {
+        provider: ev.provider ?? attemptRoute.provider,
+        model: ev.model ?? attemptRoute.model,
+      };
       // A route switch away from a headline-promoting provider strands its
       // last headline on the verb channel; roll the turn's own verb back.
       if (
-        attemptProvider !== previousAttemptProvider &&
-        getProviderConfig(attemptProvider)?.featureFlags?.reasoningHeadlines !== true
+        attemptRoute.provider !== previousAttemptProvider &&
+        getProviderConfig(attemptRoute.provider)?.featureFlags?.reasoningHeadlines !== true
       ) {
         dispatch({ type: "view/setTurnVerb", verb: pickVerbForTurn(turnSeedRef.current) });
       }
@@ -284,7 +356,7 @@ export function makeTuiTurnObserver(deps: TuiTurnObserverDeps): TuiTurnHandle {
       if (ev.provider === "codex") {
         const codexEvUsage = ev.usage as CodexUsage;
         setCodexUsage(codexEvUsage);
-        applyCodexQuotaWarning(codexEvUsage);
+        applyCodexQuotaWarning(codexEvUsage, ev.account);
       }
     },
     message_stop: () => {
@@ -294,6 +366,52 @@ export function makeTuiTurnObserver(deps: TuiTurnObserverDeps): TuiTurnHandle {
       // live tail mounted until flushAssistant publishes its settled replacement;
       // the turn owner clears live state after that handoff.
       committer.flushLive();
+    },
+    tool_call_start: async (ev) => {
+      if (!ev.serverHandled || silentToolNames.has(ev.name) || provisionalToolIds.has(ev.id))
+        return;
+      provisionalToolIds.add(ev.id);
+      endThinkingStatus();
+      await committer.flushAssistant();
+      turnHadVisibleOutputRef.current = true;
+      setTranscript((entries) => [
+        ...entries,
+        {
+          id: `t_${ev.id}`,
+          kind: "tool",
+          title: ev.name,
+          text: JSON.stringify(ev.input ?? {}),
+          startedAt: Date.now(),
+        },
+      ]);
+    },
+    tool_call_input_delta: (ev) => {
+      const provisional = ev.provisional;
+      if (!provisional) return;
+      setTranscript((entries) =>
+        entries.map((entry) => {
+          if (entry.id !== `t_${ev.id}`) return entry;
+          const input = JSON.stringify(provisional.input);
+          if (!provisional.result) return { ...entry, text: input };
+          return {
+            id: `r_${ev.id}`,
+            kind: "tool",
+            title: entry.title ?? "tool",
+            input,
+            text: provisional.result.content,
+            isError: provisional.result.isError,
+          };
+        }),
+      );
+    },
+    tool_call_complete: (ev) => {
+      provisionalToolIds.delete(ev.id);
+      if (ev.serverHandled || silentToolNames.has(ev.name)) return;
+      undispatchedTools.set(ev.id, {
+        id: ev.id,
+        title: ev.name,
+        input: agentBlockText(ev.name, ev.id, ev.input),
+      });
     },
     ...toolHandlers,
     micro_compact: (ev) => {
@@ -306,7 +424,7 @@ export function makeTuiTurnObserver(deps: TuiTurnObserverDeps): TuiTurnHandle {
     },
     compact_start: async () => {
       endThinkingStatus();
-      await settleIntoNextEntry(`a_${session.eventSeq}_${Date.now()}`);
+      await settleLiveReply();
       setProgressStartedAt(Date.now());
       dispatch({ type: "view/setTurnVerb", verb: "Compacting conversation" });
     },
@@ -319,15 +437,7 @@ export function makeTuiTurnObserver(deps: TuiTurnObserverDeps): TuiTurnHandle {
       if (ev.mode !== "failed") {
         setMainTokenTotals(emptyTokenTotals());
         clearLastUsage();
-        const brokerNow = broker.read();
-        setMainLastContext({
-          inputTokens: 0,
-          outputTokens: 0,
-          cacheReadInputTokens:
-            estimateConversationTokens(session.messages) +
-            estimateHarnessTokens(brokerNow.provider, brokerNow.model),
-          cacheCreationInputTokens: 0,
-        });
+        setMainLastContext(estimatedMainContext(session.messages, broker.read()));
         setContextWarningSuppressed(true);
       }
       setProgressInputTokens(0);
@@ -371,69 +481,24 @@ export function makeTuiTurnObserver(deps: TuiTurnObserverDeps): TuiTurnHandle {
       ]);
     },
     queued_input_drained: async (ev) => {
-      emitQueuedInputDrained(ev.messages);
-      await settleIntoNextEntry(`a_${session.eventSeq}_${Date.now()}`);
+      await settleLiveReply();
+      if (ev.messages.some((msg) => msg.fromVoice)) turnHasSpoken = true;
       const baseId = `qmid_${Date.now()}`;
+      // The drainer made each delivery durable before the model read it, so a row
+      // anchors to its record and a rewind to it cuts exactly that message out.
+      for (const msg of ev.messages) session.append("user_input", { text: msg.text });
       setTranscript((t) => [
         ...t,
-        ...ev.messages.map((msg, i) => ({
-          id: `${baseId}_${i}`,
-          kind: "user" as const,
-          text: msg.text,
-          ...(msg.pastedImages && msg.pastedImages.length > 0
-            ? {
-                images: msg.pastedImages.map((img) => ({
-                  id: img.id,
-                  mediaType: img.mediaType,
-                  ...(img.localPath ? { localPath: img.localPath } : {}),
-                })),
-              }
-            : {}),
-        })),
+        ...ev.messages.map((msg, i) => drainedUserRow(`${baseId}_${i}`, msg, msg.recordUuid)),
       ]);
-      for (const msg of ev.messages) {
-        session.append("user_input", { text: msg.text });
-        const inlineImages = msg.blocks.filter((b) => b.type === "image");
-        const remotePayload =
-          msg.remotePayload && typeof msg.remotePayload === "object"
-            ? (msg.remotePayload as Record<string, unknown>)
-            : null;
-        const remoteAttachments = Array.isArray(remotePayload?.attachments)
-          ? remotePayload.attachments
-          : [];
-        const queueId = remotePayload
-          ? (remotePayload.queueId ?? remotePayload.queue_id ?? remotePayload.id)
-          : undefined;
-        await appendRecord(session, {
-          type: "user_message",
-          ts: nowIso(),
-          content: msg.text,
-          provider: turnState.provider,
-          model: turnState.model,
-          ...(msg.pastedImages && msg.pastedImages.length > 0
-            ? {
-                pastedImages: msg.pastedImages,
-                imagePasteIds: msg.pastedImages.map((img) => img.id),
-              }
-            : {}),
-          ...(remoteAttachments.length > 0 ? { attachments: remoteAttachments } : {}),
-          ...(inlineImages.length > 0 ? { inlineImages } : {}),
-          ...(msg.remotePayload ? { isRemote: true } : {}),
-          ...(typeof queueId === "string" ? { queueId } : {}),
-        });
-      }
+      emitQueuedInputDrained(ev.messages);
     },
     fork_start: (ev) => {
       const callId = ev.parentToolCallId ?? forkToCallIdRef.current.get(ev.forkId);
       if (callId) {
-        agentModelByCallIdRef.current.set(callId, { provider: ev.provider, model: ev.model });
-        setTranscript((entries) =>
-          applyAgentIdentityToTranscript(entries, callId, {
-            model: ev.model,
-            provider: ev.provider,
-            name: ev.name,
-          }),
-        );
+        const { provider, model, signInId } = ev;
+        agentModelByCallIdRef.current.set(callId, { provider, model, signInId });
+        setTranscript((entries) => applyAgentIdentityToTranscript(entries, callId, ev));
       }
     },
     fork_tool_dispatch_start: (ev) => {
@@ -498,55 +563,55 @@ export function makeTuiTurnObserver(deps: TuiTurnObserverDeps): TuiTurnHandle {
       // Settle under the current ID before handing the live slot to the response
       // that follows tool execution. A later tool_dispatch_start flush is empty.
       await committer.flushAssistant();
+      openWaitingRows();
       const nextId = `a_${session.eventSeq}_${ev.turn + 1}`;
       committer.setCurId(nextId);
       setStreamingId(nextId);
     },
     retry_status: (ev) => {
-      if (ev.attempt < 4) {
-        dispatch({ type: "view/setRetryStatus", status: null });
-      } else {
-        dispatch({
-          type: "view/setRetryStatus",
-          status: {
-            attempt: ev.attempt,
-            maxAttempts: ev.maxAttempts,
-            delayMs: ev.delayMs,
-            startedAt: Date.now(),
-            reason: ev.reason,
-            ...(typeof ev.status === "number" ? { status: ev.status } : {}),
-            ...(typeof ev.message === "string" ? { message: ev.message } : {}),
-          },
-        });
-      }
+      dispatch({
+        type: "view/setRetryStatus",
+        status: {
+          attempt: ev.attempt,
+          maxAttempts: ev.maxAttempts,
+          delayMs: ev.delayMs,
+          startedAt: Date.now(),
+          reason: ev.reason,
+          ...(typeof ev.status === "number" ? { status: ev.status } : {}),
+          ...(typeof ev.message === "string" ? { message: ev.message } : {}),
+        },
+      });
     },
     stream_reset: () => {
       // The failed attempt's partial output is void — drop it from the live
       // stream and the transcript before the transparent re-send repaints it.
       endThinkingStatus();
+      setTranscript((entries) =>
+        entries.filter((entry) => !provisionalToolIds.has(entry.id.replace(/^[tr]_/, ""))),
+      );
+      provisionalToolIds.clear();
       committer.reset();
     },
-    error: (ev) => {
+    error: async (ev) => {
       endThinkingStatus();
-      turnHadVisibleOutputRef.current = true;
-      emitPushEvent("error", JSON.stringify({ message: ev.error }));
-      if (ev.meta && ev.meta.errorClass !== "subagent-background") {
-        showErrorPanel(ev.meta);
-      }
+      if (ev.meta?.errorClass !== "subagent-background") turnHadVisibleOutputRef.current = true;
+      await reportTurnError({ message: ev.error, ...(ev.meta ? { meta: ev.meta } : {}) });
     },
-    quota_exhausted: (ev) => {
+    quota_exhausted: async (ev) => {
       endThinkingStatus();
-      // Soft rate-limit exhaustion (429/529 retries spent — e.g. a transient
-      // grok/glm 429 that is NOT usage) is a contained error, never the
-      // plan-quota UI: the provider is already on cooldown, the turn ends on
-      // its own, and the error panel carries the retry context.
-      if (ev.reason === "rate_limited") {
+      // A throttle or a depleted balance cannot be recovered by the usage-window chooser.
+      if (ev.reason === "rate_limited" || ev.meta?.providerContext?.failure === "billing") {
         turnHadVisibleOutputRef.current = true;
-        emitPushEvent("error", JSON.stringify({ message: ev.message }));
-        if (ev.meta) showErrorPanel(ev.meta);
+        await reportTurnError({ message: ev.message, ...(ev.meta ? { meta: ev.meta } : {}) });
         return;
       }
-      handleQuotaExhausted(ev.resetEpochMs);
+      const signedAs = { sessionId: deps.session.id, cwd: deps.session.storageCwd };
+      readResetStatusAtStop(ev, signedAs);
+      handleQuotaExhausted(ev.resetEpochMs, resetProviderAtStop(ev, signedAs));
+      // The chooser is the typed turn's whole answer; a spoken request reads the failure from the record.
+      if (turnHasSpoken || (Array.isArray(session.records) && turnIsSpoken(session.records))) {
+        await reportTurnError({ message: ev.message, ...(ev.meta ? { meta: ev.meta } : {}) });
+      }
     },
     fork_quota_exhausted: (ev) => {
       // A fork's soft rate limit already surfaced as that fork's contained
@@ -556,29 +621,111 @@ export function makeTuiTurnObserver(deps: TuiTurnObserverDeps): TuiTurnHandle {
       handleQuotaExhausted(ev.resetEpochMs);
     },
     fork_retry_status: (ev) => {
-      if (ev.attempt < 4) {
-        dispatch({ type: "view/setRetryStatus", status: null });
-      } else {
-        dispatch({
-          type: "view/setRetryStatus",
-          status: {
-            attempt: ev.attempt,
-            maxAttempts: ev.maxAttempts,
-            delayMs: ev.delayMs,
-            startedAt: Date.now(),
-            reason: ev.reason,
-          },
-        });
-      }
+      dispatch({
+        type: "view/setRetryStatus",
+        status: {
+          attempt: ev.attempt,
+          maxAttempts: ev.maxAttempts,
+          delayMs: ev.delayMs,
+          startedAt: Date.now(),
+          reason: ev.reason,
+        },
+      });
     },
   };
 
   return {
     observer,
     flushAssistant: committer.flushAssistant,
+    settleLiveReply,
     flushUsage: usageTracker.flushUsage,
     flushTurnEnd: usageTracker.flushTurnEnd,
-    freeze: committer.freeze,
+    freeze: () => {
+      stopped = true;
+      // Only a call the conversation already holds is the stop's to close: one
+      // still streaming never reaches the model, so the reply text and the
+      // interruption marker stand for it instead.
+      const recorded = recordedToolUseIds(session.messages);
+      return {
+        textRuns: committer.freeze(),
+        undispatchedTools: [...undispatchedTools.values()].filter((call) => recorded.has(call.id)),
+      };
+    },
+    dropUnstartedRows,
     snapshot: () => ({ ...committer.snapshot(), ...usageTracker.snapshot() }),
+  };
+}
+
+/** A call's row before it starts: no clock yet, so it reads as waiting. */
+function waitingRow(call: UndispatchedToolCall): TranscriptEntry {
+  return { id: `t_${call.id}`, kind: "tool", title: call.title, text: call.input };
+}
+
+function toolCallIdOf(entry: TranscriptEntry): string | null {
+  if (entry.kind !== "tool") return null;
+  const match = /^[trb]_(.+)$/.exec(entry.id);
+  return match?.[1] ?? null;
+}
+
+function recordedToolUseIds(messages: readonly Message[]): Set<string> {
+  const ids = new Set<string>();
+  for (const message of messages) {
+    if (message.role !== "assistant") continue;
+    for (const block of message.content) if (block.type === "tool_use") ids.add(block.id);
+  }
+  return ids;
+}
+
+export function drainedUserRecord(
+  msg: DrainedQueuedMessage,
+  turnState: BrokerState,
+): UserMessageRecord {
+  const inlineImages = msg.blocks.filter((b) => b.type === "image");
+  const remotePayload = isRecord(msg.remotePayload) ? msg.remotePayload : null;
+  const remoteAttachments = Array.isArray(remotePayload?.attachments)
+    ? remotePayload.attachments
+    : [];
+  const remoteId = remotePayload?.queueId ?? remotePayload?.queue_id ?? remotePayload?.id;
+  const queueId = msg.queueId ?? (typeof remoteId === "string" ? remoteId : undefined);
+  return {
+    type: "user_message",
+    ts: nowIso(),
+    content: msg.text,
+    modelContent: msg.blocks,
+    provider: turnState.provider,
+    model: turnState.model,
+    ...(msg.pastedImages && msg.pastedImages.length > 0
+      ? {
+          pastedImages: msg.pastedImages,
+          imagePasteIds: msg.pastedImages.map((img) => img.id),
+        }
+      : {}),
+    ...(remoteAttachments.length > 0 ? { attachments: remoteAttachments } : {}),
+    ...(inlineImages.length > 0 ? { inlineImages } : {}),
+    ...(msg.remotePayload ? { isRemote: true } : {}),
+    ...(msg.fromVoice ? { fromVoice: true } : {}),
+    ...(queueId ? { queueId } : {}),
+  };
+}
+
+export function drainedUserRow(
+  id: string,
+  msg: DrainedQueuedMessage,
+  anchor: string | undefined,
+): TranscriptEntry {
+  return {
+    id,
+    kind: "user",
+    text: msg.fromVoice ? spokenRowText(msg.text) : msg.text,
+    ...(anchor !== undefined ? { anchor } : {}),
+    ...(msg.pastedImages && msg.pastedImages.length > 0
+      ? {
+          images: msg.pastedImages.map((img) => ({
+            id: img.id,
+            mediaType: img.mediaType,
+            ...(img.localPath ? { localPath: img.localPath } : {}),
+          })),
+        }
+      : {}),
   };
 }

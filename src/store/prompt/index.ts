@@ -17,11 +17,6 @@ export interface PromptState {
   // True while the prompt is in `!` bash input mode; the footer renders the
   // "! for shell mode" hint from this.
   readonly bashMode: boolean;
-  /**
-   * The reader turned this draft's keyword off. Per draft, not per session: the
-   * next prompt is a new question and starts opted in again.
-   */
-  readonly keywordDismissed: boolean;
   // A collapsed text paste temporarily takes over the footer's left slot.
   readonly pasteExpandHint: boolean;
   // A short-lived line the prompt speaks on the status row: what a gesture just did
@@ -40,7 +35,6 @@ const initial: PromptState = {
   menuOpen: false,
   search: null,
   bashMode: false,
-  keywordDismissed: false,
   pasteExpandHint: false,
   notice: null,
   editorMode: null,
@@ -66,12 +60,6 @@ export function setPromptSearch(search: PromptSearchState | null): void {
 
 export function setPromptBashMode(bashMode: boolean): void {
   promptStore.setState((prev) => (prev.bashMode === bashMode ? prev : { ...prev, bashMode }));
-}
-
-export function setPromptKeywordDismissed(keywordDismissed: boolean): void {
-  promptStore.setState((prev) =>
-    prev.keywordDismissed === keywordDismissed ? prev : { ...prev, keywordDismissed },
-  );
 }
 
 export function setPromptPasteExpandHint(pasteExpandHint: boolean): void {

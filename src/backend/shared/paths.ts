@@ -15,8 +15,16 @@ export function devicePath(): string {
   return join(remoteHome(), "device.json");
 }
 
+export function installPath(): string {
+  return join(remoteHome(), "install.json");
+}
+
 export function authPath(): string {
   return join(remoteHome(), "auth.json");
+}
+
+export function accountKeyPath(): string {
+  return join(remoteHome(), "account_key.json");
 }
 
 export function peersDir(): string {

@@ -49,7 +49,7 @@ function assertNoTrailingExports(body: Program["body"], metaEnd: number): void {
 }
 
 function assertScriptSize(script: string): void {
-  if (script.length > WORKFLOW_SCRIPT_MAX_BYTES) {
+  if (Buffer.byteLength(script, "utf8") > WORKFLOW_SCRIPT_MAX_BYTES) {
     throw new WorkflowParseError(`Workflow script exceeds ${WORKFLOW_SCRIPT_MAX_BYTES} bytes.`);
   }
 }

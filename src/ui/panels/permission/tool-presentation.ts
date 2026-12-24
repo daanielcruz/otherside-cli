@@ -13,7 +13,10 @@ import {
 import { isMcpToolName } from "@/kernel/mcp/index.ts";
 import { truncateEllipsis } from "@/kernel/std/text/text.ts";
 import { wrapAnsi, wrapProse } from "@/terminal-runtime/text/ansi-wrap.js";
+import { stringWidth } from "@/terminal-runtime/text/cell-width.ts";
 import { renderTextWithStyles } from "@/terminal-runtime/text/color-codes.js";
+import { splitByColumnWidth } from "@/terminal-runtime/text/column-chunks.ts";
+import { computerUseReview } from "@/ui/panels/permission/computer-use.ts";
 import type { LabelSegment } from "@/ui/panels/permission/options.ts";
 import { Color, Glyph } from "@/ui/theme/theme.ts";
 import { displayNameFor } from "@/ui/transcript/tool-render/args.ts";
@@ -26,6 +29,8 @@ const WORKFLOW_DETAIL_CLIP = 72;
 const WORKFLOW_ARGS_CLIP = 120;
 /** Rows of a file preview shown before the question; a longer one reports the rest. */
 const FILE_PREVIEW_ROWS = 20;
+/** Rows of an image prompt shown before the question; a longer one reports the rest. */
+const IMAGE_PROMPT_ROWS = 5;
 
 /**
  * What a workflow costs, stated before it is approved. A run spawns subagents in
@@ -41,31 +46,58 @@ interface McpDisplay {
   description: string;
 }
 
-/** Columns a command, request or other call sits in from the prompt's own rows. */
+/** Columns a call shown as its signature sits in from the prompt's own rows. */
 const CALL_INSET = 2;
 /** Columns a file read sits in: one closer to the rows, since it names a path, not a command. */
 const READ_INSET = 1;
+/** Cells past which a description or request line hangs off the dim rule. */
+const RULED_TEXT_CELLS = 80;
+/** Cells the dim rule and the space after it take ahead of the text. */
+const RULE_LEAD_CELLS = 2;
 
 export interface ToolPresentation {
   title: string;
+  /** The body explains why a complete local review is unavailable. No choices may be drawn. */
+  blocked?: true;
   /** Asked right above the choices; a file the call touches is set bold. */
   question: readonly LabelSegment[];
-  /** The call itself: a command, a request, a file's path. */
+  /** What the call is: its signature, what it is for, a file's path. */
   body: string[];
   /** Columns the body sits in from the prompt's own rows. */
   bodyInset: number;
   /**
-   * A file's new lines or its diff. The body then hugs the title, and the preview
-   * runs edge to edge in a dashed frame directly over the question.
+   * The call's own content in a dashed frame run edge to edge directly over the
+   * question: a command, a fetch's address, a file's new lines or its diff. The body
+   * then hugs the title.
    */
-  preview: string[] | null;
+  framed: string[] | null;
   /** Why this call needs approval, stated between the call and the question. */
   reason: string | null;
   warning: string | null;
 }
 
+/** `width` is the columns the prompt's own rows take; a call set further in takes fewer. */
 export function toolPresentation(pending: PendingPermission, width: number): ToolPresentation {
+  if (isComputerUseReview(pending)) {
+    const review = computerUseReview(pending, width);
+    if (!review) {
+      const body = styledProseLines(
+        "Approval blocked: cannot verify the Computer Use request. Press Esc to decline and ask for a new request.",
+        width,
+        Color.warning,
+      );
+      return { ...callShape("Computer Use", body), blocked: true, reason: null };
+    }
+    return {
+      ...callShape("Computer Use", review.body, { bodyInset: 0, question: review.question }),
+      reason: review.reason,
+    };
+  }
   return { ...callPresentation(pending, width), reason: pending.reason ?? null };
+}
+
+export function isComputerUseReview(pending: PendingPermission): boolean {
+  return pending.localOnly === true && pending.toolName === "ComputerUse";
 }
 
 /**
@@ -92,14 +124,22 @@ function callShape(
     question: plainQuestion(options.question ?? "Do you want to proceed?"),
     body,
     bodyInset: options.bodyInset ?? CALL_INSET,
-    preview: null,
+    framed: null,
     warning: options.warning ?? null,
   };
 }
 
-function callPresentation(pending: PendingPermission, width: number): CallPresentation {
+function callPresentation(pending: PendingPermission, rowWidth: number): CallPresentation {
+  const width = Math.max(1, rowWidth - CALL_INSET);
   const input = inputRecord(pending.input);
   const signature = toolSignature(pending);
+  if (pending.localOnly) {
+    // A space in the quoted text is part of the action, not a word-wrap separator.
+    const body = splitByColumnWidth(signature, width).map(({ text }) =>
+      renderTextWithStyles(text, { color: Color.text }),
+    );
+    return callShape("Tool use", body);
+  }
   const mcp = mcpDisplayFor(pending);
   if (mcp !== null) {
     const body = styledRawLines(
@@ -116,14 +156,19 @@ function callPresentation(pending: PendingPermission, width: number): CallPresen
   switch (pending.toolName) {
     case "Bash": {
       const command = inputString(input, "command");
-      const description = inputString(input, "description");
-      const body = styledRawLines(command.length > 0 ? command : signature, width, Color.text);
-      if (description.length > 0) {
-        body.push(...styledProseLines(description, width, Color.muted));
-      }
-      return callShape("Bash command", body, {
+      const description = inputString(input, "description") || "Run shell command";
+      return {
+        title: "Bash command",
+        question: plainQuestion("Do you want to proceed?"),
+        body: ruledLines(description, rowWidth, Color.muted),
+        bodyInset: 0,
+        framed: ruledLines(
+          command.length > 0 ? command.replaceAll("\t", " ") : signature,
+          rowWidth,
+          Color.text,
+        ),
         warning: command.length > 0 ? destructiveCommandWarning(command) : null,
-      });
+      };
     }
     case "Edit":
     case "MultiEdit":
@@ -140,7 +185,7 @@ function callPresentation(pending: PendingPermission, width: number): CallPresen
         ],
         body: styledRawLines(displayPath(filePath), width, Color.muted),
         bodyInset: 0,
-        preview: previewRows(preview, filePath, width),
+        framed: previewRows(preview, filePath, width),
         warning: null,
       };
     }
@@ -165,30 +210,27 @@ function callPresentation(pending: PendingPermission, width: number): CallPresen
         },
       );
     }
+    case "GenerateImage":
+      return callShape("Generate image", imageRequestBody(input, signature, width));
     case "Workflow":
       return callShape("Dynamic workflow", workflowBody(input, signature, width), {
         question: "Do you want to run it?",
         warning: WORKFLOW_USAGE_WARNING,
       });
     case "WebFetch": {
-      const url = inputString(input, "url");
-      const prompt = inputString(input, "prompt");
-      const request = [
-        `url: ${normalizedUrl(url)}`,
-        ...(prompt.length > 0 ? [`prompt: ${prompt}`] : []),
-      ];
-      return callShape(
-        "Fetch",
-        [
-          ...styledRawLines(request.join("\n"), width, Color.text),
-          ...styledProseLines(
-            `Otherside wants to fetch content from ${hostOf(url)}`,
-            width,
-            Color.muted,
-          ),
-        ],
-        { question: "Do you want to allow Otherside to fetch this content?" },
-      );
+      const url = normalizedUrl(inputString(input, "url"));
+      return {
+        title: "Fetch",
+        question: plainQuestion("Do you want to allow Otherside to fetch this content?"),
+        body: ruledLines(
+          `Otherside wants to fetch content from ${hostOf(url) ?? "this URL"}`,
+          rowWidth,
+          Color.muted,
+        ),
+        bodyInset: 0,
+        framed: ruledLines(`url: ${url}`, rowWidth, Color.text, url),
+        warning: null,
+      };
     }
     case "WebSearch": {
       const query = inputString(input, "query");
@@ -307,10 +349,15 @@ function previewRows(preview: FilePreview, filePath: string, width: number): str
     "content" in preview
       ? numberedRows(preview.content, width)
       : (renderDiffAnsiLines(preview.patch, width, filePath)?.bodyLines ?? []);
-  if (rows.length <= FILE_PREVIEW_ROWS) return rows;
-  const withheld = rows.length - FILE_PREVIEW_ROWS;
+  return clipRows(rows, FILE_PREVIEW_ROWS);
+}
+
+/** The first rows up to the limit, then how many more were left out. */
+function clipRows(rows: string[], limit: number): string[] {
+  if (rows.length <= limit) return rows;
+  const withheld = rows.length - limit;
   return [
-    ...rows.slice(0, FILE_PREVIEW_ROWS),
+    ...rows.slice(0, limit),
     renderTextWithStyles(`… +${withheld} line${withheld === 1 ? "" : "s"}`, { color: Color.muted }),
   ];
 }
@@ -330,7 +377,6 @@ function numberedRows(content: string, width: number): string[] {
   });
 }
 
-/** Rows set between two dashed rules, apart from the prompt's own text. */
 /** The address as it will be requested, e.g. with the path `/` a bare host implies. */
 function normalizedUrl(url: string): string {
   try {
@@ -340,12 +386,45 @@ function normalizedUrl(url: string): string {
   }
 }
 
-function hostOf(url: string): string {
+function hostOf(url: string): string | null {
   try {
-    return new URL(url).hostname;
+    return new URL(url).hostname || null;
   } catch {
-    return url;
+    return null;
   }
+}
+
+/** The prompt the image is drawn from, then the size, background and references it asks for. */
+function imageRequestBody(
+  input: Record<string, unknown>,
+  signature: string,
+  width: number,
+): string[] {
+  const prompt = inputString(input, "prompt").trim();
+  if (prompt.length === 0) return styledRawLines(signature, width, Color.text);
+  const body = clipRows(styledProseLines(prompt, width, Color.text), IMAGE_PROMPT_ROWS);
+  const traits = imageRequestTraits(input);
+  if (traits.length > 0) {
+    body.push(...styledProseLines(traits.join(Glyph.divider), width, Color.muted));
+  }
+  return body;
+}
+
+function imageRequestTraits(input: Record<string, unknown>): string[] {
+  const references = referenceImageCount(input);
+  return [
+    inputString(input, "size"),
+    input.transparent === true ? "transparent" : "",
+    references > 0 ? `${references} reference image${references === 1 ? "" : "s"}` : "",
+  ].filter((trait) => trait.length > 0);
+}
+
+/** Images named by path, else the count of recent conversation images the call reuses. */
+function referenceImageCount(input: Record<string, unknown>): number {
+  const paths = input.referenced_image_paths;
+  if (Array.isArray(paths) && paths.length > 0) return paths.length;
+  const recent = input.num_last_images_to_include;
+  return typeof recent === "number" && Number.isInteger(recent) && recent > 0 ? recent : 0;
 }
 
 /**
@@ -466,6 +545,27 @@ function clipLines(text: string, maxLines: number): string {
   const lines = text.split("\n");
   if (lines.length <= maxLines) return text;
   return `${lines.slice(0, maxLines).join("\n")}…`;
+}
+
+/**
+ * Text that runs over several lines, or past 80 cells on one, hangs off a dim rule so
+ * its rows read as one block; shorter text sits plain. Either way it fills `width`, and a
+ * line keeps its own indentation while the rows it wraps onto start at the text. A
+ * labelled value is measured alone, without the label set before it.
+ */
+function ruledLines(
+  text: string,
+  width: number,
+  color: typeof Color.text,
+  measured = text,
+): string[] {
+  if (!measured.includes("\n") && stringWidth(measured) <= RULED_TEXT_CELLS) {
+    return styledProseLines(text, width, color);
+  }
+  const rule = renderTextWithStyles(Glyph.boxPipe, { dim: true });
+  return styledProseLines(text, Math.max(1, width - RULE_LEAD_CELLS), color).map((line) =>
+    line.length > 0 ? `${rule} ${line}` : rule,
+  );
 }
 
 export function styledRawLines(text: string, width: number, color: typeof Color.text): string[] {

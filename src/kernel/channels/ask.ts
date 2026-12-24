@@ -36,27 +36,6 @@ export function askGroup(questions: GroupQuestion[]): Promise<GroupResult> {
   return channel.ask((id, resolve) => ({ id, questions, resolve }));
 }
 
-export async function askGroupWithDefault(
-  questions: GroupQuestion[],
-  timeoutMs: number,
-  defaultResult: GroupResult,
-): Promise<{ result: GroupResult; timedOut: boolean }> {
-  let timedOut = false;
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const result = await channel.ask((id, resolve) => {
-    timer = setTimeout(
-      () => {
-        timedOut = true;
-        channel.answer(id, defaultResult);
-      },
-      Math.max(0, timeoutMs),
-    );
-    return { id, questions, resolve };
-  });
-  if (timer !== undefined) clearTimeout(timer);
-  return { result, timedOut };
-}
-
 export function resolveGroup(id: string, result: GroupResult): boolean {
   return channel.answer(id, result);
 }

@@ -4,6 +4,10 @@ import {
   buildMergedPhases,
   type MergedPhase,
 } from "@/engine/background/workflows/runtime/progress/merge.ts";
+import {
+  tallyWorkflowProgress,
+  workflowCountText,
+} from "@/engine/background/workflows/runtime/store/progress.ts";
 import type {
   WorkflowAgentStatus,
   WorkflowProgressItem,
@@ -14,6 +18,7 @@ import { formatDuration, formatTokens } from "@/kernel/std/text/format.ts";
 import { pluralize } from "@/kernel/std/text/pluralize.ts";
 import { wrapText } from "@/terminal-runtime/text/plain-wrap.ts";
 import { type AgentDisplayStatus, CROSS, PAUSE_GLYPH, TICK } from "@/ui/chrome/progress/glyphs.ts";
+import { displayRouteModelName } from "@/ui/transcript/tool-render/args.ts";
 
 /**
  * One workflow as the panel shows it, whether it is still running in this session or
@@ -36,6 +41,23 @@ export interface WorkflowListItem {
   phases: WorkflowPhaseSpec[];
   workflowProgress: WorkflowProgressItem[];
   live: boolean;
+  historicalSuccesses?: number;
+}
+
+export interface WorkflowsPanelProps {
+  sessionId?: string;
+  cwd?: string;
+  /** Open directly on this workflow; leaving it closes the panel. */
+  initialDetailItemId?: string;
+}
+export function readWorkflowsPanelProps(props: unknown): WorkflowsPanelProps {
+  if (!props || typeof props !== "object") return {};
+  const out: WorkflowsPanelProps = {};
+  if ("sessionId" in props && typeof props.sessionId === "string") out.sessionId = props.sessionId;
+  if ("cwd" in props && typeof props.cwd === "string") out.cwd = props.cwd;
+  if ("initialDetailItemId" in props && typeof props.initialDetailItemId === "string")
+    out.initialDetailItemId = props.initialDetailItemId;
+  return out;
 }
 
 export const NAME_MAX_CHARS = 50;
@@ -78,6 +100,9 @@ export function liveItem(task: WorkflowTaskLifecycle): WorkflowListItem {
     phases: task.phases ?? [],
     workflowProgress: task.workflowProgress,
     live: true,
+    ...(task.historicalSuccesses !== undefined
+      ? { historicalSuccesses: task.historicalSuccesses }
+      : {}),
   };
 }
 
@@ -87,7 +112,10 @@ export function snapshotItem(snapshot: WorkflowSnapshot): WorkflowListItem {
     runId: snapshot.workflowRunId ?? snapshot.runId,
     name: snapshot.title ?? snapshot.workflowName ?? snapshot.summary ?? snapshot.runId,
     description: snapshot.summary ?? "",
-    status: snapshot.status,
+    status:
+      snapshot.status === "running" && snapshot.leaseLive !== true
+        ? "interrupted"
+        : snapshot.status,
     agentCount: snapshot.agentCount,
     totalTokens: snapshot.totalTokens,
     durationMs: snapshot.durationMs,
@@ -98,7 +126,55 @@ export function snapshotItem(snapshot: WorkflowSnapshot): WorkflowListItem {
     phases: snapshot.phases ?? [],
     workflowProgress: snapshot.workflowProgress,
     live: false,
+    ...(snapshot.historicalSuccesses !== undefined
+      ? { historicalSuccesses: snapshot.historicalSuccesses }
+      : {}),
   };
+}
+
+/** How a resumed run splits its agents: kept from earlier attempts, replayed, and run now. */
+export interface WorkflowRecoveryCounts {
+  preserved: number;
+  reused: number;
+  current: number;
+}
+
+export function workflowRecoveryCounts(item: WorkflowListItem): WorkflowRecoveryCounts | undefined {
+  const preserved = item.historicalSuccesses ?? 0;
+  if (preserved <= 0) return undefined;
+  const agents = item.workflowProgress.filter((entry) => entry.type === "workflow_agent");
+  const reused = agents.filter((entry) => entry.cached).length;
+  const current = agents.filter((entry) => !entry.historical && !entry.cached).length;
+  return { preserved, reused, current };
+}
+
+export function workflowRecoverySummary(item: WorkflowListItem): string | undefined {
+  const counts = workflowRecoveryCounts(item);
+  if (counts === undefined) return undefined;
+  return `${counts.preserved} preserved · ${counts.reused} reused · ${counts.current} current attempt`;
+}
+
+export function recoverableWorkflowAgents(item: WorkflowListItem): WorkflowAgentStatus[] {
+  return item.workflowProgress
+    .filter(
+      (entry): entry is WorkflowAgentStatus =>
+        entry.type === "workflow_agent" &&
+        entry.state === "error" &&
+        !entry.skipped &&
+        !entry.stopped &&
+        !!entry.taskId,
+    )
+    .sort((left, right) => left.index - right.index);
+}
+
+export function canResumeWorkflow(item: WorkflowListItem): boolean {
+  if (!item.scriptPath) return false;
+  return (
+    item.status === "paused" ||
+    item.status === "failed" ||
+    item.status === "killed" ||
+    item.status === "interrupted"
+  );
 }
 
 export function mergedPhases(item: WorkflowListItem): MergedPhase[] {
@@ -120,7 +196,7 @@ export function subtitleText(items: WorkflowListItem[]): string {
 export function statusGlyph(status: WorkflowTaskStatus): string {
   if (status === "completed") return TICK;
   if (status === "failed" || status === "killed") return CROSS;
-  if (status === "paused") return PAUSE_GLYPH;
+  if (status === "paused" || status === "interrupted") return PAUSE_GLYPH;
   return SPINNER_GLYPH;
 }
 
@@ -132,9 +208,11 @@ export function phaseGlyph(status: MergedPhase["status"], index: number): string
 
 export function rowMeta(item: WorkflowListItem): string {
   const parts: string[] = [];
-  if (item.agentCount > 0) {
+  const progress = tallyWorkflowProgress(item.workflowProgress, item.agentCount);
+  if (progress.skippedCount > 0)
+    parts.push(workflowCountText(progress.done, progress.total, progress.skippedCount));
+  else if (item.agentCount > 0)
     parts.push(`${item.agentCount} agent${item.agentCount === 1 ? "" : "s"}`);
-  }
   if (item.totalTokens > 0) parts.push(`${formatTokens(item.totalTokens)} tok`);
   parts.push(formatDuration(item.durationMs));
   return parts.join(META_SEPARATOR);
@@ -171,13 +249,19 @@ export function agentIdleSeconds(
   return seconds >= IDLE_BADGE_MIN_SECONDS ? seconds : null;
 }
 
+export function agentModelName(agent: WorkflowAgentStatus): string | undefined {
+  return agent.route ? displayRouteModelName(agent.route) : agent.model;
+}
+
 export function agentRowMeta(
   agent: WorkflowAgentStatus,
   status: AgentDisplayStatus,
   now: number = Date.now(),
 ): string {
   const parts: string[] = [];
-  if (agent.model) parts.push(agent.model);
+  if (status === "skipped") parts.push("skipped");
+  const model = agentModelName(agent);
+  if (model) parts.push(model);
   if (agent.tokens != null) parts.push(`${formatTokens(agent.tokens)} tok`);
   if (agent.toolCalls != null && agent.toolCalls > 0) {
     parts.push(`${agent.toolCalls} ${pluralize(agent.toolCalls, "tool")}`);

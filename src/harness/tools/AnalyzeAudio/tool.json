@@ -1,0 +1,16 @@
+{
+  "name": "AnalyzeAudio",
+  "description": "Analyze or transcribe a local MP3 audio file using the current provider and model. Returns text only; audio bytes are sent in a separate request, never added to the conversation. Available only on supported audio-analysis routes. Pass an absolute file path and a specific analysis or transcription prompt. MP3 is the only supported format.",
+  "inputSchema": {
+    "type": "object",
+    "properties": {
+      "file_path": {
+        "type": "string",
+        "description": "Absolute path to a regular MP3 audio file."
+      },
+      "prompt": { "type": "string", "description": "What to analyze or transcribe from the audio." }
+    },
+    "required": ["file_path", "prompt"],
+    "additionalProperties": false
+  }
+}

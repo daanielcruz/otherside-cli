@@ -4,7 +4,7 @@ import { printableText } from "@/ui/chrome/key-input.ts";
 
 type ResumeKey = Partial<Key>;
 
-export type ResumeMode = "list" | "search" | "rename" | "preview";
+export type ResumeMode = "list" | "search" | "rename" | "preview" | "confirm";
 
 export type ResumeKeyAction =
   | { type: "enter-search"; seed: string }
@@ -18,10 +18,12 @@ export type ResumeKeyAction =
   | { type: "preview-scroll"; delta: number }
   | { type: "preview-page"; delta: 1 | -1 }
   | { type: "enter-rename" }
+  | { type: "enter-delete" }
   | { type: "rename-append"; text: string }
   | { type: "rename-delete" }
   | { type: "rename-save" }
   | { type: "resume" }
+  | { type: "confirm" }
   | { type: "close" }
   | { type: "none" };
 
@@ -65,6 +67,8 @@ export function resumeKeyAction(
       return previewKeyAction(key);
     case "rename":
       return renameKeyAction(input, key);
+    case "confirm":
+      return confirmKeyAction(key);
   }
 }
 
@@ -72,6 +76,7 @@ function listKeyAction(input: string, key: ResumeKey, context: ResumeKeyContext)
   if (key.escape) return { type: "close" };
   if (key.return) return { type: "resume" };
   if (key.ctrl && (input === "r" || input === "R")) return { type: "enter-rename" };
+  if (key.ctrl && (input === "d" || input === "D")) return { type: "enter-delete" };
   if (key.upArrow) {
     if (context.selectedIndex === 0) return { type: "enter-search", seed: "" };
     return { type: "move", delta: -1 };
@@ -121,5 +126,11 @@ function renameKeyAction(input: string, key: ResumeKey): ResumeKeyAction {
   if (key.ctrl || key.meta) return { type: "none" };
   const typed = printableText(input);
   if (typed.length > 0) return { type: "rename-append", text: typed };
+  return { type: "none" };
+}
+
+function confirmKeyAction(key: ResumeKey): ResumeKeyAction {
+  if (key.escape) return { type: "back-to-list" };
+  if (key.return) return { type: "confirm" };
   return { type: "none" };
 }

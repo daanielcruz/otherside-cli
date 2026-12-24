@@ -1,23 +1,24 @@
-import { MAX_AGENT_SPAWN_DEPTH } from "@/engine/agents/agent-context.ts";
 import { mcpServerSpecName, type SubagentDef } from "@/engine/agents/registry.ts";
 import {
   STRUCTURED_OUTPUT_TOOL_DESCRIPTION,
   STRUCTURED_OUTPUT_TOOL_NAME,
 } from "@/engine/background/subagents/structured-output.ts";
+import { isClaudeMessagesRoute } from "@/engine/providers/_shared/families.ts";
 import * as providers from "@/engine/providers/registry.ts";
 import type { ToolSchema } from "@/engine/tools/contract.ts";
 import { activeDeferredToolNames, declaredSchemasForOverrides } from "@/engine/tools/deferred.ts";
 import { buildAgentInputSchema } from "@/engine/tools/dynamic/Agent.ts";
+import { buildBashInputSchema } from "@/engine/tools/dynamic/Bash.ts";
+import { toolAvailableForRoute } from "@/engine/tools/index.ts";
 import * as toolRegistry from "@/engine/tools/registry.ts";
-import type { ProviderToolDeclaration } from "@/engine/translator/index.ts";
-import { getAssembledTurn } from "@/engine/translator/index.ts";
+import type { AssembledTurnSnapshot, ProviderToolDeclaration } from "@/engine/translator/index.ts";
 import {
   type ProviderToolDescriptionOptions,
   providerToolDescription,
 } from "@/engine/translator/tools.ts";
 import { isMcpToolName } from "@/kernel/mcp/index.ts";
 import type { RequestContext } from "@/kernel/std/types/request.ts";
-import { agentSpawnDepthFromContext } from "./spawn-depth.ts";
+import { inheritedParentTurn } from "./parent-turn.ts";
 import { isAllowedInForkDeclarations } from "./tool-gates.ts";
 import type { ForkSpec } from "./types.ts";
 
@@ -90,20 +91,6 @@ const NAMED_SUBAGENT_TOOL_ORDER = [
   "Write",
 ] as const;
 
-const INHERITED_FORK_TOOL_ORDER = [
-  "Agent",
-  "AskUserQuestion",
-  "Bash",
-  "Edit",
-  "Read",
-  "ReportFindings",
-  "Skill",
-  "ToolSearch",
-  "Workflow",
-  "DeferredToolPlaceholder",
-  "Write",
-] as const;
-
 const DEFERRED_TOOL_PLACEHOLDER: ProviderToolDeclaration = {
   name: "DeferredToolPlaceholder",
   description:
@@ -114,7 +101,10 @@ const DEFERRED_TOOL_PLACEHOLDER: ProviderToolDeclaration = {
 
 function inputSchemaForSubagent(schema: ToolSchema, ctx: RequestContext): Record<string, unknown> {
   if (schema.name === "Agent") {
-    return buildAgentInputSchema(ctx.provider, ctx.orchestrationMode ?? "disabled", false);
+    return buildAgentInputSchema(ctx.provider, ctx.multiProvider === true, false);
+  }
+  if (schema.name === "Bash") {
+    return buildBashInputSchema(false);
   }
   return typeof schema.inputSchema.type === "string"
     ? schema.inputSchema
@@ -127,8 +117,6 @@ function toSubagentDeclaration(schema: ToolSchema, ctx: RequestContext): Provide
     description: forkToolDescription(schema.name, schema.description, {
       providerId: ctx.provider,
       model: ctx.model,
-      orchestrationMode: ctx.orchestrationMode ?? "disabled",
-      session: { id: ctx.sessionId, permissionMode: ctx.permissionMode },
     }),
     input_schema: inputSchemaForSubagent(schema, ctx),
   };
@@ -136,12 +124,6 @@ function toSubagentDeclaration(schema: ToolSchema, ctx: RequestContext): Provide
 
 function isSkillToolName(name: string): boolean {
   return toolRegistry.getNamespace(name)?.startsWith("skill:") ?? false;
-}
-
-function atNestedSpawnCeiling(name: string): boolean {
-  return (
-    (name === "Agent" || name === "Skill") && agentSpawnDepthFromContext() >= MAX_AGENT_SPAWN_DEPTH
-  );
 }
 
 export function withStructuredOutputDeclaration(
@@ -158,84 +140,82 @@ export function withStructuredOutputDeclaration(
   ];
 }
 
+/**
+ * A fork that carries the parent turn declares the parent's tools exactly as
+ * the parent's last request did, in its order and with its descriptions, so
+ * its requests open with the parent's cached prefix. Tools a fork may not run
+ * stay declared and are refused when called. Only what the fork loads with its
+ * own ToolSearch is added, after the parent's tools.
+ */
+function inheritedForkDeclarations(
+  parentTurn: AssembledTurnSnapshot,
+  spec: ForkSpec,
+  ctx: RequestContext,
+): ProviderToolDeclaration[] {
+  const declarations = [...parentTurn.tools];
+  const ownLoads = new Set(activeDeferredToolNames(ctx.agentOwnerId));
+  const implemented = new Set(toolRegistry.list().map((handler) => handler.schema.name));
+  const loadedSchemas = [
+    ...declaredSchemasForOverrides(
+      providers.get(ctx.provider).deferredOverrides(),
+      implemented,
+      ctx.agentOwnerId,
+      ctx,
+    ),
+    ...toolRegistry
+      .list()
+      .map((handler) => handler.schema)
+      .filter((schema) => isMcpToolName(schema.name)),
+  ];
+  for (const schema of loadedSchemas) {
+    if (
+      !ownLoads.has(schema.name) ||
+      !isAllowedInForkDeclarations(schema.name, spec.allowSet, spec, ctx.agentOwnerId) ||
+      declarations.some((declaration) => declaration.name === schema.name)
+    ) {
+      continue;
+    }
+    declarations.push(toSubagentDeclaration(schema, ctx));
+  }
+  // A fork moved to a route that loads no deferred tools drops the placeholder
+  // that keeps deferred loading on.
+  const defersTools = isClaudeMessagesRoute(ctx.provider);
+  return declarations.filter(
+    (declaration) =>
+      toolAvailableForRoute(declaration.name, ctx) &&
+      (defersTools || declaration.name !== DEFERRED_TOOL_PLACEHOLDER.name),
+  );
+}
+
 export function buildSubagentBaseDeclarations(
   spec: ForkSpec,
   ctx: RequestContext,
+  parentTurn: AssembledTurnSnapshot | undefined = inheritedParentTurn(spec, ctx),
 ): {
-  parentTurn: ReturnType<typeof getAssembledTurn>;
+  parentTurn: AssembledTurnSnapshot | undefined;
   declarations: ProviderToolDeclaration[];
 } {
-  const provider = providers.get(ctx.provider);
-  const parentTurn = spec.inheritParentTurn ? getAssembledTurn(ctx.sessionId) : undefined;
   if (parentTurn) {
-    const retainedByName = new Map(
-      parentTurn.tools.map((declaration) => [declaration.name, declaration]),
-    );
-    const declarations = INHERITED_FORK_TOOL_ORDER.flatMap((name) => {
-      if (name === "DeferredToolPlaceholder" && provider.id !== "anthropic") return [];
-      const declaration = retainedByName.get(name);
-      return declaration === undefined || atNestedSpawnCeiling(name) ? [] : [declaration];
-    });
-    for (const declaration of parentTurn.tools) {
-      if (
-        (isMcpToolName(declaration.name) || isSkillToolName(declaration.name)) &&
-        !declarations.some((existing) => existing.name === declaration.name)
-      ) {
-        declarations.push(declaration);
-      }
-    }
-    const implemented = new Set(toolRegistry.list().map((handler) => handler.schema.name));
-    // A parent-turn fork inherits the spawning session's transcript, so the
-    // session's announced tools legitimately belong to its declared set; the
-    // fork's own later ToolSearch loads land in its own scope and union in.
-    const activeDeferred = new Set([
-      ...activeDeferredToolNames(),
-      ...activeDeferredToolNames(ctx.agentOwnerId),
-    ]);
-    const candidateSchemas = new Map(
-      [
-        ...declaredSchemasForOverrides(provider.deferredOverrides(), implemented),
-        ...declaredSchemasForOverrides(provider.deferredOverrides(), implemented, ctx.agentOwnerId),
-      ].map((schema) => [schema.name, schema]),
-    );
-    for (const schema of candidateSchemas.values()) {
-      if (
-        !activeDeferred.has(schema.name) ||
-        !isAllowedInForkDeclarations(schema.name, spec.allowSet, spec, ctx.agentOwnerId) ||
-        declarations.some((declaration) => declaration.name === schema.name)
-      ) {
-        continue;
-      }
-      declarations.push(retainedByName.get(schema.name) ?? toSubagentDeclaration(schema, ctx));
-    }
-    for (const handler of toolRegistry.list()) {
-      const { schema } = handler;
-      if (
-        !isMcpToolName(schema.name) ||
-        !activeDeferred.has(schema.name) ||
-        !isAllowedInForkDeclarations(schema.name, spec.allowSet, spec, ctx.agentOwnerId) ||
-        declarations.some((declaration) => declaration.name === schema.name)
-      ) {
-        continue;
-      }
-      declarations.push(retainedByName.get(schema.name) ?? toSubagentDeclaration(schema, ctx));
-    }
-    return { parentTurn, declarations };
+    return { parentTurn, declarations: inheritedForkDeclarations(parentTurn, spec, ctx) };
   }
 
+  const provider = providers.get(ctx.provider);
   const implemented = new Set(toolRegistry.list().map((handler) => handler.schema.name));
   // Fresh-context agents never saw the parent transcript: only their OWN
   // ToolSearch loads count toward declared deferred extras.
   const activeDeferred = new Set(activeDeferredToolNames(ctx.agentOwnerId));
   const schemasByName = new Map(
-    declaredSchemasForOverrides(provider.deferredOverrides(), implemented, ctx.agentOwnerId).map(
-      (schema) => [schema.name, schema],
-    ),
+    declaredSchemasForOverrides(
+      provider.deferredOverrides(),
+      implemented,
+      ctx.agentOwnerId,
+      ctx,
+    ).map((schema) => [schema.name, schema]),
   );
   const declarations: ProviderToolDeclaration[] = [];
   for (const name of NAMED_SUBAGENT_TOOL_ORDER) {
     if (name === "DeferredToolPlaceholder") {
-      if (provider.id === "anthropic") declarations.push(DEFERRED_TOOL_PLACEHOLDER);
+      if (isClaudeMessagesRoute(provider.id)) declarations.push(DEFERRED_TOOL_PLACEHOLDER);
       continue;
     }
     const schema = schemasByName.get(name);
@@ -250,8 +230,6 @@ export function buildSubagentBaseDeclarations(
       description: forkToolDescription(name, schema.description, {
         providerId: provider.id,
         model: ctx.model,
-        orchestrationMode: ctx.orchestrationMode ?? "disabled",
-        session: { id: ctx.sessionId, permissionMode: ctx.permissionMode },
       }),
       input_schema: inputSchemaForSubagent(schema, ctx),
     });
@@ -271,8 +249,6 @@ export function buildSubagentBaseDeclarations(
       description: forkToolDescription(schema.name, schema.description, {
         providerId: provider.id,
         model: ctx.model,
-        orchestrationMode: ctx.orchestrationMode ?? "disabled",
-        session: { id: ctx.sessionId, permissionMode: ctx.permissionMode },
       }),
       input_schema:
         typeof schema.inputSchema.type === "string"
@@ -284,6 +260,7 @@ export function buildSubagentBaseDeclarations(
     provider.deferredOverrides(),
     implemented,
     ctx.agentOwnerId,
+    ctx,
   )) {
     if (
       !activeDeferred.has(schema.name) ||
@@ -311,5 +288,10 @@ export function buildSubagentBaseDeclarations(
       declarations.push(declaration);
     }
   }
-  return { parentTurn, declarations };
+  return {
+    parentTurn,
+    declarations: declarations.filter((declaration) =>
+      toolAvailableForRoute(declaration.name, ctx),
+    ),
+  };
 }

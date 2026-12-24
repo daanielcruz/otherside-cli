@@ -1,53 +1,58 @@
 import { dequeue } from "@/engine/agents/inbox.ts";
-import { beginUserTurnOnBoard } from "@/engine/background/tasks/board-turns.ts";
-import {
-  isWorkflowEnabled,
-  isWorkflowKeywordTriggerEnabled,
-} from "@/engine/background/workflows/runtime/gate.ts";
+import { isWorkflowEnabled } from "@/engine/background/workflows/runtime/gate.ts";
+import { hasPreTurnMetaToOpenTurn, takePreTurnMetaEntries } from "@/engine/queue/meta-messages.ts";
 import {
   nextUltracodeReminder,
   ULTRACODE_ENTER_FULL,
   ULTRACODE_ENTER_SPARSE,
   ULTRACODE_EXIT,
-  ULTRACODE_KEYWORD_REQUEST,
 } from "@/engine/queue/runtime/markers.ts";
 import {
   type MemoryRecallPrefetch,
   startMemoryRecallPrefetch,
 } from "@/engine/queue/runtime/prefetch.ts";
 import { makeRequestContext } from "@/engine/queue/runtime/request-context.ts";
-import { hasUltracodeKeyword } from "@/engine/queue/runtime/ultracode-directive.ts";
-import { appendRecord } from "@/engine/session/index.ts";
+import { appendRecord, appendRecords, nowIso } from "@/engine/session/index.ts";
+import { metaEntryMessages, metaEntryRecords } from "@/engine/session/meta-message.ts";
 import { outputStyleTurnReminder } from "@/harness/routines/output-styles/built-in.ts";
-import type { AgentEvent, DrainedQueuedMessage } from "@/kernel/std/types/events.ts";
 import type { ContentBlock } from "@/kernel/std/types/message.ts";
-import type { TurnLoopHost } from "./types.ts";
+import type { TurnDirective, TurnLoopHost } from "./types.ts";
+
+/**
+ * A reminder the opening adds after the prompt. A "submission" reminder only
+ * restates the prompt, so it leaves with the prompt when that is revoked; a
+ * "conversation" reminder reports a change already recorded elsewhere (mode marker,
+ * board state), which is not repeated and must outlive the prompt.
+ */
+interface TurnReminder {
+  text: string;
+  scope: "submission" | "conversation";
+}
 
 export interface TurnOpening {
+  /** The turn may use workflows whatever the saved preference: its command asked for one. */
+  workflowRequested: boolean;
   /** False when the turn has nothing to send and the loop should return idle. */
   proceed: boolean;
+  hasUserInput: boolean;
   memoryRecall: MemoryRecallPrefetch | undefined;
   turnState: ReturnType<TurnLoopHost["deps"]["broker"]["read"]>;
 }
 
 /**
- * Assembles the turn's opening user message: queued input, inbox and pending
- * injections, the typed prompt, ultracode reminders,
+ * Assembles the turn's opening user message: inbox and pending injections, the
+ * typed prompt (or the queued batch sent as one), ultracode reminders,
  * and the memory-recall prefetch keyed off the prompt text. Pushes everything
  * onto the session and reports whether the turn owes the model a response.
  */
-export function* openTurnPrompt(input: {
+export function openTurnPrompt(input: {
   host: TurnLoopHost;
   userInput: string | ContentBlock[];
-  keywordText: string | undefined;
-  initialQueuedMessages: DrainedQueuedMessage[];
+  directive: TurnDirective | undefined;
   turnStartPushedMessages: boolean;
   abortSignal: AbortSignal;
-}): Generator<AgentEvent, TurnOpening> {
-  const { host, userInput, keywordText, initialQueuedMessages, turnStartPushedMessages } = input;
-  if (initialQueuedMessages.length > 0) {
-    yield { kind: "queued_input_drained", messages: initialQueuedMessages };
-  }
+}): TurnOpening {
+  const { host, userInput, directive, turnStartPushedMessages } = input;
   drainInbox(host);
   const pendingInjections = host.injections.drain();
   const turnState = host.deps.broker.read();
@@ -60,22 +65,8 @@ export function* openTurnPrompt(input: {
   const inputBlocks: ContentBlock[] = rawInput.filter(
     (b) => b.type !== "text" || b.text.length > 0,
   );
-  // Ultracode reminders evaluate only on the initial regular-user-prompt
-  // pass (a turn that starts with real typed input) and only when the
-  // Workflow tool is enabled; auto-resumes and tool-loop continuations
-  // leave them inert. Each reminder ships as its own user message after
-  // the typed prompt, keyword first, then enter/exit.
-  const reminderTexts: string[] = [];
-  if (
-    inputBlocks.length > 0 &&
-    isWorkflowEnabled(host.deps.config) &&
-    isWorkflowKeywordTriggerEnabled(host.deps.config)
-  ) {
-    const keywordSource = keywordText ?? (typeof userInput === "string" ? userInput : null);
-    if (keywordSource !== null && hasUltracodeKeyword(keywordSource)) {
-      reminderTexts.push(ULTRACODE_KEYWORD_REQUEST);
-    }
-  }
+  const workflowRequested = inputBlocks.length > 0 && directive?.workflowRequested === true;
+  const reminders: TurnReminder[] = [];
   if (inputBlocks.length > 0) {
     const ultracodeActive = turnState.ultracode === true && isWorkflowEnabled(host.deps.config);
     const { reminder, enterRecord, exitRecord } = nextUltracodeReminder(
@@ -83,47 +74,76 @@ export function* openTurnPrompt(input: {
       ultracodeActive,
     );
     if (reminder.kind === "enter") {
-      reminderTexts.push(
-        reminder.reminderType === "full" ? ULTRACODE_ENTER_FULL : ULTRACODE_ENTER_SPARSE,
-      );
+      reminders.push({
+        text: reminder.reminderType === "full" ? ULTRACODE_ENTER_FULL : ULTRACODE_ENTER_SPARSE,
+        scope: "conversation",
+      });
       if (enterRecord) appendRecord(host.deps.session, enterRecord).catch(() => {});
     } else if (reminder.kind === "exit") {
-      reminderTexts.push(ULTRACODE_EXIT);
+      reminders.push({ text: ULTRACODE_EXIT, scope: "conversation" });
       if (exitRecord) appendRecord(host.deps.session, exitRecord).catch(() => {});
     }
-  }
-  // A turn the user started — typed, or queued while the last one ran — advances the
-  // task board: settled tasks retire and open ones left idle are named to the model.
-  if (inputBlocks.length > 0 || initialQueuedMessages.length > 0) {
-    const idleTasks = beginUserTurnOnBoard();
-    if (idleTasks !== null) reminderTexts.push(idleTasks);
   }
   // The active style restates itself on every typed turn; built-ins only.
   if (inputBlocks.length > 0) {
     const styleReminder = outputStyleTurnReminder(host.deps.config.outputStyle);
-    if (styleReminder !== null) reminderTexts.push(styleReminder);
+    if (styleReminder !== null) reminders.push({ text: styleReminder, scope: "submission" });
   }
-  const injectionBlocks: ContentBlock[] =
-    pendingInjections.length > 0 ? [{ type: "text", text: pendingInjections.join("\n\n") }] : [];
-  const finalBlocks = [...injectionBlocks, ...inputBlocks];
   // turn-start drain (urgent_output, deferred_output via emit-queue) was already
   // pushed to session.messages by the caller; if it landed, we MUST keep going
-  // even when finalBlocks is empty — the LLM has new content to respond to.
+  // even when the opening adds nothing — the LLM has new content to respond to.
   // Without this, an auto-resume on workflow completion no-ops and the user has
   // to type to wake the loop.
   const priorMessages = host.deps.session.messages;
   const lastPriorMessage = priorMessages[priorMessages.length - 1];
   const owesAssistantResponse = lastPriorMessage?.role === "user";
-  if (finalBlocks.length === 0 && !turnStartPushedMessages && !owesAssistantResponse) {
-    return { proceed: false, memoryRecall: undefined, turnState };
+  const hasPreTurnMeta = hasPreTurnMetaToOpenTurn(host.deps.session.id);
+  const opensWithContent = pendingInjections.length > 0 || inputBlocks.length > 0 || hasPreTurnMeta;
+  if (!opensWithContent && !turnStartPushedMessages && !owesAssistantResponse) {
+    return {
+      proceed: false,
+      hasUserInput: false,
+      memoryRecall: undefined,
+      turnState,
+      workflowRequested,
+    };
   }
-  if (finalBlocks.length > 0) {
-    host.deps.session.messages.push({ role: "user", content: finalBlocks });
+  const submissionId = host.deps.session.pendingUserSubmissionId;
+  host.deps.session.pendingUserSubmissionId = null;
+  const submissionIdentity = submissionId ? { id: submissionId } : {};
+  // Injections were already taken off their queue, so they never carry the
+  // submission identity: revoking an unanswered prompt must not take them along.
+  if (pendingInjections.length > 0) {
+    host.deps.session.messages.push({
+      role: "user",
+      content: [{ type: "text", text: pendingInjections.join("\n\n") }],
+    });
   }
-  for (const text of reminderTexts) {
+  const preTurnMeta = takePreTurnMetaEntries(host.deps.session.id);
+  if (preTurnMeta.length > 0) {
+    host.deps.session.messages.push(
+      ...metaEntryMessages(preTurnMeta.map((pending) => pending.entry)),
+    );
+    const unrecorded = preTurnMeta
+      .filter((pending) => !pending.recorded)
+      .map((pending) => pending.entry);
+    if (unrecorded.length > 0) {
+      const records = metaEntryRecords(unrecorded, nowIso(), {
+        provider: turnState.provider,
+        model: turnState.model,
+        permissionMode: turnState.permissionMode,
+      });
+      appendRecords(host.deps.session, records).catch(() => {});
+    }
+  }
+  if (inputBlocks.length > 0) {
+    host.deps.session.messages.push({ role: "user", content: inputBlocks, ...submissionIdentity });
+  }
+  for (const { text, scope } of reminders) {
     host.deps.session.messages.push({
       role: "user",
       content: [{ type: "text", text: `<system-reminder>\n${text}\n</system-reminder>` }],
+      ...(scope === "submission" ? submissionIdentity : {}),
     });
   }
   let memoryRecall: MemoryRecallPrefetch | undefined;
@@ -137,11 +157,18 @@ export function* openTurnPrompt(input: {
       cwd: host.deps.session.cwd,
       sessionId: host.deps.session.id,
       config: host.deps.config,
-      makeCtx: () => makeRequestContext(host.deps, host.currentTurnId ?? undefined),
+      makeCtx: () =>
+        makeRequestContext(host.deps, host.currentTurnId ?? undefined, host.currentPromptPosition),
       parentSignal: input.abortSignal,
     });
   }
-  return { proceed: true, memoryRecall, turnState };
+  return {
+    proceed: true,
+    hasUserInput: inputBlocks.length > 0,
+    memoryRecall,
+    turnState,
+    workflowRequested,
+  };
 }
 
 function drainInbox(host: TurnLoopHost): void {

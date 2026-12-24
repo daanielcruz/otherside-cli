@@ -1,24 +1,31 @@
 import { type OverlayName, overlayStore } from "@/store/overlay-stack/index.ts";
+import { createRemoteAccountPanel } from "@/ui/panels/account/string-view.ts";
 import { createAgentsPanel } from "@/ui/panels/agents/string-view.ts";
 import { createBackgroundTasksPanel } from "@/ui/panels/background-tasks/string-view.ts";
 import { createBashesPanel } from "@/ui/panels/bashes/string-view.ts";
 import { createBtwPanel } from "@/ui/panels/btw/string-view.ts";
+import { createComputerUsePanel } from "@/ui/panels/computer-use/string-view.ts";
 import { createConfigPanel } from "@/ui/panels/config/string-view.ts";
-import { createDesignPanel } from "@/ui/panels/design/string-view.ts";
+import { createConversationFallbackPanel } from "@/ui/panels/conversation-fallback/string-view.ts";
 import { createDiffPanel } from "@/ui/panels/diff/string-view.ts";
 import { createEffortPanel } from "@/ui/panels/effort/string-view.ts";
 import { createErrorPanel } from "@/ui/panels/error/string-view.ts";
+import { createExitPanel } from "@/ui/panels/exit/string-view.ts";
+import { createFolderTrustPanel } from "@/ui/panels/folder-trust/string-view.ts";
+import { createGoalPanel } from "@/ui/panels/goal/string-view.ts";
 import { createHelpPanel } from "@/ui/panels/help/string-view.ts";
 import { createHooksPanel } from "@/ui/panels/hooks/string-view.ts";
+import { createImportPanel } from "@/ui/panels/import/string-view.ts";
 import { createLoginPanel } from "@/ui/panels/login/string-view.ts";
 import { createLogoutPanel } from "@/ui/panels/logout/string-view.ts";
 import { createMcpPanel } from "@/ui/panels/mcp/string-view.ts";
+import { createMcpApprovalPanel } from "@/ui/panels/mcp-approval/string-view.ts";
+import { createMemoryPanel } from "@/ui/panels/memory/string-view.ts";
 import { createModelPanel } from "@/ui/panels/model/string-view.ts";
-import { createOrchestrationPanel } from "@/ui/panels/orchestration/string-view.ts";
 import { createPermissionsPanel } from "@/ui/panels/permissions/string-view.ts";
 import { createPluginsPanel } from "@/ui/panels/plugins/string-view.ts";
+import { createQuorumPanel } from "@/ui/panels/quorum/string-view.ts";
 import { createQuotaPanel } from "@/ui/panels/quota/string-view.ts";
-import { createRemotePanel } from "@/ui/panels/remote/string-view.ts";
 import { createResumePanel } from "@/ui/panels/resume/string-view.ts";
 import { createRewindPanel } from "@/ui/panels/rewind/string-view.ts";
 import { createSkillsPanel } from "@/ui/panels/skills/string-view.ts";
@@ -28,7 +35,6 @@ import type {
   StringViewPanelFactory,
 } from "@/ui/panels/string-view-types.ts";
 import { createThemePanel } from "@/ui/panels/theme/string-view.ts";
-import { createUltracodeEffortPanel } from "@/ui/panels/ultracode-effort/string-view.ts";
 import {
   createStatsPanel,
   createStatusPanel,
@@ -49,6 +55,7 @@ const REGISTRY: Partial<{ [K in OverlayName]: StringViewPanelFactory<K> }> = {
   help: createHelpPanel,
   hooks: createHooksPanel,
   effort: createEffortPanel,
+  goal: createGoalPanel,
   diff: createDiffPanel,
   tasks: createBackgroundTasksPanel,
   agents: createAgentsPanel,
@@ -61,21 +68,30 @@ const REGISTRY: Partial<{ [K in OverlayName]: StringViewPanelFactory<K> }> = {
   stats: createStatsPanel,
   mcp: createMcpPanel,
   workflows: createWorkflowsPanel,
-  orchestration: createOrchestrationPanel,
-  remote: createRemotePanel,
+  remote: createRemoteAccountPanel,
   rewind: createRewindPanel,
-  design: createDesignPanel,
   permissions: createPermissionsPanel,
   plugins: createPluginsPanel,
-  "ultracode-effort": createUltracodeEffortPanel,
   login: createLoginPanel,
   logout: createLogoutPanel,
   resume: createResumePanel,
   btw: createBtwPanel,
+  quorum: createQuorumPanel,
+  memory: createMemoryPanel,
+  import: createImportPanel,
+  exit: createExitPanel,
+  folderTrust: createFolderTrustPanel,
+  mcpApproval: createMcpApprovalPanel,
+  conversationFallback: createConversationFallbackPanel,
+  computerUse: createComputerUsePanel,
 };
 
 export function isPortedOverlay(name: string): name is OverlayName {
   return name in REGISTRY;
+}
+
+export function portedOverlayNames(): OverlayName[] {
+  return Object.keys(REGISTRY) as OverlayName[];
 }
 
 /**

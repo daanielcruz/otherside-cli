@@ -2,6 +2,7 @@ import { existsSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
 import type { LspServerSpec } from "@/kernel/lsp/client.ts";
 import { expandPluginRoot } from "@/kernel/std/fs/plugin-root.ts";
+import { substitutePluginConfiguration } from "./configuration.ts";
 import type { LspServerConfig as ManifestLspServerConfig } from "./manifest.ts";
 import type { PluginRegistryEntry } from "./registry.ts";
 import * as plugins from "./registry.ts";
@@ -85,7 +86,21 @@ export function gatherPluginLspServerSpecs(options?: {
     const spec = plugin.manifest.lspServers;
     if (!spec || typeof spec === "string") continue;
     for (const [serverName, server] of Object.entries(spec)) {
-      const adapted = adaptServer(server, plugin.path, existsSyncFn);
+      const substitute = (value: string) => substitutePluginConfiguration(value, pluginId, true);
+      const configured: ManifestLspServerConfig = {
+        ...server,
+        command: substitute(server.command),
+        ...(server.args ? { args: server.args.map(substitute) } : {}),
+        ...(server.env
+          ? {
+              env: Object.fromEntries(
+                Object.entries(server.env).map(([key, value]) => [key, substitute(value)]),
+              ),
+            }
+          : {}),
+        ...(server.cwd ? { cwd: substitute(server.cwd) } : {}),
+      };
+      const adapted = adaptServer(configured, plugin.path, existsSyncFn);
       if (adapted !== null) {
         out.push({ ...adapted, pluginId, serverName } as LspServerSpec);
       }

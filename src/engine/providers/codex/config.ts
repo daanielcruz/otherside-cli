@@ -1,9 +1,28 @@
-import type { ApiProvider, ProviderConfig } from "@/engine/contract/types.ts";
+import type {
+  ApiProvider,
+  ProviderConfig,
+  ProviderServiceContext,
+} from "@/engine/contract/types.ts";
 import { composeFlatMessages } from "@/engine/providers/_shared/compose-flat.ts";
 import { ProviderHttpError } from "@/engine/providers/_shared/retry.ts";
-import { Auth, beginLogin as codexBeginLogin } from "@/engine/providers/codex/auth.ts";
+import {
+  Auth,
+  beginLogin as codexBeginLogin,
+  isCodexTokens,
+} from "@/engine/providers/codex/auth.ts";
+import { CODEX_SPOKEN_VOICES } from "@/engine/providers/codex/conversation/voices.ts";
+import { codexExtraSignIns } from "@/engine/providers/codex/extra-sign-ins.ts";
 import { fingerprint } from "@/engine/providers/codex/fingerprint.ts";
+import {
+  codexLaneFacts,
+  codexLaneFor,
+  codexSignInForQuestion,
+  codexSignInLane,
+  codexSignInModelAvailable,
+  storedCodexLane,
+} from "@/engine/providers/codex/lane.ts";
 import { MODELS } from "@/engine/providers/codex/models.ts";
+import { codexApiKeyForm } from "@/engine/providers/codex/platform/sign-in.ts";
 import { codexPromptAdapter } from "@/engine/providers/codex/prompt-adapter.ts";
 import { translateResponseCodex as translateResponse } from "@/engine/providers/codex/stream.ts";
 import { translateRequestCodex as translateRequest } from "@/engine/providers/codex/translate.ts";
@@ -14,13 +33,28 @@ import {
 } from "@/engine/providers/codex/transport/state.ts";
 import {
   CodexWsConnectionLimitError,
+  CodexWsPreviousResponseNotFoundError,
   isCodexWsConnectionLimitMessage,
+  isCodexWsPreviousResponseNotFoundMessage,
+  PREVIOUS_RESPONSE_NOT_FOUND_CODE,
+  PREVIOUS_RESPONSE_NOT_FOUND_MESSAGE,
   WEBSOCKET_CONNECTION_LIMIT_REACHED_CODE,
   WEBSOCKET_CONNECTION_LIMIT_REACHED_MESSAGE,
 } from "@/engine/providers/codex/transport/ws-router.ts";
+import { resetSessionSocketContinuation } from "@/engine/providers/codex/transport/ws-socket-pool.ts";
 import { searchCodex } from "@/engine/tools/codex.ts";
 import { classifyProviderError } from "@/engine/transport/_infra/classify/classify.ts";
 import { providerDisplayName } from "@/kernel/std/types/provider-ids.ts";
+
+function chatgptServiceReady(ctx: ProviderServiceContext | null): boolean {
+  const signIn = codexSignInForQuestion(ctx);
+  if (!signIn) return false;
+  const lane =
+    signIn.kind === "standard" && ctx?.credentials
+      ? storedCodexLane(ctx.credentials)
+      : codexSignInLane(signIn);
+  return codexLaneFacts(lane).chatgptAccount;
+}
 
 function bodyCarriesConnectionLimit(body: string): boolean {
   if (isCodexWsConnectionLimitMessage(body)) return true;
@@ -29,6 +63,16 @@ function bodyCarriesConnectionLimit(body: string): boolean {
     return parsed.error?.code === WEBSOCKET_CONNECTION_LIMIT_REACHED_CODE;
   } catch {
     return body.includes(`"code":"${WEBSOCKET_CONNECTION_LIMIT_REACHED_CODE}"`);
+  }
+}
+
+function bodyCarriesPreviousResponseNotFound(body: string): boolean {
+  if (isCodexWsPreviousResponseNotFoundMessage(body)) return true;
+  try {
+    const parsed = JSON.parse(body) as { error?: { code?: unknown } };
+    return parsed.error?.code === PREVIOUS_RESPONSE_NOT_FOUND_CODE;
+  } catch {
+    return body.includes(`"code":"${PREVIOUS_RESPONSE_NOT_FOUND_CODE}"`);
   }
 }
 
@@ -56,13 +100,21 @@ export const config: ProviderConfig<"codex-responses"> = {
   provider: PROVIDER,
   legacyModels: MODELS,
   auth: Auth,
-  signupHint: "OAuth — chatgpt.com",
+  signupHint: "ChatGPT OAuth or OpenAI API key — chatgpt.com, platform.openai.com",
   fingerprint,
   translateRequest,
   translateResponse,
   stream: codexStream,
   onCompactionSucceeded: (ctx) => {
+    if (
+      ctx.subagentLabel !== undefined ||
+      ctx.agentOwnerId !== undefined ||
+      ctx.isForkChild === true
+    ) {
+      return;
+    }
     advanceWindow(ctx.sessionId);
+    resetSessionSocketContinuation(ctx.sessionId);
   },
   // No-summary reasoning turns emit zero ProviderEvents for minutes; the WS/HTTP
   // transport deadline (300s per data frame) owns dead-stream detection, so this
@@ -74,7 +126,18 @@ export const config: ProviderConfig<"codex-responses"> = {
     supportsImages: true,
     reasoningHeadlines: true,
   },
-  defaultModelId: "gpt-6-astra",
+  voiceConversation: {
+    ready: (credentials) => {
+      const stored = credentials?.codex;
+      return isCodexTokens(stored) && Boolean(stored.accessToken && stored.accountId);
+    },
+    controls: { speeds: [] },
+    speedMode: "fixed",
+    spokenVoices: CODEX_SPOKEN_VOICES,
+    open: async (opening) =>
+      (await import("./conversation/call.ts")).codexConversationProvider(opening),
+  },
+  defaultModelId: "gpt-6.3-astra",
   fallbackEfforts: {
     levels: ["low", "medium", "high", "xhigh"],
     default: "high",
@@ -86,7 +149,10 @@ export const config: ProviderConfig<"codex-responses"> = {
   },
   promptAdapter: codexPromptAdapter,
   recoverableError: (err, ctx, attempt) => {
-    if (err instanceof CodexWsConnectionLimitError) {
+    if (
+      err instanceof CodexWsConnectionLimitError ||
+      err instanceof CodexWsPreviousResponseNotFoundError
+    ) {
       return { kind: "retry", delayMs: 0, reason: err.message };
     }
     const body = err instanceof ProviderHttpError ? err.body : "";
@@ -95,6 +161,13 @@ export const config: ProviderConfig<"codex-responses"> = {
         kind: "retry",
         delayMs: 0,
         reason: WEBSOCKET_CONNECTION_LIMIT_REACHED_MESSAGE,
+      };
+    }
+    if (body.length > 0 && bodyCarriesPreviousResponseNotFound(body)) {
+      return {
+        kind: "retry",
+        delayMs: 0,
+        reason: PREVIOUS_RESPONSE_NOT_FOUND_MESSAGE,
       };
     }
     // A replayed reasoning encrypted_content blob was rejected (its chain was
@@ -113,8 +186,16 @@ export const config: ProviderConfig<"codex-responses"> = {
       model: ctx.model,
     });
   },
-  usageDetails: { sourceLabel: "ChatGPT OAuth" },
-  beginLogin: { kind: "oauth_pkce", begin: codexBeginLogin },
+  usageDetails: (ctx) => ({ sourceLabel: codexLaneFacts(codexLaneFor(ctx)).sourceLabel }),
+  modelAvailable: (modelId, ctx) => codexSignInModelAvailable(codexSignInForQuestion(ctx), modelId),
+  beginLogin: {
+    kind: "oauth_pkce",
+    begin: codexBeginLogin,
+    forms: [codexApiKeyForm],
+    extraSignIns: codexExtraSignIns(),
+  },
   composeMessages: composeFlatMessages,
   webSearch: searchCodex,
+  webSearchReady: chatgptServiceReady,
+  imageGenerationReady: chatgptServiceReady,
 };

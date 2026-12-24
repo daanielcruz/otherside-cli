@@ -10,11 +10,11 @@ function makeDeps(config: Record<string, unknown>): AgentDeps {
   const broker = {
     read: () => ({
       provider: "codex",
-      model: "gpt-5.6-terra",
+      model: "gpt-6.1-terra",
       effort: null,
       fastMode: false,
       permissionMode: "default",
-      orchestrationMode: "disabled",
+      multiProvider: false,
     }),
   };
   return { session, broker, config } as unknown as AgentDeps;

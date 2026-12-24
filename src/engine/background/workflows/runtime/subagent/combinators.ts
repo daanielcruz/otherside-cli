@@ -1,5 +1,6 @@
 import { toSandboxError } from "@/engine/background/workflows/runtime/sandbox/errors.ts";
 import { errorMessage } from "@/kernel/std/errno.ts";
+import { isWorkflowAgentFailure } from "../failures.ts";
 import {
   WORKFLOW_MAX_PARALLEL_ITEMS,
   type WorkflowSubagentBridgeOptions,
@@ -44,7 +45,8 @@ export function createWorkflowCombinators(
         try {
           return await thunk();
         } catch (error) {
-          options.recordFailure?.(`parallel[${index}]: ${errorMessage(error)}`);
+          if (!isWorkflowAgentFailure(error))
+            options.recordFailure?.(`parallel[${index}]: ${errorMessage(error)}`);
           return null;
         }
       },
@@ -86,13 +88,16 @@ export function createWorkflowCombinators(
           if (value === null) break;
           const stageScope: CacheExecutionScope = {
             path: `${itemScope.path}/stage:${stageIndex}`,
+            legacyPath: `${itemScope.legacyPath}/stage:${stageIndex}`,
             chain: itemScope.chain,
+            callIndex: 0,
             operationIndex: 0,
           };
           try {
             value = await cacheReplay.runInScope(stageScope, () => stage(value, item, index));
           } catch (error) {
-            options.recordFailure?.(`pipeline[${index}]: ${errorMessage(error)}`);
+            if (!isWorkflowAgentFailure(error))
+              options.recordFailure?.(`pipeline[${index}]: ${errorMessage(error)}`);
             return null;
           }
         }

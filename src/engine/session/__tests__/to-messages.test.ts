@@ -1,9 +1,105 @@
 import { describe, expect, it } from "bun:test";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { SessionRecord } from "@/engine/session/record/index.ts";
+import { translateRequestCodex } from "@/engine/providers/codex/translate.ts";
+import {
+  announceAvailability,
+  availabilityNoticeRecord,
+} from "@/engine/session/availability/delivery.ts";
+import {
+  lineToRecords,
+  SessionChain,
+  type SessionRecord,
+  serializeRecord,
+} from "@/engine/session/record/index.ts";
+import { nestedInstructionsReminder } from "@/harness/reminders/nested-instructions.ts";
+import { removeScratch } from "@/kernel/std/testing/remove-scratch.ts";
+import type { ContentBlock, Message } from "@/kernel/std/types/message.ts";
+import type { RequestContext } from "@/kernel/std/types/request.ts";
 import { sessionRecordsToMessages } from "../transcript/to-messages.ts";
+
+describe("conversation-order replay", () => {
+  for (const submission of [false, true]) {
+    for (const scenario of ["tool-only", "text-rounds", "tool-only-rounds"]) {
+      it(`keeps pending user blocks before ${scenario} with submission ${submission}`, () => {
+        const ts = "2026-01-01T00:00:00.000Z";
+        const id = submission ? "input-identity" : undefined;
+        const messages: Message[] = [
+          { role: "user", content: [{ type: "text", text: "inspect" }], ...(id ? { id } : {}) },
+        ];
+        const records: SessionRecord[] = [
+          { type: "user_message", ts, content: "inspect", ...(id ? { submissionId: id } : {}) },
+        ];
+        const notice = announceAvailability(messages, {
+          tools: { builtin: ["WebFetch"], server: [] },
+        });
+        if (!notice) throw new Error("Missing initial notice");
+        records.push(availabilityNoticeRecord(notice));
+        const rounds = scenario === "tool-only" ? 1 : 2;
+        for (let round = 0; round < rounds; round++) {
+          const text = scenario === "text-rounds" ? `Round ${round + 1}` : "";
+          const call: ContentBlock = {
+            type: "tool_use",
+            id: `read-${round}`,
+            name: "Read",
+            input: { file_path: "fixture.txt" },
+          };
+          const result: ContentBlock = {
+            type: "tool_result",
+            tool_use_id: `read-${round}`,
+            content: `Result ${round + 1}`,
+          };
+          records.push({
+            type: "assistant_message",
+            ts,
+            content: text,
+            ...(text ? { textRuns: [{ text, phase: "commentary" }] } : {}),
+            usage: {
+              input_tokens: 10,
+              output_tokens: 5,
+              thought_tokens: 0,
+              cache_read_input_tokens: 0,
+              cache_creation_input_tokens: 0,
+              request_count: 1,
+            },
+          });
+          records.push({
+            type: "tool_call",
+            ts,
+            call_id: `read-${round}`,
+            tool_name: "Read",
+            args: { file_path: "fixture.txt" },
+          });
+          records.push({
+            type: "tool_result",
+            ts,
+            call_id: `read-${round}`,
+            result: `Result ${round + 1}`,
+            is_error: false,
+          });
+          messages.push({
+            role: "assistant",
+            content: [
+              ...(text ? [{ type: "text" as const, text, phase: "commentary" as const }] : []),
+              call,
+            ],
+          });
+          messages.push({ role: "user", content: [result] });
+        }
+        records.push({ type: "assistant_message", ts, content: "Finished" });
+        messages.push({ role: "assistant", content: [{ type: "text", text: "Finished" }] });
+        const shape = (entries: Message[]) =>
+          entries.map((message) => ({
+            role: message.role,
+            content: message.content,
+            ...(message.id ? { id: message.id } : {}),
+          }));
+        expect(shape(sessionRecordsToMessages(records))).toEqual(shape(messages));
+      });
+    }
+  }
+});
 
 describe("sessionRecordsToMessages with content_replacement", () => {
   it("replaces raw tool_result content with replacement sentinel when present", () => {
@@ -211,7 +307,7 @@ describe("sessionRecordsToMessages compaction_mark boundary check", () => {
       const text = block?.type === "text" ? block.text : "";
       expect(text).toContain("spilled summary text");
     } finally {
-      rmSync(dir, { recursive: true, force: true });
+      removeScratch(dir);
     }
   });
 
@@ -230,5 +326,112 @@ describe("sessionRecordsToMessages compaction_mark boundary check", () => {
     ];
 
     expect(() => sessionRecordsToMessages(records)).not.toThrow();
+  });
+
+  it("round-trips multi-phase assistant textRuns through serializeRecord -> lineToRecords -> sessionRecordsToMessages -> translateRequestCodex", () => {
+    const chain = new SessionChain();
+    const stamp = { sessionId: "phase-session", cwd: "/workspace", version: "test" };
+    const record: SessionRecord = {
+      type: "assistant_message",
+      ts: "2026-06-23T00:00:02.000Z",
+      content: "Let me check.\nDone!",
+      textRuns: [
+        { text: "Let me check.\n", phase: "commentary" },
+        { text: "Done!", phase: "final_answer" },
+      ],
+      provider: "codex",
+      model: "gpt-6.1-terra",
+    };
+
+    const line = serializeRecord(record, chain, stamp);
+    expect(line.match(/Let me check\./g)).toHaveLength(1);
+    expect(JSON.parse(line)._os).not.toHaveProperty("textRuns");
+    const decoded = lineToRecords(line);
+    expect(decoded).toHaveLength(1);
+    expect(decoded[0]?.type).toBe("assistant_message");
+    if (decoded[0]?.type === "assistant_message") {
+      expect(decoded[0].content).toBe("Let me check.\nDone!");
+      expect(decoded[0].textRuns).toEqual([
+        { text: "Let me check.\n", phase: "commentary" },
+        { text: "Done!", phase: "final_answer" },
+      ]);
+    }
+
+    const messages = sessionRecordsToMessages(decoded);
+    expect(messages).toHaveLength(1);
+    expect(messages[0]?.content).toEqual([
+      { type: "text", text: "Let me check.\n", phase: "commentary" },
+      { type: "text", text: "Done!", phase: "final_answer" },
+    ]);
+
+    const ctx = {
+      provider: "codex",
+      model: "gpt-6.1-terra",
+      sessionId: "phase-session",
+      cwd: "/workspace",
+      effort: "high",
+      permissionMode: "default",
+    } as unknown as RequestContext;
+    const codexReq = translateRequestCodex(ctx, messages, []) as {
+      input: Array<Record<string, unknown>>;
+    };
+    const assistantItems = codexReq.input.filter(
+      (item) => item.type === "message" && item.role === "assistant",
+    );
+    expect(assistantItems).toEqual([
+      {
+        type: "message",
+        id: expect.stringMatching(/^msg_/),
+        role: "assistant",
+        content: [{ type: "output_text", text: "Let me check.\n" }],
+        phase: "commentary",
+      },
+      {
+        type: "message",
+        id: expect.stringMatching(/^msg_/),
+        role: "assistant",
+        content: [{ type: "output_text", text: "Done!" }],
+        phase: "final_answer",
+      },
+    ]);
+  });
+});
+
+describe("sessionRecordsToMessages with an instruction file a Read pulled in", () => {
+  it("hands the content back right after that turn's results", () => {
+    const path = "/workspace/app/AGENTS.md";
+    const records: SessionRecord[] = [
+      {
+        type: "tool_call",
+        ts: "2026-06-23T00:00:00.000Z",
+        call_id: "call-1",
+        tool_name: "Read",
+        args: { file_path: "/workspace/app/one.ts" },
+      },
+      {
+        type: "tool_result",
+        ts: "2026-06-23T00:00:00.000Z",
+        call_id: "call-1",
+        result: "file body",
+        is_error: false,
+      },
+      {
+        type: "attachment",
+        ts: "2026-06-23T00:00:00.000Z",
+        attachment: {
+          type: "instructions_loaded",
+          path,
+          displayPath: "app/AGENTS.md",
+          content: "app rules",
+        },
+      },
+    ];
+
+    const messages = sessionRecordsToMessages(records);
+    expect(messages).toHaveLength(2);
+    expect(messages[1]?.content).toEqual([
+      { type: "tool_result", tool_use_id: "call-1", content: "file body" },
+      { type: "text", text: nestedInstructionsReminder(path, "app rules") },
+    ]);
   });
 });

@@ -1,11 +1,17 @@
-import { type ProviderId, providerDisplayName } from "@/kernel/std/types/provider-ids.ts";
-import { deleteFor, type ProviderSlug } from "@/kernel/storage/credentials.ts";
+import { signOutOfSessionSignIn } from "@/engine/accounts/session-sign-in.ts";
+import { getActiveSessionId } from "@/engine/background/tasks/output-files.ts";
+import type { ProviderId } from "@/kernel/std/types/provider-ids.ts";
 import type { Broker } from "@/store/app-store/broker.ts";
 import type { KeyEventData } from "@/terminal-runtime/input/key-decoder.js";
 import type { StringViewContext } from "@/terminal-runtime/string-view/component.js";
 import { renderTextWithStyles } from "@/terminal-runtime/text/color-codes.js";
+import { providerSignInName } from "@/ui/chrome/sign-in-name.ts";
 import { readStringViewBrokerState } from "@/ui/chrome/status/string-view-state.ts";
-import { type FooterPanelSpec, renderFooterPanel } from "@/ui/chrome/string-view-panel.ts";
+import {
+  FALLBACK_TERMINAL_ROWS,
+  type FooterPanelSpec,
+  renderFooterPanel,
+} from "@/ui/chrome/string-view-panel.ts";
 import type { StringViewPanel } from "@/ui/panels/string-view-types.ts";
 import { Color } from "@/ui/theme/theme.ts";
 
@@ -17,34 +23,37 @@ export interface LogoutPanelProps {
 }
 
 /**
- * Logout status overlay on the string model. On mount, clears credentials for the
- * active broker provider (`deleteFor`); shows progress, then a success line and
- * exits the process, or an error the user can dismiss with Esc/Enter.
+ * Logout status overlay on the string model. On mount, signs out of the sign-in
+ * the session uses on the active broker provider: its extra sign-in when it has
+ * one, else the standard one. The session stays open; Esc or Enter closes.
  */
 class LogoutPanel implements StringViewPanel {
   private ctx: StringViewContext | undefined;
   private phase: Phase = "running";
   private errorMsg: string | null = null;
   private cancelled = false;
-  private exitTimer: ReturnType<typeof setTimeout> | undefined;
-  private readonly provider: ProviderSlug;
+  /** The number of the sign-in that was removed; null for the standard one. */
+  private removedNumber: number | null = null;
+  private readonly displayProvider: ProviderId;
 
   constructor(
     private readonly close: () => void,
     props?: LogoutPanelProps,
   ) {
-    this.provider = resolveProvider(props);
+    const fromProps = props?.broker?.read().provider;
+    this.displayProvider =
+      typeof fromProps === "string" ? fromProps : readStringViewBrokerState().provider;
   }
 
   mount(ctx: StringViewContext): void {
     this.ctx = ctx;
     this.cancelled = false;
-    void deleteFor(this.provider)
-      .then(() => {
+    void signOutOfSessionSignIn(getActiveSessionId(), this.displayProvider)
+      .then((number) => {
         if (this.cancelled) return;
+        this.removedNumber = number;
         this.phase = "done";
         this.ctx?.requestRender();
-        this.exitTimer = setTimeout(() => process.exit(0), 200);
       })
       .catch((err: unknown) => {
         if (this.cancelled) return;
@@ -57,7 +66,6 @@ class LogoutPanel implements StringViewPanel {
 
   unmount(): void {
     this.cancelled = true;
-    if (this.exitTimer !== undefined) clearTimeout(this.exitTimer);
     this.ctx = undefined;
   }
 
@@ -65,6 +73,7 @@ class LogoutPanel implements StringViewPanel {
     const body = [this.statusLine()];
     const spec: FooterPanelSpec = {
       command: "/logout",
+      maxRows: this.ctx?.terminalRows?.() ?? FALLBACK_TERMINAL_ROWS,
       body,
       footerHints: [["Esc", "close"]],
     };
@@ -93,18 +102,12 @@ class LogoutPanel implements StringViewPanel {
     }
     if (this.phase === "done") {
       return renderTextWithStyles(
-        `Successfully logged out from your ${providerDisplayName(this.provider as ProviderId)} account.`,
+        `Signed out of ${providerSignInName(this.displayProvider, this.removedNumber)}. /model picks another model, /login signs in again.`,
         { color: Color.text },
       );
     }
     return renderTextWithStyles("Logging out…", { color: Color.muted });
   }
-}
-
-function resolveProvider(props?: LogoutPanelProps): ProviderSlug {
-  const fromProps = props?.broker?.read().provider;
-  if (typeof fromProps === "string") return fromProps as ProviderSlug;
-  return readStringViewBrokerState().provider as ProviderSlug;
 }
 
 export function createLogoutPanel(close: () => void, props?: LogoutPanelProps): StringViewPanel {

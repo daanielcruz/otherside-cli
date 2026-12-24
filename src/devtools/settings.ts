@@ -46,6 +46,11 @@ export const DEVTOOL_SETTINGS = {
   },
   gcCadence: { env: "OTHERSIDE_GC_CADENCE", kind: "boolean", default: false },
   gcDiagnostics: { env: "OTHERSIDE_GC_DIAG", kind: "path", default: undefined },
+  goalCheckDiagnostics: {
+    env: "OTHERSIDE_GOAL_CHECK_DIAG",
+    kind: "boolean",
+    default: false,
+  },
   heapDumpAutoMb: {
     env: "OTHERSIDE_HEAPDUMP_AUTO_MB",
     kind: "number",
@@ -76,16 +81,6 @@ export const DEVTOOL_SETTINGS = {
     kind: "boolean",
     default: false,
   },
-  mcpPayloadDiagnostics: {
-    env: "OTHERSIDE_MCP_PAYLOAD_DIAG",
-    kind: "path",
-    default: undefined,
-  },
-  renderCounters: {
-    env: "OTHERSIDE_RENDER_DIAG",
-    kind: "boolean",
-    default: false,
-  },
   diagnosticOutput: {
     env: "OTHERSIDE_RENDER_DIAGNOSTICS",
     kind: "boolean",
@@ -111,6 +106,11 @@ export const DEVTOOL_SETTINGS = {
     kind: "boolean",
     default: false,
   },
+  processGroupDiagnostics: {
+    env: "OTHERSIDE_DEBUG_PROCESS_GROUPS",
+    kind: "boolean",
+    default: false,
+  },
   stallDiagnostics: {
     env: "OTHERSIDE_DEBUG_STALL",
     kind: "boolean",
@@ -127,6 +127,16 @@ export const DEVTOOL_SETTINGS = {
     default: false,
   },
   trace: { env: "OTHERSIDE_TRACE", kind: "boolean", default: false },
+  voicePlaybackDiagnostics: {
+    env: "OTHERSIDE_VOICE_PLAYBACK_DIAG",
+    kind: "boolean",
+    default: false,
+  },
+  voicePlaybackTap: {
+    env: "OTHERSIDE_VOICE_PLAYBACK_TAP",
+    kind: "path",
+    default: undefined,
+  },
   wireDiagnostics: {
     env: "OTHERSIDE_DEBUG_WIRE",
     kind: "boolean",

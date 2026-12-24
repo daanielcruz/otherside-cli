@@ -1,7 +1,7 @@
+import { readCommandForkLaunch } from "@/engine/background/subagents/command-fork-launch.ts";
 import type { ToolResultMeta } from "@/kernel/std/types/message.ts";
+import { isHostedSearchSource } from "@/kernel/std/types/search.ts";
 import { isRecord } from "@/kernel/std/value-guards.ts";
-import { stringWidth } from "@/terminal-runtime";
-import { withUrlLinks } from "@/ui/transcript/entry-text.ts";
 import {
   displayNameFor,
   formatNumberCompact,
@@ -11,17 +11,22 @@ import {
   countLines,
   formatByteSize,
   formatDurationMs,
+  formatMcpResultText,
   mcpSizeWarning,
   normalizeNewlines,
   oneLinePreview,
   trimMultiline,
-  tryFlattenJson,
   tryFormatJsonContent,
-  type UnwrappedTextPayload,
-  unwrapTextPayloadIfPossible,
+  withoutBlankEdgeLines,
 } from "@/ui/transcript/tool-render/format.ts";
 import { removeSandboxViolationsBlock } from "@/ui/transcript/tool-render/shell-output.ts";
 import type { NestedEntry, ToolPayload } from "@/ui/transcript/tool-render/types.ts";
+import {
+  isPageAction,
+  pageActionDone,
+  pageActionTitle,
+  webSearchAction,
+} from "@/ui/transcript/tool-render/web-search-action.ts";
 
 export const TOOL_USE_ERROR_TAG = /^<tool_use_error>([\s\S]*?)<\/tool_use_error>$/;
 export const SANDBOX_VIOLATION_TAG = /<\/?sandbox_violation>/g;
@@ -54,18 +59,6 @@ export function payloadFromError(err: string): ToolPayload {
   return { kind: "preview", text: normalized };
 }
 
-export function mcpTextPayloadPreview(payload: UnwrappedTextPayload): ToolPayload {
-  if (payload.extras.length === 0) return { kind: "preview", text: payload.body };
-  const extrasLine = payload.extras.map(([key, value]) => `${key}: ${value}`).join(" · ");
-  return { kind: "preview", text: `${extrasLine}\n${payload.body}` };
-}
-
-export function mcpFlatPreview(entries: [string, string][]): ToolPayload {
-  const maxKeyWidth = Math.max(...entries.map(([key]) => stringWidth(key)));
-  const lines = entries.map(([key, value]) => `${key.padEnd(maxKeyWidth)}: ${value}`);
-  return { kind: "preview", text: lines.join("\n") };
-}
-
 export interface PayloadFromResultInput {
   name: string;
   content: string;
@@ -74,15 +67,29 @@ export interface PayloadFromResultInput {
 }
 
 export function payloadFromResult(input: PayloadFromResultInput): ToolPayload | null {
-  const { name, content, args, isError = false } = input;
-  const base = basePayloadFromResult(input);
-  if (isError || !name.startsWith("mcp__") || base?.kind !== "preview") return base;
-  const warning = mcpSizeWarning(content);
-  const linked = withUrlLinks(base.text);
-  return { kind: "preview", text: warning ? `${warning}\n${linked}` : linked };
+  if (input.name.startsWith("mcp__")) {
+    if (input.content.length === 0) return null;
+    const warning = input.isError ? null : mcpSizeWarning(input.content);
+    return {
+      kind: "preview",
+      text: warning ? `${warning}\n${input.content}` : input.content,
+      linkUrls: true,
+    };
+  }
+  return basePayloadFromResult(input);
 }
 
 export function payloadFromMeta(meta: ToolResultMeta): ToolPayload | null {
+  if (meta.kind === "mcp") {
+    const text = meta.blocks
+      .map((block) => (block.type === "text" ? block.text : "[Image]"))
+      .join("\n");
+    const warning = mcpSizeWarning(text);
+    return { kind: "mcp", blocks: meta.blocks, ...(warning ? { warning } : {}) };
+  }
+  if (meta.kind === "mcp_background") {
+    return { kind: "hint", text: "Running in the background (↓ to manage)" };
+  }
   if (meta.kind === "bash") {
     if (meta.sed_edit && meta.sed_edit.diff.length > 0) {
       return {
@@ -94,8 +101,24 @@ export function payloadFromMeta(meta: ToolResultMeta): ToolPayload | null {
     return bashPreview(meta);
   }
   if (meta.kind === "read") return readPreview(meta);
+  if (meta.kind === "fetch") return webFetchPreview(meta);
+  if (meta.kind === "web_search") return webSearchPreview(meta);
   if (meta.kind === "image") {
     return { kind: "preview", text: `Read image (${formatByteSize(meta.bytes)})` };
+  }
+  if (meta.kind === "generated_image") {
+    const { imageRef, path, width, height, mediaType, transparent } = meta;
+    return {
+      kind: "image",
+      image: {
+        path,
+        mediaType,
+        transparent,
+        ...(imageRef !== undefined ? { imageRef } : {}),
+        ...(width !== undefined ? { width } : {}),
+        ...(height !== undefined ? { height } : {}),
+      },
+    };
   }
   return null;
 }
@@ -105,6 +128,10 @@ export function basePayloadFromResult(input: PayloadFromResultInput): ToolPayloa
   const parsed = tryParseJson(content);
   if (parsed === undefined) {
     if (name === "Skill" && !isError) {
+      const launch = readCommandForkLaunch(content);
+      if (launch !== null) {
+        return { kind: "preview", text: `Running in the background · agent ${launch.agentId}` };
+      }
       return { kind: "preview", text: "Successfully loaded skill" };
     }
     if (name === "Read" && content.startsWith("File unchanged since last read") && !isError) {
@@ -117,25 +144,32 @@ export function basePayloadFromResult(input: PayloadFromResultInput): ToolPayloa
         text: `Read ${lines} ${lines === 1 ? "line" : "lines"}`,
       };
     }
-    if (name === "TaskOutput") {
-      const preview = taskOutputPreview(content);
-      if (preview !== null) return preview;
-    }
     if (isError) return null;
+    if (name === "WebSearch") return savedSearchTextPreview(content);
+    if (name === "WebFetch") return SAVED_FETCH_PREVIEW;
     return rawTextPreview(content, name.startsWith("mcp__"));
   }
-  if (name.startsWith("mcp__")) {
-    const unwrapped = unwrapTextPayloadIfPossible(content);
-    if (unwrapped !== null) return mcpTextPayloadPreview(unwrapped);
-    const flat = tryFlattenJson(content);
-    if (flat !== null) return mcpFlatPreview(flat);
-    return rawTextPreview(content, true);
-  }
+  if (name.startsWith("mcp__")) return rawTextPreview(content, true);
   switch (name) {
+    case "ComputerUse": {
+      if (!isRecord(parsed)) return null;
+      const goal = isRecord(args) && typeof args.goal === "string" ? args.goal : "Computer Use";
+      const task = typeof parsed.taskId === "string" ? ` · Task ${parsed.taskId}` : "";
+      const state = typeof parsed.state === "string" ? ` · ${parsed.state}` : "";
+      const reason = typeof parsed.reason === "string" ? ` · ${parsed.reason}` : "";
+      const notice =
+        typeof parsed.notice === "string" && parsed.notice ? ` · ${parsed.notice}` : "";
+      const counts = ["checked", "blocked", "approved", "declined"]
+        .flatMap((key) => (typeof parsed[key] === "number" ? [` · ${parsed[key]} ${key}`] : []))
+        .join("");
+      return { kind: "preview", text: `${goal}${task}${state}${reason}${notice}${counts}` };
+    }
     case "Edit":
       return diffPayload(parsed, args) ?? editPreview(parsed);
     case "Write":
-      return diffPayload(parsed, args) ?? writePreview(parsed, args);
+      return isCreatedWriteResult(parsed)
+        ? (writePreview(parsed, args) ?? diffPayload(parsed, args))
+        : (diffPayload(parsed, args) ?? writePreview(parsed, args));
     case "Read":
       return readPreview(parsed) ?? previewPayload(parsed);
     case "Bash":
@@ -149,9 +183,9 @@ export function basePayloadFromResult(input: PayloadFromResultInput): ToolPayloa
     case "SendMessage":
       return sendMessagePreview(parsed) ?? previewPayload(parsed);
     case "WebFetch":
-      return webFetchPreview(parsed) ?? previewPayload(parsed);
+      return webFetchPreview(parsed) ?? SAVED_FETCH_PREVIEW;
     case "WebSearch":
-      return webSearchPreview(parsed) ?? previewPayload(parsed);
+      return webSearchPreview(parsed, { args, isError }) ?? previewPayload(parsed);
     case "NotebookEdit":
       return notebookEditPreview(parsed) ?? previewPayload(parsed);
     default:
@@ -173,7 +207,7 @@ export function tryParseJson(content: string): unknown | undefined {
 export function rawTextPreview(content: string, isMcp = false): ToolPayload | null {
   if (content.length === 0) return null;
   if (isMcp) {
-    return { kind: "preview", text: tryFormatJsonContent(content) };
+    return { kind: "preview", text: formatMcpResultText(content) };
   }
   if (content.includes("\n")) {
     return { kind: "preview", text: trimMultiline(content, 20, 200) };
@@ -204,6 +238,10 @@ export function readFilePathFromArgs(args: unknown): string | undefined {
 }
 
 export function readPreview(result: unknown): ToolPayload | null {
+  // An image read saved without its metadata keeps only the content blocks it returned.
+  if (Array.isArray(result) && result.some((block) => isRecord(block) && block.type === "image")) {
+    return { kind: "preview", text: "Read image" };
+  }
   if (!isRecord(result)) return null;
   if (result.unchanged === true) return { kind: "preview", text: "Unchanged since last read" };
   const kind = typeof result.type === "string" ? result.type : "";
@@ -260,13 +298,17 @@ export function editPreview(result: unknown): ToolPayload | null {
 
 export const WRITE_MAX_LINES_TO_RENDER = 10;
 
+function isCreatedWriteResult(result: unknown): boolean {
+  return isRecord(result) && result.created === true;
+}
+
 export function writeLineCount(
   result: Record<string, unknown>,
   argsContent: string | null,
 ): number | null {
+  if (argsContent !== null) return countLines(argsContent);
   if (typeof result.numLines === "number") return result.numLines;
   if (typeof result.lines === "number") return result.lines;
-  if (argsContent) return countLines(argsContent);
   return null;
 }
 
@@ -278,6 +320,15 @@ export function writePreview(result: unknown, args: unknown): ToolPayload | null
   const lines = writeLineCount(result, argsContent);
   const bytes = typeof result.bytes_written === "number" ? result.bytes_written : null;
 
+  if (lines !== null && fp.length > 0 && argsContent !== null) {
+    return {
+      kind: "write",
+      filePath: fp,
+      numLines: lines,
+      content: argsContent,
+    };
+  }
+
   let header: string;
   if (lines !== null && fp.length > 0) header = `Wrote ${lines} lines to ${fp}`;
   else if (lines !== null) header = `Wrote ${lines} lines`;
@@ -287,13 +338,7 @@ export function writePreview(result: unknown, args: unknown): ToolPayload | null
   else if (fp.length > 0) header = `Wrote ${fp}`;
   else return null;
 
-  if (!argsContent || argsContent.length === 0) return { kind: "preview", text: header };
-  const total = countLines(argsContent);
-  const previewLines = argsContent.split("\n").slice(0, WRITE_MAX_LINES_TO_RENDER).join("\n");
-  const plus = Math.max(0, total - WRITE_MAX_LINES_TO_RENDER);
-  let text = `${header}\n${previewLines}`;
-  if (plus > 0) text += `\n… +${plus} ${plus === 1 ? "line" : "lines"}`;
-  return { kind: "preview", text };
+  return { kind: "preview", text: header };
 }
 
 export function bashPreview(result: unknown): ToolPayload | null {
@@ -329,7 +374,7 @@ export function bashPreview(result: unknown): ToolPayload | null {
     }
   }
   se = removeSandboxViolationsBlock(se);
-  so = tryFormatJsonContent(normalizeNewlines(so));
+  so = tryFormatJsonContent(withoutBlankEdgeLines(normalizeNewlines(so)));
   se = tryFormatJsonContent(normalizeNewlines(se));
   const noOutputExpected = result.no_output_expected === true;
   const returnCodeInterpretation =
@@ -354,38 +399,6 @@ export function bashPreview(result: unknown): ToolPayload | null {
     ...(noOutputExpected ? { noOutputExpected: true } : {}),
     ...(returnCodeInterpretation !== undefined ? { returnCodeInterpretation } : {}),
   };
-}
-
-export function taskOutputPreview(content: string): ToolPayload | null {
-  const tag = (n: string): string | null => {
-    const m = content.match(new RegExp(`<${n}>([\\s\\S]*?)</${n}>`));
-    return m && m[1] !== undefined ? m[1] : null;
-  };
-  const status = tag("retrieval_status");
-  if (status === null) return null;
-  const taskStatus = tag("status");
-  const exitCode = tag("exit_code");
-  const output = tag("output");
-  const error = tag("error");
-
-  const parts: string[] = [];
-  if (status === "not_ready") parts.push("still running");
-  else if (status === "timeout") parts.push("wait timed out");
-  else if (status === "not_found") parts.push("task not found");
-  else if (status === "success") {
-    if (taskStatus) parts.push(taskStatus);
-    if (exitCode !== null) parts.push(`exit ${exitCode}`);
-  } else {
-    parts.push(status);
-  }
-  if (output !== null && output.trim().length > 0) {
-    const lines = countLines(output);
-    parts.push(`${lines} ${lines === 1 ? "line" : "lines"} output`);
-  }
-  if (error !== null && error.trim().length > 0) {
-    parts.push(`error: ${oneLinePreview(error, 60)}`);
-  }
-  return { kind: "preview", text: parts.join(" · ") };
 }
 
 export function skillPreview(result: unknown): ToolPayload | null {
@@ -440,26 +453,86 @@ export function webFetchPreview(result: unknown): ToolPayload | null {
   return null;
 }
 
-export function webSearchPreview(result: unknown): ToolPayload | null {
+/** The call a search result answers: its recorded input, and whether it failed. */
+export interface WebSearchCall {
+  args?: unknown;
+  isError?: boolean;
+}
+
+export function webSearchPreview(result: unknown, call: WebSearchCall = {}): ToolPayload | null {
   if (!isRecord(result)) return null;
+  if (isHostedSearchSource(result.source)) return hostedSearchPreview(result, call);
   const results = Array.isArray(result.results) ? result.results : null;
-  if (!results) return null;
-  if (results.length === 1) {
+  const explicitCount = typeof result.searchCount === "number" ? result.searchCount : null;
+  if (!results && explicitCount === null) return null;
+  if (results?.length === 1) {
     const first = results[0];
     if (typeof first === "string" && first.startsWith("web_search_unavailable")) {
       return { kind: "preview", text: oneLinePreview(first, 240) };
     }
   }
-  let count = 0;
-  for (const v of results) {
-    if (v === null) continue;
-    if (typeof v === "string" && v.length === 0) continue;
-    count++;
-  }
+  const count = explicitCount ?? legacySearchCount(results ?? []);
   const dur = typeof result.durationSeconds === "number" ? result.durationSeconds : 0;
   const time = dur >= 1 ? `${Math.round(dur)}s` : `${Math.round(dur * 1000)}ms`;
   const plural = count === 1 ? "" : "es";
   return { kind: "preview", text: `Did ${count} search${plural} in ${time}` };
+}
+
+// A fetch saved without its display metadata keeps only the page text the model read,
+// which says nothing of the response's size or status.
+const SAVED_FETCH_PREVIEW: ToolPayload = { kind: "preview", text: "Received the page" };
+
+// A search saved without its display metadata keeps only the model-facing text: one
+// `Links:` line per search group, and no duration to report.
+function savedSearchTextPreview(content: string): ToolPayload {
+  const count = Math.max(1, content.match(/^Links: /gm)?.length ?? 0);
+  return { kind: "preview", text: `Did ${count} search${count === 1 ? "" : "es"}` };
+}
+
+function legacySearchCount(results: unknown[]): number {
+  const groups = results.filter((entry) => isRecord(entry) && Array.isArray(entry.content));
+  if (groups.length > 0) return groups.length;
+  return results.some((entry) => entry != null && entry !== "") ? 1 : 0;
+}
+
+function hostedSearchPreview(result: Record<string, unknown>, call: WebSearchCall): ToolPayload {
+  const entries = Array.isArray(result.citations) ? result.citations : [];
+  const sources = entries.filter(
+    (entry): entry is Record<string, unknown> & { url: string } =>
+      isRecord(entry) && typeof entry.url === "string",
+  );
+  // Reading a page or searching inside it cites nothing by itself: the line says what the
+  // action did instead of counting sources it never had.
+  const action = webSearchAction(call.args ?? result);
+  if (isPageAction(action) && sources.length === 0) {
+    const text = call.isError
+      ? (hostedErrorMessage(result) ?? `${pageActionTitle(action)} failed`)
+      : pageActionDone(action);
+    return { kind: "preview", text };
+  }
+  const count = typeof result.resultCount === "number" ? result.resultCount : sources.length;
+  const noun = typeof result.resultCount === "number" ? "result" : "source";
+  const plural = count === 1 ? "" : "s";
+  const duration =
+    !isPageAction(action) && typeof result.durationSeconds === "number"
+      ? ` in ${formatDurationMs(result.durationSeconds * 1000)}`
+      : "";
+  const summary = `${count} ${noun}${plural}${duration}`;
+  const lines = sources.map((source, index) => {
+    const title =
+      typeof source.title === "string" && source.title.length > 0 ? `${source.title} — ` : "";
+    return `${index + 1}. ${title}${source.url}`;
+  });
+  return { kind: "preview", text: [summary, ...lines].join("\n") };
+}
+
+function hostedErrorMessage(result: Record<string, unknown>): string | null {
+  const error = result.error;
+  if (typeof error === "string" && error.length > 0) return oneLinePreview(error, 240);
+  if (isRecord(error) && typeof error.message === "string" && error.message.length > 0) {
+    return oneLinePreview(error.message, 240);
+  }
+  return null;
 }
 
 export function notebookEditPreview(result: unknown): ToolPayload | null {

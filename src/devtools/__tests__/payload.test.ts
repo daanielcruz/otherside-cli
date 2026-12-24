@@ -1,11 +1,12 @@
 import { afterEach, describe, expect, it } from "bun:test";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { recordPayloadDiagnostic } from "@/devtools/payload.ts";
 import { type DispatchEntry, settleDispatch } from "@/engine/queue/runtime/turn/dispatch-settle.ts";
 import type { TurnLoopHost } from "@/engine/queue/runtime/turn/types.ts";
 import { makeQueue } from "@/harness/composer/queue.ts";
 import { AsyncStream } from "@/kernel/std/stream/async.ts";
+import { removeScratch } from "@/kernel/std/testing/remove-scratch.ts";
 import type { AgentEvent } from "@/kernel/std/types/events.ts";
 
 const roots: string[] = [];
@@ -17,7 +18,7 @@ afterEach(() => {
   else process.env.OTHERSIDE_PAYLOAD_DIAG = savedPath;
   if (savedToolResultsPath === undefined) delete process.env.OTHERSIDE_TOOL_RESULTS_DIR;
   else process.env.OTHERSIDE_TOOL_RESULTS_DIR = savedToolResultsPath;
-  for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
+  for (const root of roots.splice(0)) removeScratch(root);
 });
 
 describe("payload diagnostics", () => {
@@ -93,14 +94,11 @@ describe("payload diagnostics", () => {
         lastAutoCompactAttemptTurnId: null,
       },
       sessionAllowedToolPatterns: new Set<string>(),
-      loadedNestedMemoryPaths: new Set<string>(),
-      nestedMemoryByPath: new Map<string, string>(),
       pendingUserInputDrainer: null,
       cancel: () => {},
-      getNestedMemorySnapshot: () => [],
     };
 
-    const outcome = await settleDispatch(host, entry);
+    const outcome = await settleDispatch(host, entry, () => host.cancelled);
 
     expect(outcome.kind).toBe("completed");
     const records = readFileSync(path, "utf8")

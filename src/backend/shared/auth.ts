@@ -1,7 +1,8 @@
 import { existsSync, readFileSync } from "node:fs";
-import { CortexApiError, cortexFetch } from "@/backend/shared/cortex.ts";
+import { CortexApiError, cortexFetch, setDeviceRevokedHandler } from "@/backend/shared/cortex.ts";
 import { authPath, ensureRemoteHome } from "@/backend/shared/paths.ts";
 import { refreshSocketAuth } from "@/backend/shared/realtime.ts";
+import { migrateSessionOwners } from "@/backend/shared/session-crypto.ts";
 import { withFileLock } from "@/kernel/std/fs/file-lock.ts";
 import { atomicWriteFileSync } from "@/kernel/std/fs/secure-fs.ts";
 
@@ -122,12 +123,16 @@ export function clearAuth(): void {
 
 export async function revokeAndClearAuth(): Promise<void> {
   const auth = loadAuth();
+  if (auth) await revokeCredential(auth);
+  clearLocalAuth();
+}
+
+/** Ends a credential on the broker; a failure never blocks the local sign-out around it. */
+export async function revokeCredential(auth: RemoteAuth): Promise<void> {
   try {
-    if (auth) await revokeStoredCredential(auth);
+    await revokeStoredCredential(auth);
   } catch {
     // Local sign-out must remain available while the backend is unreachable.
-  } finally {
-    clearLocalAuth();
   }
 }
 
@@ -148,9 +153,21 @@ async function revokeStoredCredential(auth: RemoteAuth): Promise<void> {
 }
 
 function clearLocalAuth(): void {
-  socketAccessToken = null;
-  nextRefreshAttempt = 0;
-  if (existsSync(authPath())) atomicWriteFileSync(authPath(), "", FILE_MODE);
+  try {
+    migrateSessionOwners();
+  } finally {
+    socketAccessToken = null;
+    nextRefreshAttempt = 0;
+    if (existsSync(authPath())) atomicWriteFileSync(authPath(), "", FILE_MODE);
+  }
+}
+
+/**
+ * Clears the stored credential without issuing a request: the broker already
+ * revoked it, or the caller revokes a copy it captured beforehand.
+ */
+export function clearRevokedAuth(): void {
+  clearLocalAuth();
 }
 
 export function isExpired(auth: RemoteAuth, nowSeconds = Math.floor(Date.now() / 1000)): boolean {
@@ -189,6 +206,10 @@ export function decodeTokenResponse(
 }
 
 let refreshRejected = false;
+/** The credential the broker ended; it is never presented again. */
+let rejectedRefreshToken: string | null = null;
+
+const SIGN_IN_ENDED_STATUSES: ReadonlySet<number> = new Set([401, 410]);
 
 export function isRefreshRejected(): boolean {
   return refreshRejected;
@@ -209,12 +230,16 @@ async function requestRefresh(refreshToken: string, signal: AbortSignal): Promis
       method: "POST",
       body: { refresh_token: refreshToken },
       signal,
+      timeoutMs: REFRESH_REQUEST_TIMEOUT_MS,
     });
     refreshRejected = false;
+    rejectedRefreshToken = null;
     return data;
   } catch (err) {
-    if (err instanceof CortexApiError && err.httpStatus >= 400 && err.httpStatus < 500) {
+    // Only an invalid or revoked sign-in ends it; a rate limit or a timeout is retried later.
+    if (err instanceof CortexApiError && SIGN_IN_ENDED_STATUSES.has(err.httpStatus)) {
       refreshRejected = true;
+      rejectedRefreshToken = refreshToken;
     }
     throw err instanceof Error ? err : new Error(String(err));
   }
@@ -226,6 +251,7 @@ function sameCredentials(left: RemoteAuth, right: RemoteAuth): boolean {
 
 function adoptAuth(auth: RemoteAuth): RemoteAuth {
   refreshRejected = false;
+  rejectedRefreshToken = null;
   if (socketAccessToken === auth.accessToken) return auth;
   socketAccessToken = auth.accessToken;
   void refreshSocketAuth(auth.accessToken).catch(() => {});
@@ -243,10 +269,7 @@ async function refreshSharedAuth(observed: RemoteAuth, force: boolean): Promise<
       if (!sameCredentials(latest, observed)) return adoptAuth(latest);
       if (!force && !isExpired(latest)) return latest;
 
-      const body = await requestRefresh(
-        latest.refreshToken,
-        AbortSignal.any([lockCompromised.signal, AbortSignal.timeout(REFRESH_REQUEST_TIMEOUT_MS)]),
-      );
+      const body = await requestRefresh(latest.refreshToken, lockCompromised.signal);
       const decoded = decodeTokenResponse(body);
       const refreshed: RemoteAuth = {
         ...decoded,
@@ -277,6 +300,7 @@ export async function refreshAuth(auth: RemoteAuth): Promise<RemoteAuth> {
 let inFlightRefresh: Promise<RemoteAuth | null> | null = null;
 
 function coordinateRefresh(auth: RemoteAuth, force: boolean): Promise<RemoteAuth | null> {
+  if (auth.refreshToken === rejectedRefreshToken) return Promise.resolve(null);
   if (Date.now() < nextRefreshAttempt) return Promise.resolve(null);
   if (inFlightRefresh) return inFlightRefresh;
   inFlightRefresh = refreshSharedAuth(auth, force)
@@ -310,3 +334,10 @@ export async function forceRefreshAuth(rejectedAccessToken?: string): Promise<Re
   if (rejectedAccessToken && auth.accessToken !== rejectedAccessToken) return adoptAuth(auth);
   return coordinateRefresh(auth, true);
 }
+
+setDeviceRevokedHandler(async (rejectedAccessToken) => {
+  const auth = loadAuth();
+  if (!auth || (rejectedAccessToken && rejectedAccessToken !== auth.accessToken)) return;
+  const { revokeCurrentAccountTrust } = await import("@/backend/app/account-trust-revocation.ts");
+  revokeCurrentAccountTrust("unpaired");
+});

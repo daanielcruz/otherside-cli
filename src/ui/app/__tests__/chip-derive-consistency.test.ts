@@ -15,7 +15,7 @@ import { buildStatuslineInput, renderNativeStatusline } from "@/ui/chrome/status
 // codex gpt-5.6-terra (window 372_000, compact threshold 334_800) showed
 // "45K available · 88% used" next to "0% until auto-compact · 459351 tokens".
 
-const MODEL = "gpt-5.6-terra";
+const MODEL = "gpt-6-luna";
 const PROVIDER = "codex" as const;
 
 const zeroTotals: TokenTotals = {

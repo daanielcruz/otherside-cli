@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, mock } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -9,9 +9,12 @@ import {
   forceRefreshTokens,
 } from "@/engine/providers/codex/auth.ts";
 import { CLIENT_ID, ORIGINATOR_HTTP, SCOPE } from "@/engine/providers/codex/fingerprint.ts";
+import { type IsolatedTestEnv, isolateTestEnv } from "@/kernel/std/testing/isolate-env.ts";
+import { removeScratch } from "@/kernel/std/testing/remove-scratch.ts";
 import { type CodexTokens, loadFor, saveFor } from "@/kernel/storage/credentials.ts";
 
 let configDir: string;
+let isolatedEnv: IsolatedTestEnv | undefined;
 const originalFetch = global.fetch;
 
 function mockJwt(expSeconds: number): string {
@@ -24,13 +27,14 @@ function mockJwt(expSeconds: number): string {
 describe("codex oauth authorize", () => {
   beforeEach(() => {
     configDir = mkdtempSync(join(tmpdir(), "codex-oauth-test-"));
-    process.env.OTHERSIDE_CONFIG_DIR = configDir;
+    isolatedEnv = isolateTestEnv({ root: configDir, configDir, remoteHomeDir: configDir });
   });
 
   afterEach(() => {
     global.fetch = originalFetch;
-    delete process.env.OTHERSIDE_CONFIG_DIR;
-    rmSync(configDir, { recursive: true, force: true });
+    isolatedEnv?.restore();
+    isolatedEnv = undefined;
+    removeScratch(configDir);
   });
 
   it("emits live Desktop authorize query params and reuses installation id", async () => {
@@ -90,13 +94,14 @@ describe("codex oauth authorize", () => {
 describe("codex oauth refresh", () => {
   beforeEach(() => {
     configDir = mkdtempSync(join(tmpdir(), "codex-oauth-test-"));
-    process.env.OTHERSIDE_CONFIG_DIR = configDir;
+    isolatedEnv = isolateTestEnv({ root: configDir, configDir, remoteHomeDir: configDir });
   });
 
   afterEach(() => {
     global.fetch = originalFetch;
-    delete process.env.OTHERSIDE_CONFIG_DIR;
-    rmSync(configDir, { recursive: true, force: true });
+    isolatedEnv?.restore();
+    isolatedEnv = undefined;
+    removeScratch(configDir);
   });
 
   it("performs exactly one network refresh for concurrent calls inside margin", async () => {
@@ -132,8 +137,7 @@ describe("codex oauth refresh", () => {
     expect(t2.refreshToken).toBe("new_refresh");
 
     const saved = await loadFor("codex");
-    expect(saved?.accessToken).toBe(newAccess);
-    expect(saved?.refreshToken).toBe("new_refresh");
+    expect(saved).toMatchObject({ accessToken: newAccess, refreshToken: "new_refresh" });
   });
 
   it("returns cached tokens on transient failure if still valid", async () => {

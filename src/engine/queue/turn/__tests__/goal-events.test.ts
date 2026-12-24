@@ -10,7 +10,7 @@ describe("goal and turn-ending rows", () => {
       transcript = typeof value === "function" ? value(transcript) : value;
     };
     const handlers = createGoalEventHandlers({
-      session: { id: "session-1", eventSeq: 1, pushHookEvent: () => {} } as never as Session,
+      session: { id: "session-1", eventSeq: 1 } as never as Session,
       setTranscript,
       turnHadVisibleOutputRef: { current: false },
       settleLiveReply: async () => {
@@ -19,15 +19,20 @@ describe("goal and turn-ending rows", () => {
       },
     });
 
-    await handlers.goal_not_met({ condition: "tests pass", iteration: 1, reason: "two failing" });
+    await handlers.goal_verdict({
+      outcome: "not_met",
+      condition: "tests pass",
+      iteration: 1,
+      reason: "two failing",
+    });
     await handlers.turn_notice({ text: "Goal paused · …", level: "notice" });
 
     expect(transcript.map((entry) => entry.kind)).toEqual([
       "assistant",
-      "system",
+      "goal_status",
       "assistant",
       "system",
     ]);
-    expect(transcript[1]?.text).toContain("Goal not yet met");
+    expect(transcript[1]?.text).toBe("Goal not yet met… continuing");
   });
 });

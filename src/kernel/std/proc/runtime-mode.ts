@@ -1,4 +1,4 @@
-export type RuntimeKind = "interactive" | "print" | "piped" | null;
+export type RuntimeKind = "interactive" | "print" | "piped" | "acp" | null;
 
 let current: RuntimeKind = null;
 

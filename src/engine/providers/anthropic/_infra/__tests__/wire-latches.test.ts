@@ -6,6 +6,7 @@ import {
   latchAfkIf,
   latchFastModeIf,
 } from "@/engine/providers/anthropic/_infra/wire-latches.ts";
+import { STANDARD_SIGN_IN } from "@/engine/providers/anthropic/request-sign-in.ts";
 
 describe("wire-latches", () => {
   beforeEach(() => {
@@ -13,38 +14,38 @@ describe("wire-latches", () => {
   });
 
   test("fastMode latch starts false", () => {
-    expect(getFastModeLatched()).toBe(false);
+    expect(getFastModeLatched(STANDARD_SIGN_IN)).toBe(false);
   });
 
-  test("latchFastModeIf(true) flips on first activation", () => {
-    expect(latchFastModeIf(true)).toBe(true);
-    expect(getFastModeLatched()).toBe(true);
+  test("latchFastModeIf(STANDARD_SIGN_IN, true) flips on first activation", () => {
+    expect(latchFastModeIf(STANDARD_SIGN_IN, true)).toBe(true);
+    expect(getFastModeLatched(STANDARD_SIGN_IN)).toBe(true);
   });
 
-  test("latchFastModeIf(false) does NOT flip latch off (sticky)", () => {
-    latchFastModeIf(true);
-    expect(latchFastModeIf(false)).toBe(true);
-    expect(getFastModeLatched()).toBe(true);
+  test("latchFastModeIf(STANDARD_SIGN_IN, false) does NOT flip latch off (sticky)", () => {
+    latchFastModeIf(STANDARD_SIGN_IN, true);
+    expect(latchFastModeIf(STANDARD_SIGN_IN, false)).toBe(true);
+    expect(getFastModeLatched(STANDARD_SIGN_IN)).toBe(true);
   });
 
-  test("latchFastModeIf(false) before any activation keeps latch off", () => {
-    expect(latchFastModeIf(false)).toBe(false);
-    expect(getFastModeLatched()).toBe(false);
+  test("latchFastModeIf(STANDARD_SIGN_IN, false) before any activation keeps latch off", () => {
+    expect(latchFastModeIf(STANDARD_SIGN_IN, false)).toBe(false);
+    expect(getFastModeLatched(STANDARD_SIGN_IN)).toBe(false);
   });
 
   test("afk latch independent of fastMode latch", () => {
-    latchFastModeIf(true);
-    expect(getAfkLatched()).toBe(false);
-    latchAfkIf(true);
-    expect(getAfkLatched()).toBe(true);
-    expect(getFastModeLatched()).toBe(true);
+    latchFastModeIf(STANDARD_SIGN_IN, true);
+    expect(getAfkLatched(STANDARD_SIGN_IN)).toBe(false);
+    latchAfkIf(STANDARD_SIGN_IN, true);
+    expect(getAfkLatched(STANDARD_SIGN_IN)).toBe(true);
+    expect(getFastModeLatched(STANDARD_SIGN_IN)).toBe(true);
   });
 
   test("_resetWireLatchesForTests clears both", () => {
-    latchFastModeIf(true);
-    latchAfkIf(true);
+    latchFastModeIf(STANDARD_SIGN_IN, true);
+    latchAfkIf(STANDARD_SIGN_IN, true);
     _resetWireLatchesForTests();
-    expect(getFastModeLatched()).toBe(false);
-    expect(getAfkLatched()).toBe(false);
+    expect(getFastModeLatched(STANDARD_SIGN_IN)).toBe(false);
+    expect(getAfkLatched(STANDARD_SIGN_IN)).toBe(false);
   });
 });

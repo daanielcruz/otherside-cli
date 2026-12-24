@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { realpath } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -16,6 +16,7 @@ import {
   type SessionWorktreeState,
   stampedWorktreeStateFrom,
 } from "@/engine/session/worktree.ts";
+import { removeScratch } from "@/kernel/std/testing/remove-scratch.ts";
 import type { RequestContext } from "@/kernel/std/types/request.ts";
 
 function git(cwd: string, args: string[]): string {
@@ -98,7 +99,7 @@ beforeAll(() => {
 
 afterAll(() => {
   for (const sessionId of attachedSessions) detachSessionWorktreeHost(sessionId);
-  rmSync(fixtureRoot, { recursive: true, force: true });
+  removeScratch(fixtureRoot);
 });
 
 describe("worktree session persistence (project config)", () => {
@@ -150,7 +151,7 @@ describe("worktree session persistence (project config)", () => {
     const relocatedPath = sessionPathForCwd(created.worktreePath, sessionId);
     expect(existsSync(relocatedPath)).toBe(true);
 
-    rmSync(launchDir, { recursive: true, force: true });
+    removeScratch(launchDir);
     const exited = await exitSessionWorktree(ctx, {
       action: "keep",
       restoreStrategy: "parent-chain",

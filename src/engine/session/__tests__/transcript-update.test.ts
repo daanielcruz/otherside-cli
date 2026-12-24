@@ -1,6 +1,7 @@
 import { describe, expect, it } from "bun:test";
 import {
   applyAgentIdentityToTranscript,
+  nestedCallsOf,
   resolveToolCompletion,
   rewriteClearedToolResults,
 } from "../record/transcript-update.ts";
@@ -11,8 +12,8 @@ function agentEntry(id: string, args: Record<string, unknown>): TranscriptEntry 
 }
 
 describe("applyAgentIdentityToTranscript", () => {
-  it("stamps the resolved name into tier-dispatch args", () => {
-    const entries = [agentEntry("t_c1", { description: "scan", tier: "daimyo" })];
+  it("stamps the resolved name into args that name no subagent_type", () => {
+    const entries = [agentEntry("t_c1", { description: "scan" })];
     const next = applyAgentIdentityToTranscript(entries, "c1", { name: "Generalist" });
     const parsed = JSON.parse(next[0]?.text ?? "{}");
     expect(parsed.subagent_type).toBe("Generalist");
@@ -41,6 +42,24 @@ describe("applyAgentIdentityToTranscript", () => {
 });
 
 describe("resolveToolCompletion", () => {
+  it("carries a completed agent's identity only when the result supplies no replacement", () => {
+    const entries = applyAgentIdentityToTranscript([agentEntry("b_c1", {})], "c1", {
+      provider: "codex",
+      model: "worker",
+      signInId: "x2",
+    });
+    const input = { runningId: "t_c1", backgroundedId: "b_c1", resolved: agentEntry("r_c1", {}) };
+    expect(resolveToolCompletion(entries, input)[0]).toMatchObject({
+      agentRoute: { provider: "codex", model: "worker" },
+      agentSignInId: "x2",
+    });
+    const [rerouted] = resolveToolCompletion(entries, {
+      ...input,
+      resolved: { ...input.resolved, agentRoute: { provider: "xai", model: "worker" } },
+    });
+    expect(rerouted?.agentSignInId).toBeUndefined();
+  });
+
   it("tool completion resolves in place", () => {
     const entries = [agentEntry("b_c1", { status: "backgrounded" })];
     const resolved = agentEntry("r_c1", { status: "completed" });
@@ -50,6 +69,51 @@ describe("resolveToolCompletion", () => {
       resolved,
     });
     expect(next.map((entry) => entry.id)).toEqual(["r_c1"]);
+  });
+
+  it("keeps the input and the agent's calls the running row knew, settled", () => {
+    const running: TranscriptEntry = {
+      id: "t_c1",
+      kind: "tool",
+      title: "Agent",
+      text: '{"description":"probe"}',
+      nested: [
+        { toolName: "Bash", args: { command: "echo one\necho two" }, running: true },
+        {
+          toolName: "mcp__docs__search",
+          args: { q: "x" },
+          running: false,
+          mcpIdentity: { server: "docs", tool: "search" },
+        },
+      ],
+    };
+    const resolved: TranscriptEntry = { id: "r_c1", kind: "tool", title: "Agent", text: "{}" };
+    const [next] = resolveToolCompletion([running], {
+      runningId: "t_c1",
+      backgroundedId: "b_c1",
+      resolved,
+    });
+    expect(next).toEqual({
+      ...resolved,
+      input: '{"description":"probe"}',
+      nested: [
+        { toolName: "Bash", args: { command: "echo one\necho two" }, running: false },
+        {
+          toolName: "mcp__docs__search",
+          args: { q: "x" },
+          running: false,
+          mcpIdentity: { server: "docs", tool: "search" },
+        },
+      ],
+    });
+    expect(nestedCallsOf([running], "t_c1")).toEqual([
+      { toolName: "Bash", args: { command: "echo one\necho two" } },
+      {
+        toolName: "mcp__docs__search",
+        args: { q: "x" },
+        mcpIdentity: { server: "docs", tool: "search" },
+      },
+    ]);
   });
 
   it("tool completion appends when no running entry exists", () => {

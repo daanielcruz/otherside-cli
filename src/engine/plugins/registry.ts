@@ -1,11 +1,12 @@
-import { loadConfigSync, updateConfig } from "@/kernel/config/config.ts";
 import type { HookEvent } from "@/kernel/hooks/events.ts";
 import { handlersFromHookMap, registerHookEntryProvider } from "@/kernel/hooks/handler.ts";
 import type { HookHandler } from "@/kernel/hooks/index.ts";
 import type { HookEntry } from "@/kernel/std/types/hook-entry.ts";
-import { createPluginId, isPluginId, type PluginId, parsePluginId } from "./identity.ts";
+import type { PluginInstallScope } from "./identity.ts";
+import { createPluginId, isPluginId, type PluginId } from "./identity.ts";
 import { findPluginInstallationByPath } from "./installations.ts";
 import type { LoadedPlugin } from "./loader.ts";
+import { readEnabledPlugins, writeEnabledPlugin } from "./settings.ts";
 import { replaceDesiredState } from "./state.ts";
 
 const registry = new Map<PluginId, LoadedPlugin>();
@@ -138,7 +139,7 @@ export function isEnabledSetting(target: string): boolean {
   const result = lookup(target);
   if (result.ok) return !desiredDisabledPlugins.has(result.pluginId);
   if (!isPluginId(target)) return false;
-  return loadConfigSync().enabledPlugins?.[target] !== false;
+  return readEnabledPlugins()[target] !== false;
 }
 
 export function isRuntimeEnabled(target: string): boolean {
@@ -166,50 +167,37 @@ function desiredStateFromPersisted(persisted: Record<string, boolean> | undefine
   return { enabled, disabled };
 }
 
-function removeLegacyName(enabledPlugins: Record<string, boolean>, plugin: LoadedPlugin): void {
-  delete enabledPlugins[plugin.name];
-}
-
-function removeLegacyNameForId(enabledPlugins: Record<string, boolean>, pluginId: PluginId): void {
-  const parsed = parsePluginId(pluginId);
-  if (parsed) delete enabledPlugins[parsed.name];
-}
-
-export async function setEnabled(target: string, enabled: boolean): Promise<boolean> {
+export async function setEnabled(
+  target: string,
+  enabled: boolean,
+  scope: PluginInstallScope = "user",
+): Promise<boolean> {
   const result = lookup(target);
   const fallbackId = !result.ok && isPluginId(target) ? target : undefined;
   if (!result.ok && fallbackId === undefined) return false;
-  const plugin = result.ok ? result.plugin : undefined;
   const pluginId = result.ok ? result.pluginId : fallbackId!;
-  const config = await updateConfig((cfg) => {
-    const enabledPlugins = { ...(cfg.enabledPlugins ?? {}), [pluginId]: enabled };
-    if (plugin) removeLegacyName(enabledPlugins, plugin);
-    else removeLegacyNameForId(enabledPlugins, pluginId);
-    enabledPlugins[pluginId] = enabled;
-    cfg.enabledPlugins = enabledPlugins;
-  });
-  if (enabled) desiredDisabledPlugins.delete(pluginId);
+  writeEnabledPlugin(pluginId, enabled, scope);
+  const persisted = readEnabledPlugins();
+  if (persisted[pluginId] !== false) desiredDisabledPlugins.delete(pluginId);
   else desiredDisabledPlugins.add(pluginId);
-  replaceDesiredState(desiredStateFromPersisted(config.enabledPlugins));
+  replaceDesiredState(desiredStateFromPersisted(persisted));
   return true;
 }
 
-export async function clearEnabledSetting(target: string): Promise<void> {
+export async function clearEnabledSetting(
+  target: string,
+  scope: PluginInstallScope = "user",
+  cwd?: string,
+): Promise<void> {
   const result = lookup(target);
   const fallbackId = !result.ok && isPluginId(target) ? target : undefined;
   if (!result.ok && fallbackId === undefined) return;
-  const plugin = result.ok ? result.plugin : undefined;
   const pluginId = result.ok ? result.pluginId : fallbackId!;
-  const config = await updateConfig((cfg) => {
-    if (!cfg.enabledPlugins) return;
-    const enabledPlugins = { ...cfg.enabledPlugins };
-    delete enabledPlugins[pluginId];
-    if (plugin) removeLegacyName(enabledPlugins, plugin);
-    else removeLegacyNameForId(enabledPlugins, pluginId);
-    cfg.enabledPlugins = enabledPlugins;
-  });
-  desiredDisabledPlugins.delete(pluginId);
-  replaceDesiredState(desiredStateFromPersisted(config.enabledPlugins));
+  writeEnabledPlugin(pluginId, undefined, scope, cwd);
+  const persisted = readEnabledPlugins(cwd);
+  if (persisted[pluginId] === false) desiredDisabledPlugins.add(pluginId);
+  else desiredDisabledPlugins.delete(pluginId);
+  replaceDesiredState(desiredStateFromPersisted(persisted));
 }
 
 export function applyPersistedEnabledState(

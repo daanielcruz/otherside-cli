@@ -43,6 +43,8 @@ export interface WrapLinuxParams {
   bwrapPath?: string;
   mandatoryDenySearchDepth?: number;
   tmpdir?: string;
+  /** The session's project folder: relative patterns resolve from it and its protected files stay read-only. */
+  projectDir: string;
 }
 
 export interface WrapLinuxResult {
@@ -104,9 +106,12 @@ interface FsArgsParams {
   writeConfig?: LinuxWriteConfig;
   allowGitConfig: boolean;
   mandatoryDenySearchDepth: number;
+  projectDir: string;
 }
 
 function generateFilesystemArgs(params: FsArgsParams): string[] {
+  const normalize = (pattern: string): string =>
+    normalizePathForSandbox(pattern, params.projectDir);
   const args: string[] = [];
   const allowedWritePaths: string[] = [];
   const denyWriteArgs: string[] = [];
@@ -114,7 +119,7 @@ function generateFilesystemArgs(params: FsArgsParams): string[] {
   if (params.writeConfig) {
     args.push("--ro-bind", "/", "/");
     for (const pattern of params.writeConfig.allowOnly) {
-      const normalized = normalizePathForSandbox(pattern);
+      const normalized = normalize(pattern);
       if (normalized.startsWith("/dev/")) continue;
       if (!existsSync(normalized)) continue;
       try {
@@ -130,13 +135,14 @@ function generateFilesystemArgs(params: FsArgsParams): string[] {
     const denyPaths = [
       ...(params.writeConfig.denyWithinAllow ?? []),
       ...linuxGetMandatoryDenyPaths({
+        cwd: params.projectDir,
         maxDepth: params.mandatoryDenySearchDepth,
         allowGitConfig: params.allowGitConfig,
       }),
     ];
     const seenDenyWrite = new Set<string>();
     for (const pattern of denyPaths) {
-      const normalized = normalizePathForSandbox(pattern);
+      const normalized = normalize(pattern);
       if (seenDenyWrite.has(normalized)) continue;
       seenDenyWrite.add(normalized);
       if (normalized.startsWith("/dev/")) continue;
@@ -176,11 +182,11 @@ function generateFilesystemArgs(params: FsArgsParams): string[] {
   }
 
   const readDenyPaths: string[] = [];
-  const readAllowPaths = (params.readConfig?.allowWithinDeny ?? []).map(normalizePathForSandbox);
+  const readAllowPaths = (params.readConfig?.allowWithinDeny ?? []).map(normalize);
   const maskedFiles = new Set<string>();
   const rootSkip = new Set(["proc", "dev", "sys"]);
   for (const p of params.readConfig?.denyOnly ?? []) {
-    if (normalizePathForSandbox(p) === "/") {
+    if (normalize(p) === "/") {
       for (const child of readdirSync("/")) {
         if (!rootSkip.has(child)) readDenyPaths.push(`/${child}`);
       }
@@ -190,7 +196,7 @@ function generateFilesystemArgs(params: FsArgsParams): string[] {
   }
   if (existsSync("/etc/ssh/ssh_config.d")) readDenyPaths.push("/etc/ssh/ssh_config.d");
   const normalizedDenyPaths = readDenyPaths
-    .map(normalizePathForSandbox)
+    .map(normalize)
     .sort((a, b) => a.split("/").length - b.split("/").length);
 
   for (const normalized of normalizedDenyPaths) {
@@ -241,27 +247,8 @@ export function wrapCommandWithSandboxLinux(params: WrapLinuxParams): WrapLinuxR
     return { wrapped: params.command, sandboxed: false };
   }
   activeSandboxCount++;
-  const bwrapArgs: string[] = ["--new-session", "--die-with-parent"];
   try {
-    if (needsNetworkRestriction) bwrapArgs.push("--unshare-net");
-    if (params.tmpdir) {
-      bwrapArgs.push("--setenv", "TMPDIR", params.tmpdir);
-      bwrapArgs.push("--setenv", "TMPPREFIX", `${params.tmpdir}/zsh`);
-    }
-    const fsArgs = generateFilesystemArgs({
-      ...(params.readConfig ? { readConfig: params.readConfig } : {}),
-      ...(params.writeConfig ? { writeConfig: params.writeConfig } : {}),
-      allowGitConfig: params.allowGitConfig === true,
-      mandatoryDenySearchDepth: params.mandatoryDenySearchDepth ?? 3,
-    });
-    bwrapArgs.push(...fsArgs);
-    bwrapArgs.push("--dev", "/dev");
-    bwrapArgs.push("--unshare-pid");
-    if (!params.enableWeakerNestedSandbox) {
-      bwrapArgs.push("--proc", "/proc");
-    } else {
-      bwrapArgs.push("--unshare-user", "--bind", "/proc", "/proc");
-    }
+    const bwrapArgs = linuxSandboxArgs(params);
     const shellName = params.binShell || "bash";
     const shell = whichSync(shellName);
     if (!shell) throw new Error(`Shell '${shellName}' not found in PATH`);
@@ -272,6 +259,34 @@ export function wrapCommandWithSandboxLinux(params: WrapLinuxParams): WrapLinuxR
     if (activeSandboxCount > 0) activeSandboxCount--;
     throw error;
   }
+}
+
+/** The bwrap options for a sandboxed child, ending before the `--` that names the program. */
+export function linuxSandboxArgs(
+  params: Omit<WrapLinuxParams, "command" | "binShell" | "bwrapPath">,
+): string[] {
+  const bwrapArgs: string[] = ["--new-session", "--die-with-parent"];
+  if (params.needsNetworkRestriction === true) bwrapArgs.push("--unshare-net");
+  if (params.tmpdir) {
+    bwrapArgs.push("--setenv", "TMPDIR", params.tmpdir);
+    bwrapArgs.push("--setenv", "TMPPREFIX", `${params.tmpdir}/zsh`);
+  }
+  const fsArgs = generateFilesystemArgs({
+    ...(params.readConfig ? { readConfig: params.readConfig } : {}),
+    ...(params.writeConfig ? { writeConfig: params.writeConfig } : {}),
+    allowGitConfig: params.allowGitConfig === true,
+    mandatoryDenySearchDepth: params.mandatoryDenySearchDepth ?? 3,
+    projectDir: params.projectDir,
+  });
+  bwrapArgs.push(...fsArgs);
+  bwrapArgs.push("--dev", "/dev");
+  bwrapArgs.push("--unshare-pid");
+  if (!params.enableWeakerNestedSandbox) {
+    bwrapArgs.push("--proc", "/proc");
+  } else {
+    bwrapArgs.push("--unshare-user", "--bind", "/proc", "/proc");
+  }
+  return bwrapArgs;
 }
 
 export function getLinuxDependencyStatus(opts?: { bwrapPath?: string }): {

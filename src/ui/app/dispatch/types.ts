@@ -5,16 +5,15 @@ import type { createClearTranscript } from "@/engine/session/clear-transcript.ts
 import type { Session } from "@/engine/session/index.ts";
 import type { RecordProviderUsageFn } from "@/engine/session/usage/record-provider-usage.ts";
 import type { ContextUsageSnapshot } from "@/engine/session/usage/snapshot.ts";
-import type { ErrorActionId, ErrorMeta } from "@/engine/transport/error-meta.ts";
-import type { UserConfig } from "@/kernel/config/config.ts";
 import type { MacrotaskBatch } from "@/kernel/std/perf/macrotask-batch.ts";
 import type { AutoClearDispatch } from "@/kernel/std/state/auto-clear-dispatch.ts";
-import type { ContentBlock } from "@/kernel/std/types/message.ts";
 import type { PasteStore } from "@/kernel/std/types/paste.ts";
 import type { ProviderId } from "@/kernel/std/types/provider-ids.ts";
 import type { MutableRef, StateSetter } from "@/kernel/std/types/state.ts";
 import type { Broker } from "@/store/app-store/broker.ts";
+import type { RunSubmittedTurn } from "@/store/turn-run/index.ts";
 import type { AgentTranscriptHelpers } from "@/ui/app/agent-transcript.ts";
+import type { ShowDismissibleError } from "@/ui/app/dispatch/dismissible-error.ts";
 import type { createApplySlashResult } from "@/ui/app/dispatch/slash-result.ts";
 import type { createPendingInputDrainer } from "@/ui/app/drain/pending-input-drainer.ts";
 import type { createPostTurnDrain } from "@/ui/app/drain/post-turn.ts";
@@ -28,7 +27,6 @@ export interface DispatchLoopDeps {
   agent: Agent;
   version: string;
   exit: (error?: Error) => void;
-  runtimeConfig: UserConfig;
   transcript: readonly TranscriptEntry[];
   mainLastContext: ContextUsageSnapshot;
   turnGuard: TurnGuard;
@@ -39,6 +37,7 @@ export interface DispatchLoopDeps {
   applySlashResult: ReturnType<typeof createApplySlashResult>;
   runBtwTurn: (question: string) => Promise<void>;
   enterBtwMode: (question: string) => void;
+  reopenBtwMode?: () => boolean;
   recordProviderUsage: RecordProviderUsageFn;
   slashLifecycle: { onSessionFinalize: (handler: () => void | Promise<void>) => void };
   pushQueued: (text: string) => void;
@@ -61,14 +60,14 @@ export interface DispatchLoopDeps {
   setMainLastContext: UsageSetters["setMainLastContext"];
   setProgressInputTokens: StateSetter<number>;
   setProgressStartedAt: StateSetter<number | null>;
-  setTasksExpanded: StateSetter<boolean>;
   setContextWarningSuppressed: StateSetter<boolean>;
   setConfigInitialTab: (tab: "details" | "config" | undefined) => void;
   setLoginInitialProvider: StateSetter<ProviderId | undefined>;
-  showErrorPanel: (meta: ErrorMeta) => void;
-  handleQuotaExhausted: (resetEpochMs: number | null) => void;
+  showDismissibleError: ShowDismissibleError;
+  handleQuotaExhausted: (resetEpochMs: number | null, provider?: string) => void;
   showUnsupportedImageInput: (providerId: ProviderId) => void;
   flushDeferredPersistence: () => Promise<void>;
+  onTurnSettled?: (generation: number) => void;
   clearExitPending: () => void;
   promptHistoryIndexRef: MutableRef<number | null>;
   pasteStoreRef: MutableRef<PasteStore>;
@@ -76,16 +75,6 @@ export interface DispatchLoopDeps {
 
 export interface DispatchLoop {
   onSubmit: (text: string) => Promise<void>;
-  runSubmittedTurn: (
-    text: string,
-    opts?: {
-      suppressUserTranscript?: boolean;
-      additionalContext?: string[];
-      blocks?: ContentBlock[];
-      isRemote?: boolean;
-      restoreEntryId?: string;
-    },
-  ) => Promise<void>;
-  handleErrorAction: (id: ErrorActionId) => void;
+  runSubmittedTurn: RunSubmittedTurn;
   requestBackgroundResume: () => void;
 }

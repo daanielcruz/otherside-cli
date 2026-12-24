@@ -2,13 +2,11 @@ import { completeTask, startShellTask } from "@/engine/background/tasks/backgrou
 import { startPressureReap } from "@/engine/background/tasks/pressure-reap.ts";
 import { startShellDeadline } from "@/engine/background/tasks/shell-deadline.ts";
 import { watchForInteractiveWait } from "@/engine/background/tasks/stall-watchdog.ts";
-import { startSubagentShellCap } from "@/engine/background/tasks/subagent-shell-cap.ts";
 import { backgroundTimeoutMs } from "@/engine/tools/_infra/command-analysis/timeouts.ts";
 import type { OutputProgress, SpillBuffer } from "@/engine/tools/_infra/spill-buffer.ts";
 import {
   type BackgroundShell,
   disposeShellStreams,
-  ensureExitCleanup,
   killBackground,
   MAX_CONCURRENT,
   newShellId,
@@ -26,17 +24,19 @@ import { cleanupCwdFile } from "@/engine/tools/builtins/cwd.ts";
 import {
   BASH_PROGRESS_INTERVAL_MS,
   drainStream,
-  killProcessTree,
-  scheduleKillEscalation,
   spawnShell,
+  terminateShell,
 } from "@/engine/tools/builtins/exec.ts";
-import { runForeground } from "@/engine/tools/builtins/foreground.ts";
+import {
+  type ForegroundResult,
+  leftoverProcessNotice,
+  runForeground,
+} from "@/engine/tools/builtins/foreground.ts";
 import {
   bashOutputCap,
   capHeadCombined,
   truncationMarker,
 } from "@/engine/tools/builtins/output.ts";
-import { isAutoBackgroundableCommand } from "@/engine/tools/builtins/safety.ts";
 import { formatDuration } from "@/kernel/std/text/format.ts";
 
 const PROMOTED_RESULT_TAIL_CHARS = 2_000;
@@ -44,17 +44,22 @@ const PROMOTED_RESULT_TAIL_CHARS = 2_000;
 // Exit-time read matching the foreground drain's bounds: full text up to
 // cap*4 code units, otherwise head (cap*2) + marker + tail (cap). Never
 // re-materializes the whole spill file.
-function boundedStreamText(buffer: SpillBuffer): string {
+export function boundedStreamText(buffer: SpillBuffer): string {
   const cap = bashOutputCap();
   const parts = buffer.boundedSnapshot(cap * 2, cap);
   if (!parts.truncated) return parts.head;
   return parts.head + truncationMarker(parts.discardedBytes) + parts.tail;
 }
 
+// What moved a running command: its timeout passing, or the user.
+export type BackgroundHandoffCause = "timeout" | "user";
+
 export interface AutoBgOutcome {
   promoted: true;
   shellId: string;
-  reason: string;
+  cause: BackgroundHandoffCause;
+  /** Whether the command had printed anything by the time it was moved. */
+  hadOutput: boolean;
   // How long the moved command may keep running in the background; absent, it
   // runs until it exits or is stopped.
   deadlineMs?: number;
@@ -62,17 +67,7 @@ export interface AutoBgOutcome {
 
 export interface AutoBgEligibleSpawn {
   promoted: false;
-  result: {
-    exitCode: number;
-    stdout: string;
-    stderr: string;
-    stdoutRaw: string;
-    stderrRaw: string;
-    stdoutTruncated: boolean;
-    stderrTruncated: boolean;
-    timedOut: boolean;
-    elapsedMs: number;
-  };
+  result: ForegroundResult;
 }
 
 export async function runForegroundWithAutoBg(opts: {
@@ -80,6 +75,8 @@ export async function runForegroundWithAutoBg(opts: {
   displayCommand: string;
   parentToolCallId: string;
   timeoutMs: number;
+  // At its timeout the command moves to the background instead of being killed.
+  movesOnTimeout: boolean;
   signal?: AbortSignal | undefined;
   userBgSignaled?: Promise<void> | undefined;
   isSidechain?: boolean;
@@ -92,9 +89,8 @@ export async function runForegroundWithAutoBg(opts: {
   login?: boolean | undefined;
 }): Promise<AutoBgOutcome | AutoBgEligibleSpawn> {
   const originalCommand = opts.originalCommand ?? opts.command;
-  const classifierEligible = isAutoBackgroundableCommand(originalCommand);
   const hasUserBgSignal = opts.userBgSignaled !== undefined;
-  if (!classifierEligible && !hasUserBgSignal) {
+  if (!opts.movesOnTimeout && !hasUserBgSignal) {
     const result = await runForeground(
       opts.command,
       opts.timeoutMs,
@@ -102,6 +98,7 @@ export async function runForegroundWithAutoBg(opts: {
       opts.signal,
       opts.onStdout,
       opts.login,
+      { ownerId: opts.ownerId, sessionId: opts.sessionId, command: originalCommand },
     );
     return { promoted: false, result };
   }
@@ -113,11 +110,12 @@ export async function runForegroundWithAutoBg(opts: {
       opts.signal,
       opts.onStdout,
       opts.login,
+      { ownerId: opts.ownerId, sessionId: opts.sessionId, command: originalCommand },
     );
     return { promoted: false, result };
   }
   const start = Date.now();
-  const child = spawnShell(opts.command, { cwd: opts.cwd, login: opts.login });
+  const child = spawnShell(opts.command, { ...opts, command: originalCommand });
   const shellId = newShellId();
   const shell: BackgroundShell = {
     id: shellId,
@@ -127,6 +125,7 @@ export async function runForegroundWithAutoBg(opts: {
     status: "running",
     exitCode: null,
     child,
+    cwd: opts.cwd,
     ...(opts.ownerId !== undefined ? { ownerId: opts.ownerId } : {}),
   };
   const onStdout = opts.onStdout;
@@ -136,8 +135,7 @@ export async function runForegroundWithAutoBg(opts: {
   const terminate = (): void => {
     if (terminationRequested) return;
     terminationRequested = true;
-    killProcessTree(child, "SIGTERM");
-    scheduleKillEscalation(child);
+    void terminateShell(child);
   };
   const stopOutput = (): void => {
     outputOpen = false;
@@ -185,7 +183,7 @@ export async function runForegroundWithAutoBg(opts: {
     }),
   ];
   const killTimer = setTimeout(() => {
-    if (classifierEligible) {
+    if (opts.movesOnTimeout) {
       resolveTimeoutPromotion();
       return;
     }
@@ -200,7 +198,6 @@ export async function runForegroundWithAutoBg(opts: {
     clearTimeout(killTimer);
     if (progressTicker) clearInterval(progressTicker);
     opts.signal?.removeEventListener("abort", abort);
-    ensureExitCleanup();
     SHELLS.set(shellId, shell);
     startShellTask({
       shellId,
@@ -224,13 +221,6 @@ export async function runForegroundWithAutoBg(opts: {
         killBackground(shellId);
       },
     });
-    shell.stopSubagentCap = startSubagentShellCap({
-      taskId: shellId,
-      ownerId: opts.ownerId,
-      kill: () => {
-        killBackground(shellId);
-      },
-    });
     const deadlineMs = backgroundTimeoutMs(null);
     if (deadlineMs !== undefined) {
       shell.stopDeadline = startShellDeadline({
@@ -246,8 +236,6 @@ export async function runForegroundWithAutoBg(opts: {
       delete shell.stopWatchdog;
       shell.stopPressureReap?.();
       delete shell.stopPressureReap;
-      shell.stopSubagentCap?.();
-      delete shell.stopSubagentCap;
       shell.stopDeadline?.();
       delete shell.stopDeadline;
       await Promise.allSettled([stdoutDrain, stderrDrain]);
@@ -266,14 +254,11 @@ export async function runForegroundWithAutoBg(opts: {
       pruneExitedShells();
       cleanupCwdFile(opts.cwdFilePath ?? null);
     });
-    const reason =
-      verdict === "user"
-        ? `user pressed Ctrl+B; command moved to background, use TaskOutput #${shellId} to read live output`
-        : `command exceeded its ${Math.round(opts.timeoutMs / 1000)}s timeout and was moved to the background instead of being killed; use TaskOutput #${shellId} to read live output`;
     return {
       promoted: true,
       shellId,
-      reason,
+      cause: verdict === "user" ? "user" : "timeout",
+      hadOutput: shell.stdout.buffer.length > 0 || shell.stderr.buffer.length > 0,
       ...(deadlineMs !== undefined ? { deadlineMs } : {}),
     };
   }
@@ -282,6 +267,7 @@ export async function runForegroundWithAutoBg(opts: {
   if (progressTicker) clearInterval(progressTicker);
   opts.signal?.removeEventListener("abort", abort);
   await Promise.all([stdoutDrain, stderrDrain]);
+  if (terminationRequested) await terminateShell(child);
   const numericExit = typeof exitFromChild === "number" ? exitFromChild : -1;
   stopOutput();
   shell.exitCode = numericExit;
@@ -316,6 +302,7 @@ export async function runForegroundWithAutoBg(opts: {
       stderrTruncated: capped.stderrTruncated,
       timedOut,
       elapsedMs: Date.now() - start,
+      processNotice: terminationRequested ? undefined : await leftoverProcessNotice(child.pid),
     },
   };
 }

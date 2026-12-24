@@ -1,10 +1,15 @@
-import { autoRoutesNonVision, canSendNatively } from "@/engine/model/facts/capabilities-runtime.ts";
-import { resolveImagesForNonVision } from "@/engine/tools/builtins/image/parse-image.ts";
+import { canSendNatively } from "@/engine/model/facts/capabilities-runtime.ts";
+import { jobRoute, resolveJob } from "@/engine/model/jobs/resolve.ts";
+import {
+  type ImageParserOptions,
+  resolveImagesForNonVision,
+} from "@/engine/tools/builtins/image/parse-image.ts";
+import type { UserConfig } from "@/kernel/config/config.ts";
 import { imageRefMatches } from "@/kernel/std/paste/ref.ts";
 import type { EffortLevel } from "@/kernel/std/types/effort.ts";
 import type { ContentBlock } from "@/kernel/std/types/message.ts";
 import type { PasteStore } from "@/kernel/std/types/paste.ts";
-import type { ProviderId } from "@/kernel/std/types/provider-ids.ts";
+import type { ProviderId, ProviderModelRoute } from "@/kernel/std/types/provider-ids.ts";
 import type { PermissionMode } from "@/kernel/std/types/request.ts";
 
 export interface PastedImageRef {
@@ -38,6 +43,14 @@ export function extractPastedImages(
   return { pastedImages, imagePasteIds };
 }
 
+/** Whether an image given to `session` is read: by the session itself or by the image reading job. */
+export function readsImages(session: ProviderModelRoute, config: UserConfig): boolean {
+  return (
+    canSendNatively(session.provider, session.model) ||
+    resolveJob("imageParsing", { session, config }).target !== null
+  );
+}
+
 export async function resolveNonVisionImageBlocks(input: {
   blocks: ContentBlock[];
   text: string;
@@ -48,54 +61,38 @@ export async function resolveNonVisionImageBlocks(input: {
     permissionMode: PermissionMode;
   };
   session: { id: string; cwd: string };
-  imageParserProvider: ProviderId | undefined;
+  config: UserConfig;
+  abortSignal?: AbortSignal;
+  onRetryStatus?: ImageParserOptions["onRetryStatus"];
 }): Promise<ContentBlock[]> {
   const hasInlineImage = input.blocks.some((block) => block.type === "image");
   if (!hasInlineImage) {
     return input.blocks;
   }
 
-  const activeProvider = input.turnState.provider;
-  const activeModel = input.turnState.model;
+  const session = { provider: input.turnState.provider, model: input.turnState.model };
+  if (canSendNatively(session.provider, session.model)) return input.blocks;
+  const parser = jobRoute(
+    resolveJob("imageParsing", { session, sessionId: input.session.id, config: input.config }),
+  );
 
-  // 1. Provider can receive image blocks → passthrough (images stay)
-  if (canSendNatively(activeProvider, activeModel)) {
-    return input.blocks;
-  }
-
-  // 2. autoRoutesNonVision(activeProvider) → auto-route to nativeVisionModel(activeProvider)
-  if (autoRoutesNonVision(activeProvider)) {
+  if (parser) {
     const orderedPasteIds = imageRefMatches(input.text).map((m) => m.id);
     return resolveImagesForNonVision(
       input.blocks,
       {
-        provider: activeProvider,
-        model: activeModel,
+        ...session,
         effort: input.turnState.effort,
         permissionMode: input.turnState.permissionMode,
         sessionId: input.session.id,
         cwd: input.session.cwd,
+        ...(input.abortSignal ? { abortSignal: input.abortSignal } : {}),
       },
-      activeProvider,
-      orderedPasteIds,
-    );
-  }
-
-  // 3. else (not auto-route AND not native-vision, e.g. deepseek) → if cfg.imageParserProvider set → route via parserVisionModel(cfg.imageParserProvider); else → redact.
-  if (input.imageParserProvider) {
-    const orderedPasteIds = imageRefMatches(input.text).map((m) => m.id);
-    return resolveImagesForNonVision(
-      input.blocks,
       {
-        provider: activeProvider,
-        model: activeModel,
-        effort: input.turnState.effort,
-        permissionMode: input.turnState.permissionMode,
-        sessionId: input.session.id,
-        cwd: input.session.cwd,
+        route: parser,
+        imagePasteIds: orderedPasteIds,
+        ...(input.onRetryStatus ? { onRetryStatus: input.onRetryStatus } : {}),
       },
-      input.imageParserProvider,
-      orderedPasteIds,
     );
   }
 

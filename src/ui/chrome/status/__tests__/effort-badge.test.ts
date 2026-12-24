@@ -13,7 +13,7 @@ describe("the effort badge", () => {
   it("names the level a reasoning model is running at", () => {
     expect(effortStatuslineSuffix({ provider: "kimi", model: "k3", effort: "max" })).toBe("Max");
     expect(
-      effortStatuslineSuffix({ provider: "antigravity", model: "gemini-3.1-pro", effort: "high" }),
+      effortStatuslineSuffix({ provider: "antigravity", model: "gemini-4-carbon", effort: "high" }),
     ).toBe("High");
     expect(
       effortStatuslineSuffix({ provider: "anthropic", model: "claude-opus-5-5", effort: "xhigh" }),

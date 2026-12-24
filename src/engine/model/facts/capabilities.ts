@@ -1,3 +1,5 @@
+import { baseModelId } from "@/engine/model/facts/base-model-id.ts";
+import { VISION_MODEL_IDS as OPENCODE_GO_VISION_MODELS } from "@/engine/providers/opencode-go/routes.ts";
 import type { ContentBlock, Message } from "@/kernel/std/types/message.ts";
 import type { ProviderId } from "@/kernel/std/types/provider-ids.ts";
 
@@ -5,20 +7,24 @@ export type ProviderVisionKind = "vision" | "hybrid" | "none";
 
 export const PROVIDER_VISION: Record<ProviderId, ProviderVisionKind> = {
   anthropic: "vision",
-  "anthropic-cloud": "vision",
   antigravity: "vision",
   codex: "vision",
   kimi: "vision",
-  glm: "vision",
+  zai: "vision",
   xai: "hybrid",
   minimax: "hybrid",
   deepseek: "vision",
   openai: "none",
+  "opencode-go": "vision",
+  "google-cloud": "vision",
+  "aws-bedrock": "vision",
 };
 
 const NATIVE_VISION_MODELS: Partial<Record<ProviderId, readonly string[]>> = {
-  glm: ["glm-5.2"],
+  zai: ["glm-5.4", "glm-5.2", "glm-5.3-flash"],
   deepseek: ["deepseek-flash", "deepseek-v4-flash"],
+  minimax: ["minimax-m3.1-flash", "minimax-m3.1-flash-preview"],
+  "opencode-go": OPENCODE_GO_VISION_MODELS,
 };
 
 const HYBRID_PARSER_MODELS: Partial<Record<ProviderId, string>> = {
@@ -26,16 +32,22 @@ const HYBRID_PARSER_MODELS: Partial<Record<ProviderId, string>> = {
   xai: "grok-4.6",
 };
 
+// A context-window suffix (`[1m]`) names the same model, so it sees what the model sees.
 export function isVisionCapable(provider: ProviderId, model?: string): boolean {
+  const base = model === undefined ? undefined : baseModelId(model);
   switch (PROVIDER_VISION[provider]) {
     case "vision": {
       const modelAllowlist = NATIVE_VISION_MODELS[provider];
-      return modelAllowlist === undefined || model === undefined || modelAllowlist.includes(model);
+      return modelAllowlist === undefined || base === undefined || modelAllowlist.includes(base);
     }
     case "none":
       return false;
     case "hybrid":
-      return model !== undefined && HYBRID_PARSER_MODELS[provider] === model;
+      return (
+        base !== undefined &&
+        (HYBRID_PARSER_MODELS[provider] === base ||
+          NATIVE_VISION_MODELS[provider]?.includes(base) === true)
+      );
   }
 }
 

@@ -1,5 +1,5 @@
 import { afterEach, beforeAll, describe, expect, it, mock } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { registerAllProviders } from "@/engine/providers/bootstrap.ts";
@@ -13,6 +13,7 @@ import {
   warningForProvider,
 } from "@/engine/session/usage/limits.ts";
 import { providerRouteability } from "@/engine/session/usage/provider-routeability.ts";
+import { removeScratch } from "@/kernel/std/testing/remove-scratch.ts";
 import { type AnthropicTokens, saveFor } from "@/kernel/storage/credentials.ts";
 import { applyAnthropicUsageLimits, fetchAnthropicUsage, parseAnthropicUsage } from "../usage.ts";
 
@@ -37,7 +38,7 @@ afterEach(() => {
   global.fetch = originalFetch;
   if (originalConfigDir === undefined) delete process.env.OTHERSIDE_CONFIG_DIR;
   else process.env.OTHERSIDE_CONFIG_DIR = originalConfigDir;
-  if (credentialDir !== null) rmSync(credentialDir, { recursive: true, force: true });
+  if (credentialDir !== null) removeScratch(credentialDir);
   credentialDir = null;
 });
 
@@ -236,7 +237,32 @@ describe("applyAnthropicUsageLimits (provider+scope SoT: routeability)", () => {
   // raw/limits parsing assertions).
   const futureIso = (): string => new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString();
 
-  it("the Fable family scope blocks only claude-fable-5-1; a non-Fable model stays usable", () => {
+  it.each([
+    0, 0.005, 0.5, 1, 1.01, 99.99, 100,
+  ])("keeps %d percent in each limit scope", (percent) => {
+    clearUsageLimits();
+    applyAnthropicUsageLimits(
+      parseAnthropicUsage({
+        limits: [
+          { kind: "session", percent, resets_at: futureIso() },
+          { kind: "weekly_scoped", percent, scope: { model: { display_name: "Fable" } } },
+        ],
+        seven_day: { utilization: percent },
+        extra_usage: { is_enabled: true, utilization: percent },
+      }),
+    );
+    const scopes = getRoutingUsageSnapshot().byProviderScope?.anthropic;
+    for (const key of ["five_hour", "seven_day", "seven_day_fable", "overage"]) {
+      expect(scopes?.[key]?.routing?.utilizationPct).toBeCloseTo(percent, 6);
+    }
+    expect(getRawUtilization().five_hour?.utilization).toBeCloseTo(percent / 100, 6);
+    expect(providerRouteability("anthropic", undefined, "claude-opus-5-5").quotaBlocked).toBe(
+      percent === 100,
+    );
+    clearUsageLimits();
+  });
+
+  it("the Fable family scope blocks only claude-fable-5-2; a non-Fable model stays usable", () => {
     clearRoutingUsage();
     clearUsageLimits();
     applyAnthropicUsageLimits(
@@ -253,7 +279,7 @@ describe("applyAnthropicUsageLimits (provider+scope SoT: routeability)", () => {
         ],
       }),
     );
-    expect(providerRouteability("anthropic", undefined, "claude-fable-5-1").usable).toBe(false);
+    expect(providerRouteability("anthropic", undefined, "claude-fable-5-2").usable).toBe(false);
     expect(providerRouteability("anthropic", undefined, "claude-opus-5-5").usable).toBe(true);
     clearUsageLimits();
   });
@@ -267,7 +293,7 @@ describe("applyAnthropicUsageLimits (provider+scope SoT: routeability)", () => {
       }),
     );
     expect(providerRouteability("anthropic", undefined, "claude-opus-5-5").usable).toBe(false);
-    expect(providerRouteability("anthropic", undefined, "claude-fable-5-1").usable).toBe(false);
+    expect(providerRouteability("anthropic", undefined, "claude-fable-5-2").usable).toBe(false);
     clearUsageLimits();
   });
 
@@ -301,14 +327,14 @@ describe("applyAnthropicUsageLimits (provider+scope SoT: routeability)", () => {
         ],
       }),
     );
-    expect(providerRouteability("anthropic", undefined, "claude-fable-5-1").usable).toBe(false);
+    expect(providerRouteability("anthropic", undefined, "claude-fable-5-2").usable).toBe(false);
 
     applyAnthropicUsageLimits(
       parseAnthropicUsage({
         limits: [{ kind: "session", percent: 10, resets_at: futureIso(), scope: null }],
       }),
     );
-    expect(providerRouteability("anthropic", undefined, "claude-fable-5-1").usable).toBe(true);
+    expect(providerRouteability("anthropic", undefined, "claude-fable-5-2").usable).toBe(true);
     expect(providerRouteability("anthropic", undefined, "claude-opus-5-5").usable).toBe(true);
     clearUsageLimits();
   });

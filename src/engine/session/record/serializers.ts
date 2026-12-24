@@ -2,8 +2,9 @@ import { OTHERSIDE_VERSION } from "@/boot/version.ts";
 import { readCompactionSummaryText } from "@/engine/session/compact/summary-spill.ts";
 import { getRuntimeKind } from "@/kernel/std/proc/runtime-mode.ts";
 import type { ContentBlock } from "@/kernel/std/types/message.ts";
-import { toolResultIsErrorField } from "@/kernel/std/types/message.ts";
+import { toolResultIsErrorField, withoutSpeech } from "@/kernel/std/types/message.ts";
 import { isProviderId, type ProviderModelRoute } from "@/kernel/std/types/provider-ids.ts";
+import { isExtraSignInId } from "@/kernel/storage/extra-sign-ins.ts";
 import type {
   AssistantMessageRecord,
   AssistantRequestUsage,
@@ -108,6 +109,30 @@ function upstreamLineFor(
     applyMessageExtras(out, r);
     return out;
   }
+  if (r.type === "api_error") {
+    const out = base(r);
+    out.type = "assistant";
+    out.isApiErrorMessage = true;
+    out.error = r.error;
+    if (r.truncatedAfterOutput) out.truncatedAfterOutput = true;
+    out.message = {
+      id: out.uuid,
+      type: "message",
+      role: "assistant",
+      model: SYNTHETIC_MODEL,
+      content: [{ type: "text", text: r.content }],
+      stop_reason: "stop_sequence",
+      stop_sequence: "",
+      usage: {
+        input_tokens: 0,
+        output_tokens: 0,
+        cache_creation_input_tokens: 0,
+        cache_read_input_tokens: 0,
+      },
+    };
+    applyMessageExtras(out, r);
+    return out;
+  }
   if (r.type === "assistant_message") {
     const out = base(assistantSidecar(r));
     out.type = "assistant";
@@ -120,8 +145,10 @@ function upstreamLineFor(
     // wire shape and carries only the fields the wire defines.
     const sidecar = chainSidecar(r);
     if (r.mcpIdentity) sidecar.mcpIdentity = r.mcpIdentity;
+    if (r.modelOnly) sidecar.modelOnly = true;
     const out = base(sidecar);
     out.type = "assistant";
+    if (r.isMeta === true) out.isMeta = true;
     out.message = assistantMessageShape(r, out.uuid, [
       { type: "tool_use", id: r.call_id, name: r.tool_name, input: r.args ?? {} },
     ]);
@@ -131,8 +158,11 @@ function upstreamLineFor(
     // chainSidecar dual-writes agentRoute + legacy agentModel/agentProvider.
     const sidecar = chainSidecar(r);
     if (r.meta) sidecar.toolResultMeta = r.meta;
+    if (r.nestedCalls && r.nestedCalls.length > 0) sidecar.nestedCalls = r.nestedCalls;
+    if (r.modelOnly) sidecar.modelOnly = true;
     const out = base(sidecar);
     out.type = "user";
+    if (r.isMeta === true) out.isMeta = true;
     out.toolUseResult = r.toolUseResult ?? r.result;
     out.message = {
       role: "user",
@@ -167,7 +197,11 @@ function upstreamLineFor(
     return out;
   }
   if (r.type === "attachment") {
-    const out = base({});
+    // Only the attachment reaches the model. Addressing and the answering agent's
+    // route stay in the local sidecar.
+    const sidecar = r.agentRoute ? chainSidecar(r) : {};
+    if (r.agentMessage) sidecar.agentMessage = r.agentMessage;
+    const out = base(sidecar);
     out.type = "attachment";
     out.attachment = r.attachment;
     return out;
@@ -182,13 +216,16 @@ function upstreamLineFor(
   if (r.type === "session_meta") {
     const out = base(configSidecar(r));
     out.type = "system";
-    out.subtype = "otherside-config";
+    out.subtype = SESSION_CONFIG_SUBTYPE;
     return out;
   }
   const out = base(r);
   out.subtype = `otherside-${r.type.replace(/_/g, "-")}`;
   return out;
 }
+
+/** The subtype a session_meta record is stored under; readers that scan lines look for it. */
+export const SESSION_CONFIG_SUBTYPE = "otherside-config";
 
 function applyNormalizedRoute(
   out: OsSidecar,
@@ -211,6 +248,9 @@ function configSidecar(r: SessionMetaRecord): OsSidecar {
   if (r.fastMode !== undefined) out.fastMode = r.fastMode;
   if (r.ultracode !== undefined) out.ultracode = r.ultracode;
   if (r.remoteEnabled !== undefined) out.remoteEnabled = r.remoteEnabled;
+  if (r.clientContext !== undefined) out.clientContext = r.clientContext;
+  if (r.permissionMode !== undefined) out.permissionMode = r.permissionMode;
+  if (r.signIns !== undefined) out.signIns = r.signIns;
   return out;
 }
 
@@ -224,7 +264,13 @@ function userSidecar(r: UserMessageRecord): OsSidecar {
   if (r.imagePasteIds && r.imagePasteIds.length > 0) out.imagePasteIds = r.imagePasteIds;
   if (r.attachments && r.attachments.length > 0) out.attachments = r.attachments;
   if (r.queueId) out.queueId = r.queueId;
+  if (r.submissionId) out.submissionId = r.submissionId;
   if (r.isRemote) out.isRemote = true;
+  if (r.fromVoice) out.fromVoice = true;
+  if (r.speechAttached) out.speechAttached = true;
+  if (r.modelOnly) out.modelOnly = true;
+  if (r.agentMessage) out.agentMessage = r.agentMessage;
+  if (r.modelContent) out.modelContent = withoutSpeech(r.modelContent);
   return out;
 }
 
@@ -237,6 +283,7 @@ function chainSidecar(r: {
   agentDepth?: number | undefined;
   agentRoute?: { provider: string; model: string } | undefined;
   agentModel?: string | undefined;
+  agentSignInId?: string | null;
 }): OsSidecar {
   const out: OsSidecar = {};
   applyNormalizedRoute(out, r);
@@ -248,6 +295,9 @@ function chainSidecar(r: {
     out.agentRoute = agentRoute;
     out.agentModel = agentRoute.model;
     out.agentProvider = agentRoute.provider;
+    if (r.agentSignInId === null || isExtraSignInId(r.agentSignInId)) {
+      out.agentSignInId = r.agentSignInId;
+    }
   } else if (r.agentModel) {
     out.agentModel = r.agentModel;
   }
@@ -264,6 +314,7 @@ function coerceAgentRoute(
 function assistantSidecar(r: AssistantMessageRecord): OsSidecar {
   const out = chainSidecar(r);
   if (r.producedAccount) out.producedAccount = r.producedAccount;
+  if (r.carried) out.carried = true;
   const thoughtTokens = r.usage?.thought_tokens ?? 0;
   if (thoughtTokens > 0) out.thoughtTokens = thoughtTokens;
   if (r.usage) out.requestCount = r.usage.request_count;
@@ -284,6 +335,9 @@ function compactionSidecar(r: CompactionMarkRecord): OsSidecar {
   if (r.error !== undefined) compaction.error = r.error;
   if (r.rapidRefillCount !== undefined) compaction.rapidRefillCount = r.rapidRefillCount;
   if (r.consecutiveFailures !== undefined) compaction.consecutiveFailures = r.consecutiveFailures;
+  if (r.includedVoiceCallTalk) compaction.includedVoiceCallTalk = true;
+  if (r.continuationTexts !== undefined) compaction.continuationTexts = r.continuationTexts;
+  if (r.loadedTools !== undefined) compaction.loadedTools = r.loadedTools;
   out.compaction = compaction;
   return out;
 }
@@ -333,6 +387,17 @@ function assistantContentBlocks(r: AssistantMessageRecord): Record<string, unkno
       ...(r.thinkingSignature ? { signature: r.thinkingSignature } : {}),
     });
   }
-  if (r.content.length > 0) blocks.push({ type: "text", text: r.content });
+  const nonEmptyRuns = r.textRuns?.filter((run) => run.text.length > 0);
+  if (nonEmptyRuns && nonEmptyRuns.length > 0) {
+    for (const run of nonEmptyRuns) {
+      blocks.push({
+        type: "text",
+        text: run.text,
+        ...(run.phase !== undefined ? { phase: run.phase } : {}),
+      });
+    }
+  } else if (r.content.length > 0) {
+    blocks.push({ type: "text", text: r.content });
+  }
   return blocks;
 }

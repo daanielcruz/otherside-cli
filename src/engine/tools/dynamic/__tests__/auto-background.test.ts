@@ -1,5 +1,9 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { buildAgentInputSchema } from "@/engine/tools/dynamic/Agent.ts";
+import {
+  AGENT_INPUT_SCHEMA_SHARED,
+  AgentSchema,
+  buildAgentInputSchema,
+} from "@/engine/tools/dynamic/Agent.ts";
 import { buildAgentDescription } from "@/harness/tools/Agent/description.ts";
 import { isAgentAutoBackgroundEnabled } from "@/kernel/config/agent-auto-background.ts";
 
@@ -89,6 +93,68 @@ describe("Agent description background default", () => {
     expect(description).not.toContain("Don't race");
     expect(description).not.toContain("Writing a fork prompt");
   });
+});
+
+function agentDescriptions(mainAgent: boolean) {
+  return [
+    buildAgentDescription({ mainAgent }),
+    buildAgentDescription({ mainAgent, delegationCostFirst: true }),
+    buildAgentDescription({ mainAgent, lean: false }),
+  ];
+}
+
+describe("Agent delegation guide", () => {
+  test.each([true, false])("includes one guide and a background example (main: %p)", (main) => {
+    for (const text of agentDescriptions(main)) {
+      expect(text.match(/## Writing the prompt/g)).toHaveLength(1);
+      expect(text.match(/Example usage:/g)).toHaveLength(1);
+      expect(text.includes("## When to fork")).toBe(main);
+      expect(text).not.toContain("{{");
+      expect(text).not.toContain("run_in_background");
+      expect(text).not.toMatch(/(?:returned to you|comes back) as the tool result/);
+      expect(text).toContain("only a receipt");
+      expect(text).toMatch(
+        /audit running\.[\s\S]*later turn — completion notification.*\nassistant: Audit's back/,
+      );
+    }
+  });
+
+  test("the audit explicitly opts into notifications when foreground is the default", () => {
+    process.env.OTHERSIDE_DISABLE_AGENT_AUTO_BACKGROUND = "1";
+    for (const text of agentDescriptions(true)) {
+      expect(text).toContain("returns the agent's result inline");
+      expect(text).toContain("only a launch receipt");
+      expect(text).toContain(
+        'run_in_background: true,\n  description: "Branch ship-readiness audit"',
+      );
+    }
+  });
+});
+
+test("the shared Agent schema keeps default model guidance and the full option set", () => {
+  expect(AgentSchema.inputSchema).toBe(AGENT_INPUT_SCHEMA_SHARED);
+  const { properties } = AgentSchema.inputSchema;
+  expect(properties).toHaveProperty("run_in_background");
+  expect(properties.model.description.match(/more expensive model/g)).toHaveLength(1);
+  expect(buildAgentInputSchema("anthropic", true)).toHaveProperty(
+    "properties.model",
+    properties.model,
+  );
+});
+
+test.each([
+  false,
+  true,
+])("Agent.model explains cost and routing with Multi-provider on: %p", (multiProvider) => {
+  const routing = multiProvider
+    ? /bare model id never routes cross-provider.*user approves the extra cost/
+    : /current provider.*Not valid for subagent_type: "fork"/;
+  const schema = buildAgentInputSchema("anthropic", multiProvider);
+  const cost =
+    /more expensive model only when explicitly requested by the user, an applicable instruction, or a skill/;
+  expect(schema).toHaveProperty("properties.model.type", "string");
+  expect(schema).toHaveProperty("properties.model.description", expect.stringMatching(cost));
+  expect(schema).toHaveProperty("properties.model.description", expect.stringMatching(routing));
 });
 
 describe("run_in_background wire schema", () => {

@@ -7,7 +7,8 @@ import {
 import { type LoadedPlugin, loadPluginFromDirectory } from "@/engine/plugins/loader.ts";
 import { listMarketplacePlugins } from "@/engine/plugins/marketplace.ts";
 import { listAvailableMarketplaces } from "@/engine/plugins/marketplaces-store.ts";
-import { gatherPluginMcpServers } from "@/engine/plugins/mcp.ts";
+import { listPluginMcpServers } from "@/engine/plugins/mcp.ts";
+import { pluginIdForPartName, pluginOverriddenBy } from "@/engine/plugins/part-names.ts";
 import * as plugins from "@/engine/plugins/registry.ts";
 import { getSnapshot } from "@/engine/plugins/state.ts";
 import { isPluginDisused, pluginDisuse, pluginUseCount } from "@/engine/plugins/usage.ts";
@@ -417,9 +418,10 @@ function buildInstalledItems(
         : listSkills().filter(
             (skill) =>
               skill.source === "plugin" &&
-              skill.name.startsWith(`${identity}:`) &&
+              pluginIdForPartName(skill.name) === identity &&
               (skillUseFor(skill.name)?.count ?? 0) > 0,
           ).length;
+    const overriddenBy = pluginOverriddenBy(identity);
     items.push({
       type: "plugin",
       id: identity,
@@ -431,6 +433,7 @@ function buildInstalledItems(
       appliedEnabled: runtimeEnabled.has(identity),
       errorCount: pluginErrors.filter((error) => error.pluginId === identity).length,
       ...(totalCount > 0 ? { activity: { skillCount, totalCount } } : {}),
+      ...(overriddenBy ? { overriddenBy } : {}),
     });
   }
   const matched = new Set(installed.map((plugin) => favoriteIdentity(plugin)));
@@ -451,25 +454,24 @@ function buildInstalledItems(
       errorCount: errs.length,
     });
   }
-  const pluginServers = gatherPluginMcpServers();
-  const pluginStatuses = mcpServerStatuses(Object.keys(pluginServers));
+  const pluginServers = listPluginMcpServers();
+  const pluginStatuses = mcpServerStatuses(
+    pluginServers.filter((server) => !server.overriddenBy).map((server) => server.name),
+  );
   for (const plugin of installed) {
     const identity = favoriteIdentity(plugin);
     const scope = findPluginInstallation(identity)?.scope ?? "user";
-    for (const serverName of Object.keys(pluginServers)) {
-      if (!serverName.startsWith(`plugin:${identity}:`)) continue;
-      const enabled = !state.data.disabledMcpNames.has(serverName);
-      const status = enabled
-        ? (pluginStatuses.find((s) => s.name === serverName)?.status ?? "pending")
-        : "disabled";
+    for (const server of pluginServers) {
+      if (server.pluginId !== identity) continue;
       items.push({
         type: "mcp",
-        id: `mcp:${serverName}`,
-        name: serverName.slice(`plugin:${identity}:`.length),
+        id: `mcp:${server.name}`,
+        name: server.name,
         scope,
-        status,
+        status: pluginServerStatus(server, state.data.disabledMcpNames, pluginStatuses),
         indented: true,
         parentId: identity,
+        ...(server.overriddenBy ? { overriddenBy: server.overriddenBy } : {}),
       });
     }
   }
@@ -495,6 +497,16 @@ function buildInstalledItems(
     });
   }
   return sortInstalledItems(items);
+}
+
+function pluginServerStatus(
+  server: ReturnType<typeof listPluginMcpServers>[number],
+  disabled: ReadonlySet<string>,
+  statuses: ReturnType<typeof mcpServerStatuses>,
+): Extract<InstalledItem, { type: "mcp" }>["status"] {
+  if (server.overriddenBy) return "overridden";
+  if (disabled.has(server.name)) return "disabled";
+  return statuses.find((status) => status.name === server.name)?.status ?? "pending";
 }
 
 /** Keeps the cursor on a selectable row; the installed list carries headers. */

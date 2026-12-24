@@ -20,7 +20,7 @@ export function agentStatusGlyph(status: AgentDisplayStatus): {
 } {
   if (status === "done") return { glyph: TICK, color: Color.success };
   if (status === "failed") return { glyph: CROSS, color: Color.error };
-  if (status === "skipped") return { glyph: CROSS, color: Color.subtle };
+  if (status === "skipped") return { glyph: "–", color: Color.muted };
   if (status === "running") return { glyph: BULLET_VIEWED, color: undefined };
   if (status === "queued") return { glyph: CIRCLE_DOTTED, color: Color.muted };
   return { glyph: CIRCLE_DOTTED, color: Color.subtle };

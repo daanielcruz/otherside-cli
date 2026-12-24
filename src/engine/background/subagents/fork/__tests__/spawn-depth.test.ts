@@ -76,7 +76,7 @@ describe("subagent nesting ceiling", () => {
       ctx: { agentOwnerId: "named-child" } as RequestContext,
       name: "forked-skill",
       body: "noop",
-      prompt: "noop",
+      args: "noop",
       permissionResolver: async () => "deny",
     });
 

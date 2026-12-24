@@ -1,4 +1,5 @@
 import { recordCodexRawReplayDiagnostic } from "@/devtools/codex-raw-stream.ts";
+import { producedAccount } from "@/engine/accounts/session-sign-in.ts";
 import {
   scheduledTaskFireRecord,
   scheduledTaskFireText,
@@ -10,15 +11,22 @@ import {
   loopTickNoteBlocks,
   openLoopTick,
 } from "@/engine/background/loop/tick.ts";
+import { DECLINED_REQUEST_TEXT } from "@/engine/contract/defaults/withheld-refusals.ts";
 import { recordTurnCacheUsage } from "@/engine/providers/_shared/cache.ts";
+import * as providers from "@/engine/providers/registry.ts";
 import { emitQueue } from "@/engine/queue/emit.ts";
 import {
+  automaticCompactionAllowed,
   checkContextOverflow,
   forceCompactOnOverflow,
   maybeCompact,
   maybeMicroCompact,
 } from "@/engine/queue/runtime/compact/orchestration.ts";
-import { goalAfterTurn, goalHeardFromUser } from "@/engine/queue/runtime/goal-after-turn.ts";
+import {
+  goalAfterTurn,
+  goalHeardFromUser,
+  goalPauseNotice,
+} from "@/engine/queue/runtime/goal-after-turn.ts";
 import {
   armGoalIdleCheckIn,
   cancelGoalIdleCheckIn,
@@ -26,7 +34,8 @@ import {
   releaseGoalCheck,
   sessionDeferringWork,
 } from "@/engine/queue/runtime/goal-check-in.ts";
-import { evaluateGoal, goalContinuePrompt } from "@/engine/queue/runtime/goal-evaluation.ts";
+import { evaluateGoal } from "@/engine/queue/runtime/goal-evaluation.ts";
+import { sessionHookInput } from "@/engine/queue/runtime/hook-input.ts";
 import { flushOrphanToolUses } from "@/engine/queue/runtime/orphan-synth.ts";
 import {
   collectRecallReminders,
@@ -39,20 +48,30 @@ import {
 } from "@/engine/queue/runtime/stop-hook-classifier.ts";
 import { setStopHookActiveTurn } from "@/engine/queue/runtime/stop-hook-rewake.ts";
 import { turnNotice } from "@/engine/queue/runtime/turn-notice.ts";
-import { queuedInputBlocks } from "@/engine/queue/runtime/turn-prompts.ts";
-import { getActiveGoal } from "@/engine/queue/state.ts";
+import { getActiveGoal, noteGoalAtTurnStart, takeUnshownGoalPause } from "@/engine/queue/state.ts";
+import { singleExchangeOverflow } from "@/engine/session/compact/single-exchange.ts";
+import {
+  CONVERSATION_ENDED_MESSAGE,
+  conversationEnded,
+} from "@/engine/session/conversation-end.ts";
 import { appendRecord } from "@/engine/session/index.ts";
+import { openPromptPosition } from "@/engine/session/prompt-position.ts";
+import { addSessionOutputTokens } from "@/engine/session/usage/output-tokens.ts";
+import { getAssembledTurn } from "@/engine/translator/index.ts";
+import { takeInterruptedWait } from "@/engine/transport/_infra/classify/waiting.ts";
+import type { StopFailureError } from "@/kernel/hooks/events.ts";
 import { fireConfiguredHooks } from "@/kernel/hooks/handler.ts";
 import { uuidv4 } from "@/kernel/std/id.ts";
 import { getRuntimeKind } from "@/kernel/std/proc/runtime-mode.ts";
 import type { RequestFailure } from "@/kernel/std/types/error-meta.ts";
 import type { AgentEvent } from "@/kernel/std/types/events.ts";
 import { type ContentBlock } from "@/kernel/std/types/message.ts";
+import type { RequestContext } from "@/kernel/std/types/request.ts";
 import { commitAssistantMessage } from "./assistant-commit.ts";
 import { TurnAttempt } from "./attempt.ts";
 import { beginTurnEpoch, isSuperseded } from "./epoch.ts";
 import { loopErrorMeta } from "./loop-error-meta.ts";
-import { compactDepsFor } from "./loop-support.ts";
+import { compactDepsFor, deliverMetaMessages } from "./loop-support.ts";
 import {
   fireStopPromptHooks,
   mergeUsageSnap,
@@ -63,31 +82,60 @@ import { deliverNotificationRecords, dispatchTurnToolCalls } from "./tool-dispat
 import {
   requestFailed,
   requestFailureOf,
-  requestFailureOfThrown,
   type TurnEnding,
+  thrownTurnEnding,
 } from "./turn-ending.ts";
 import { openTurnPrompt } from "./turn-opening.ts";
-import type { TurnLoopHost } from "./types.ts";
+import type { TurnDirective, TurnLoopHost } from "./types.ts";
 
 export type { TurnLoopHost } from "./types.ts";
 
 const PER_TURN_CHAR_CAP = 200_000;
+const OUTPUT_CONTINUATION_LIMIT = 3;
+
+function unansweredReplyText(end: { finishReason?: string }): string {
+  const reason = end.finishReason ? ` (finish reason ${end.finishReason})` : "";
+  return `The service ended the reply without any output${reason}.`;
+}
 
 export async function* runTurn(
   host: TurnLoopHost,
   userInput: string | ContentBlock[],
-  keywordText?: string,
+  directive?: TurnDirective,
 ): AsyncIterable<AgentEvent> {
+  const provider = providers.get(host.deps.broker.read().provider);
+  let completed = false;
+  try {
+    const ending = yield* runTurnWithGoalCheck(host, userInput, directive);
+    completed = ending?.reason === "completed" && host.deps.broker.read().provider === provider.id;
+  } finally {
+    provider.onTurnEnd?.({ completed });
+  }
+}
+
+async function* runTurnWithGoalCheck(
+  host: TurnLoopHost,
+  userInput: string | ContentBlock[],
+  directive?: TurnDirective,
+): AsyncGenerator<AgentEvent, TurnEnding | undefined> {
   const session = host.deps.session;
   let ending: TurnEnding | undefined;
   try {
-    ending = yield* runTurnRounds(host, userInput, keywordText);
+    if (conversationEnded(session)) {
+      yield turnNotice(session, CONVERSATION_ENDED_MESSAGE, "notice");
+      return undefined;
+    }
+    ending = yield* runTurnRounds(host, userInput, directive);
   } catch (err) {
     const { provider, model } = host.deps.broker.read();
-    yield* goalAfterTurn(session, requestFailed(requestFailureOfThrown(err, { provider, model })));
+    if (!conversationEnded(session)) {
+      yield* goalAfterTurn(session, thrownTurnEnding(err, { provider, model }));
+    }
     throw err;
   }
-  if (ending !== undefined) yield* goalAfterTurn(session, ending);
+  if (conversationEnded(session) || ending === undefined) return undefined;
+  yield* goalAfterTurn(session, ending);
+  return ending;
 }
 
 /**
@@ -97,7 +145,7 @@ export async function* runTurn(
 async function* runTurnRounds(
   host: TurnLoopHost,
   userInput: string | ContentBlock[],
-  keywordText?: string,
+  directive?: TurnDirective,
 ): AsyncGenerator<AgentEvent, TurnEnding | undefined> {
   const turnEpoch = beginTurnEpoch(host);
   const isCancelled = (): boolean => host.cancelled || isSuperseded(host, turnEpoch);
@@ -105,75 +153,74 @@ async function* runTurnRounds(
     isSuperseded(host, turnEpoch) ? undefined : { reason: "cancelled" };
   host.cancelled = false;
   host.currentTurnId = uuidv4();
+  host.currentPromptPosition = openPromptPosition(
+    host.deps.session.id,
+    userInput.length > 0 ? "human" : "task_notification",
+  );
   const controller = new AbortController();
   host.activeAbortController = controller;
-  const initialQueuedMessages =
-    typeof userInput === "string" && userInput.length === 0
-      ? (host.pendingUserInputDrainer?.() ?? [])
-      : [];
-  if (userInput.length > 0 || initialQueuedMessages.length > 0) {
-    goalHeardFromUser(host.deps.session.id);
-  }
-  if (initialQueuedMessages.length > 0) {
-    host.deps.session.messages.push({
-      role: "user",
-      content: queuedInputBlocks(initialQueuedMessages),
-    });
-  }
-  const turnStartDrain = emitQueue.setTurnActive(true);
-  const turnStartPushedMessages = turnStartDrain !== null && turnStartDrain.llmBlocks.length > 0;
-  if (turnStartPushedMessages && turnStartDrain !== null) {
-    const fires = turnStartDrain.scheduledFires ?? [];
-    const loopFire = fires.find((fire) => fire.kind === "loop");
-    // Read before this drain's own records land: only the previous tick's span decides a fold.
-    const loopTick =
-      loopFire === undefined ? null : openLoopTick(host.deps.session.records, loopFire.prompt);
-    host.deps.session.messages.push({
-      role: "user",
-      content:
-        loopTick === null
-          ? turnStartDrain.llmBlocks
-          : [...turnStartDrain.llmBlocks, ...loopTickNoteBlocks(loopTick.attachment)],
-    });
-    yield* deliverNotificationRecords(host, turnStartDrain.notificationTexts);
-    for (const fire of fires) {
-      if (fire.kind === "task") {
-        const record = scheduledTaskFireRecord(fire.prompt);
-        appendRecord(host.deps.session, record).catch(() => {});
-        yield {
-          kind: "scheduled_task_fire",
-          firedAt: record.ts,
-          text: scheduledTaskFireText(new Date(record.ts)),
-        };
-      } else if (loopTick !== null) {
-        beginLoopTick();
-        appendRecord(host.deps.session, loopTick).catch(() => {});
-        yield {
-          kind: "loop_tick",
-          firedAt: loopTick.ts,
-          text: loopTickFireText(loopTick.attachment, new Date(loopTick.ts)),
-          folds: loopTickFolds(loopTick.attachment),
-        };
-      }
-    }
-  }
-  // A turn started by a stop-hook rewake runs its own Stop hooks with
-  // STOP_HOOK_ACTIVE so a hook script can break the rewake loop.
-  setStopHookActiveTurn(turnStartDrain?.stopHookActive === true);
+  if (userInput.length > 0) goalHeardFromUser(host.deps.session.id);
+  noteGoalAtTurnStart(host.deps.session.id);
+  // A wait an earlier cancel left behind belongs to that turn, not this one.
+  takeInterruptedWait(host.deps.session.id);
   let memoryRecall: MemoryRecallPrefetch | undefined;
 
+  // The turn is active from here on, and every way out of it (a yield its
+  // consumer stops at included) passes the finally that ends it.
   try {
-    const opening = yield* openTurnPrompt({
+    const turnStartDrain = emitQueue.setTurnActive(true, host.deps.session.id);
+    const turnStartPushedMessages = turnStartDrain !== null && turnStartDrain.llmBlocks.length > 0;
+    if (turnStartPushedMessages && turnStartDrain !== null) {
+      const fires = turnStartDrain.scheduledFires ?? [];
+      const loopFire = fires.find((fire) => fire.kind === "loop");
+      // Read before this drain's own records land: only the previous tick's span decides a fold.
+      const loopTick =
+        loopFire === undefined ? null : openLoopTick(host.deps.session.records, loopFire.prompt);
+      host.deps.session.messages.push({
+        role: "user",
+        content:
+          loopTick === null
+            ? turnStartDrain.llmBlocks
+            : [...turnStartDrain.llmBlocks, ...loopTickNoteBlocks(loopTick.attachment)],
+      });
+      yield* deliverNotificationRecords(host, turnStartDrain.notifications);
+      for (const fire of fires) {
+        if (fire.kind === "task") {
+          const record = scheduledTaskFireRecord(fire.prompt);
+          appendRecord(host.deps.session, record).catch(() => {});
+          yield {
+            kind: "scheduled_task_fire",
+            firedAt: record.ts,
+            text: scheduledTaskFireText(new Date(record.ts)),
+          };
+        } else if (loopTick !== null) {
+          beginLoopTick();
+          appendRecord(host.deps.session, loopTick).catch(() => {});
+          yield {
+            kind: "loop_tick",
+            firedAt: loopTick.ts,
+            text: loopTickFireText(loopTick.attachment, new Date(loopTick.ts)),
+            folds: loopTickFolds(loopTick.attachment),
+          };
+        }
+      }
+    }
+    // A turn started by a stop-hook rewake runs its own Stop hooks with
+    // STOP_HOOK_ACTIVE so a hook script can break the rewake loop.
+    setStopHookActiveTurn(turnStartDrain?.stopHookActive === true);
+    const opening = openTurnPrompt({
       host,
       userInput,
-      keywordText,
-      initialQueuedMessages,
+      directive,
       turnStartPushedMessages,
       abortSignal: controller.signal,
     });
     memoryRecall = opening.memoryRecall;
-    if (!opening.proceed) return undefined;
+    // Meta messages a command queued after the last request follow the turn's opening.
+    const deliveredMetaMessages = await deliverMetaMessages(host);
+    if (!opening.proceed && !deliveredMetaMessages) return undefined;
     const turnState = opening.turnState;
+    let workflowRequested = opening.workflowRequested;
 
     if (Number.isFinite(host.compactState.turnsSinceLast)) {
       host.compactState.turnsSinceLast += 1;
@@ -196,18 +243,42 @@ async function* runTurnRounds(
       setStopHookActiveTurn(true);
       return true;
     };
-    let consecutiveSilentTurns = 0;
+    let retriedEmptyReply = false;
     let maxOutputTokensRecoveryCount = 0;
     let hasRetriedMalformedToolUse = false;
+    const resetProgressGuards = (): void => {
+      stopBlockCount = 0;
+      retriedEmptyReply = false;
+      maxOutputTokensRecoveryCount = 0;
+      hasRetriedMalformedToolUse = false;
+    };
+    // A reply that ends, before and after its goal and Stop checks, takes in the
+    // notifications that arrived meanwhile and goes on to answer them. Input the
+    // user queued is not taken in here: it reaches a running
+    // turn only after a round of tool results, and otherwise opens the next turn.
+    const drainPendingNotifications = async function* (): AsyncGenerator<AgentEvent, boolean> {
+      const drain = emitQueue.drainForBoundary("mid_turn", host.deps.session.id);
+      if (drain.llmBlocks.length === 0) return false;
+      // Answering notifications after a finished reply is a turn of its own.
+      workflowRequested = false;
+      host.currentPromptPosition = openPromptPosition(host.deps.session.id, "task_notification");
+      host.deps.session.messages.push({ role: "user", content: drain.llmBlocks });
+      yield* deliverNotificationRecords(host, drain.notifications);
+      resetProgressGuards();
+      return true;
+    };
+    // A request the server refuses for a full context compacts and goes out
+    // again once; a second refusal in a row reaches the user.
+    let compactedAfterRefusal = false;
+    let openingChangesChecked = false;
     while (true) {
       if (isCancelled()) return cancelledEnding();
       if (turn > 0) {
         yield* maybeMicroCompact(compactDepsFor(host));
         yield* maybeCompact(compactDepsFor(host));
-        // Injections pushed WHILE the turn runs (e.g. /goal set) drain at the
-        // next continuation boundary so they enter the running turn as urgent,
-        // instead of waiting for the next turn start. Same queue, same shape as
-        // turn-start injections — a goal meta-message is raw instruction text.
+        // Injections and meta messages queued WHILE the turn runs (a /cd notice,
+        // a /goal directive) enter at the next continuation boundary, so the
+        // running turn reads them instead of waiting for the next turn start.
         const midTurnInjections = host.injections.drain();
         if (midTurnInjections.length > 0) {
           const midTurnBlocks: ContentBlock[] = [
@@ -215,10 +286,23 @@ async function* runTurnRounds(
           ];
           host.deps.session.messages.push({ role: "user", content: midTurnBlocks });
         }
+        await deliverMetaMessages(host);
       }
       if (isCancelled()) return cancelledEnding();
       const overflowGuard = checkContextOverflow(compactDepsFor(host));
       if (overflowGuard) {
+        const guidance = singleExchangeOverflow(host.deps.session.messages, "");
+        if (guidance !== null) {
+          const meta = loopErrorMeta({
+            message: guidance,
+            provider: turnState.provider,
+            model: turnState.model,
+            attempt: turn,
+            failure: "context_full",
+          });
+          yield { kind: "error", error: guidance, meta: { ...meta, displayText: guidance } };
+          return requestFailed("context_full");
+        }
         const emitOverflowError = function* (message: string): Generator<AgentEvent> {
           const overflowMeta = loopErrorMeta({
             message,
@@ -246,17 +330,72 @@ async function* runTurnRounds(
       const attempt = new TurnAttempt();
       let errorEmittedThisTurn = false;
       let requestFailure: RequestFailure = "unclassified";
+      let heldContextRefusal: Extract<AgentEvent, { kind: "error" }> | undefined;
+      // The error text stands in for the reply the failed request never produced.
+      const fireStopFailure = (errorDetails: string, error: StopFailureError = "unknown") =>
+        fireConfiguredHooks(host.deps.config, "stopFailure", {
+          kind: "stopFailure",
+          ctx: {
+            ...sessionHookInput(host.deps.session),
+            error,
+            errorDetails,
+            ...(errorDetails.trim() ? { lastAssistantMessage: errorDetails.trim() } : {}),
+          },
+        });
       recordCodexRawReplayDiagnostic({
         event: "turn_stream_open",
         sessionId: host.deps.session.id,
         turn,
       });
       try {
-        for await (const ev of openProviderStream(turnStreamDeps(host), controller.signal)) {
+        const checkOpeningChanges = opening.hasUserInput && !openingChangesChecked;
+        openingChangesChecked = true;
+        const stream = {
+          ...turnStreamDeps(host),
+          workflowRequested,
+          ...(checkOpeningChanges ? { checkOpeningChanges: true } : {}),
+        };
+        for await (const ev of openProviderStream(stream, controller.signal)) {
           if (isCancelled()) return cancelledEnding();
+          if (
+            ev.kind === "error" &&
+            !compactedAfterRefusal &&
+            requestFailureOf(ev.meta) === "context_full" &&
+            automaticCompactionAllowed(host.deps.config)
+          ) {
+            const assembled = getAssembledTurn(host.deps.session.id);
+            const conversation = assembled
+              ? providers
+                  .get(turnState.provider)
+                  .composeMessages(
+                    assembled.harness,
+                    host.deps.session.messages,
+                    makeRequestContext(
+                      host.deps,
+                      host.currentTurnId ?? undefined,
+                      host.currentPromptPosition,
+                    ),
+                  )
+                  .filter((message, index) => index > 0 || message.role !== "system")
+              : host.deps.session.messages;
+            const guidance = singleExchangeOverflow(conversation, ev.meta?.rawDetail ?? ev.error);
+            if (guidance !== null) {
+              yield {
+                ...ev,
+                error: guidance,
+                ...(ev.meta
+                  ? { meta: { ...ev.meta, summary: guidance, displayText: guidance } }
+                  : {}),
+              };
+              await fireStopFailure(guidance);
+              return requestFailed("context_full");
+            }
+            heldContextRefusal = ev;
+            continue;
+          }
           yield ev;
           if (ev.kind === "text_delta") {
-            attempt.text += ev.text;
+            attempt.addTextDelta(ev);
             if (!attempt.charCapTripped && attempt.text.length > PER_TURN_CHAR_CAP) {
               attempt.charCapTripped = true;
               // Abort this turn's own controller directly, not whatever host
@@ -274,12 +413,28 @@ async function* runTurnRounds(
               yield { kind: "error", error: charCapMsg, meta: charCapMeta };
               break;
             }
+          } else if (ev.kind === "text_phase") {
+            attempt.setTextPhase(ev.itemId, ev.phase);
           } else if (ev.kind === "thinking_delta") {
             attempt.thinking += ev.text;
           } else if (ev.kind === "thinking_signature") {
             attempt.thinkingSignature = ev.signature;
           } else if (ev.kind === "tool_call_complete") {
-            if (!ev.serverHandled) {
+            if (ev.serverHandled && ev.serverResult) {
+              attempt.hostedTools.push({
+                id: ev.id,
+                name: ev.name,
+                input: ev.input,
+                result: ev.serverResult,
+              });
+              yield { kind: "tool_dispatch_start", id: ev.id, name: ev.name, input: ev.input };
+              yield {
+                kind: "tool_dispatch_complete",
+                id: ev.id,
+                name: ev.name,
+                ...ev.serverResult,
+              };
+            } else if (!ev.serverHandled) {
               attempt.toolCalls.push({ id: ev.id, name: ev.name, input: ev.input });
               recordCodexRawReplayDiagnostic({
                 event: "turn_tool_call_complete",
@@ -291,6 +446,7 @@ async function* runTurnRounds(
           } else if (ev.kind === "message_stop") {
             attempt.stopReason = ev.stop_reason;
             if (ev.refusal !== undefined) attempt.refusalExplanation = ev.refusal;
+            attempt.unconfirmedEnd = ev.unconfirmedEnd;
             recordCodexRawReplayDiagnostic({
               event: "turn_message_stop",
               stopReason: attempt.stopReason,
@@ -321,7 +477,15 @@ async function* runTurnRounds(
           } else if (ev.kind === "message_start") {
             if (ev.id !== undefined) attempt.messageId = ev.id;
             if (ev.requestId !== undefined) attempt.requestId = ev.requestId;
-            if (ev.provider !== undefined) attempt.producedProvider = ev.provider;
+            if (ev.provider !== undefined) {
+              attempt.producedProvider = ev.provider;
+              attempt.producedAccount =
+                ev.account ??
+                producedAccount(
+                  { sessionId: host.deps.session.id, cwd: host.deps.session.storageCwd },
+                  ev.provider,
+                );
+            }
             if (ev.model !== undefined) attempt.producedModel = ev.model;
           } else if (ev.kind === "stream_reset") {
             // Partial-content re-send: the provider re-streams this turn from
@@ -341,30 +505,21 @@ async function* runTurnRounds(
           error: errorDetails,
           toolCalls: attempt.toolCallRefs(),
         });
-        await fireConfiguredHooks(host.deps.config, "stopFailure", {
-          kind: "stopFailure",
-          ctx: {
-            sessionId: host.deps.session.id,
-            cwd: host.deps.session.cwd,
-            error: "unknown",
-            errorDetails,
-            ...(attempt.text.trim() ? { lastAssistantMessage: attempt.text } : {}),
-          },
-        });
+        await fireStopFailure(errorDetails);
         throw streamError;
       }
-      if (attempt.providerError !== undefined) {
-        await fireConfiguredHooks(host.deps.config, "stopFailure", {
-          kind: "stopFailure",
-          ctx: {
-            sessionId: host.deps.session.id,
-            cwd: host.deps.session.cwd,
-            error: "unknown",
-            errorDetails: attempt.providerError,
-            ...(attempt.text.trim() ? { lastAssistantMessage: attempt.text } : {}),
-          },
-        });
+      if (heldContextRefusal !== undefined) {
+        compactedAfterRefusal = true;
+        yield { kind: "turn_end", turn, stopReason: attempt.stopReason };
+        const compacted = yield* forceCompactOnOverflow(compactDepsFor(host));
+        if (isCancelled()) return cancelledEnding();
+        if (compacted) continue;
+        yield heldContextRefusal;
+        await fireStopFailure(heldContextRefusal.error);
+        return requestFailed("context_full");
       }
+      compactedAfterRefusal = false;
+      if (attempt.providerError !== undefined) await fireStopFailure(attempt.providerError);
       recordCodexRawReplayDiagnostic({
         event: "turn_stream_closed",
         sessionId: host.deps.session.id,
@@ -382,6 +537,7 @@ async function* runTurnRounds(
       }
 
       if (attempt.usage) {
+        addSessionOutputTokens(host.deps.session.id, attempt.usage.outputTokens);
         const ctxState = host.deps.broker.read();
         recordTurnCacheUsage(
           ctxState.provider,
@@ -398,16 +554,18 @@ async function* runTurnRounds(
       }
 
       // Refusals are terminal; resending the same request cannot recover them.
+      // The turn ends as a failed request, so StopFailure hooks run instead of Stop.
       if (attempt.stopReason === "refusal") {
         const refusalMsg =
           attempt.refusalExplanation && attempt.refusalExplanation.trim().length > 0
             ? attempt.refusalExplanation
-            : "The model declined to respond to this request.";
+            : DECLINED_REQUEST_TEXT;
         const refusalMeta = loopErrorMeta({
           message: refusalMsg,
           provider: turnState.provider,
           model: turnState.model,
           attempt: turn,
+          failure: "rejected",
         });
         yield {
           kind: "error",
@@ -420,6 +578,7 @@ async function* runTurnRounds(
             actions: [{ id: "cancel", label: "Cancel" }],
           },
         };
+        await fireStopFailure(refusalMsg, "invalid_request");
         return requestFailed("rejected");
       }
 
@@ -453,7 +612,7 @@ async function* runTurnRounds(
       }
 
       if (attempt.stopReason === "length") {
-        if (maxOutputTokensRecoveryCount < 3) {
+        if (maxOutputTokensRecoveryCount < OUTPUT_CONTINUATION_LIMIT) {
           maxOutputTokensRecoveryCount += 1;
           host.deps.session.messages.push({
             role: "user",
@@ -471,129 +630,24 @@ async function* runTurnRounds(
           };
           continue;
         }
+        const outputLimitMsg = `Output token limit reached after ${OUTPUT_CONTINUATION_LIMIT} continuation attempts. Split the remaining work into smaller steps.`;
+        const meta = loopErrorMeta({
+          message: outputLimitMsg,
+          provider: turnState.provider,
+          model: turnState.model,
+          attempt: turn,
+        });
+        yield { kind: "error", error: outputLimitMsg, meta };
+        await fireStopFailure(outputLimitMsg);
+        return { reason: "output_limit" };
       }
 
       if (attempt.stopReason !== "tool_calls" || attempt.toolCalls.length === 0) {
-        if (!attempt.producedNothing()) consecutiveSilentTurns = 0;
-        const sessionId = host.deps.session.id;
-        cancelGoalIdleCheckIn(sessionId);
-        const preEvalGoal = getActiveGoal(sessionId);
-        const deferringWork = preEvalGoal ? sessionDeferringWork(sessionId) : [];
-        if (preEvalGoal && deferringWork.length > 0) {
-          yield {
-            kind: "goal_paused_bg",
-            condition: preEvalGoal.condition,
-            iteration: preEvalGoal.iterations,
-            runningBackgroundTasks: deferringWork.length,
-          };
-          // Background work holds the goal's check back; past the check-in
-          // interval the turn goes on with a check-in about that work.
-          const checkIn = holdGoalCheck(sessionId, preEvalGoal, deferringWork, Date.now());
-          if (checkIn !== undefined && (yield* holdTurnOpen())) {
-            host.deps.session.messages.push({
-              role: "user",
-              content: [{ type: "text", text: checkIn }],
-            });
-            continue;
-          }
-          if (getRuntimeKind() === "interactive") armGoalIdleCheckIn(sessionId, Date.now());
-          return { reason: "completed", goalCheck: "deferred" };
-        }
-        if (preEvalGoal?.deferral !== undefined) releaseGoalCheck(sessionId);
-        const goalResult = errorEmittedThisTurn
-          ? undefined
-          : yield* evaluateGoal({
-              session: host.deps.session,
-              config: host.deps.config,
-              ctx: makeRequestContext(host.deps, host.currentTurnId ?? undefined),
-              cancelled: () => isCancelled(),
-              ...(controller.signal ? { abortSignal: controller.signal } : {}),
-            });
-        const stopHookBlocked = yield* fireStopPromptHooks(turnStreamDeps(host), controller.signal);
-        const goalUnmet = goalResult?.outcome === "not_met";
-        const stopBlocked =
-          (goalUnmet || stopHookBlocked) &&
-          !errorEmittedThisTurn &&
-          !isCancelled() &&
-          !controller.signal.aborted;
-        if (stopBlocked && (yield* holdTurnOpen())) {
-          const goal = getActiveGoal(sessionId);
-          if (goalUnmet && goal) {
-            host.deps.session.messages.push({
-              role: "user",
-              content: [
-                {
-                  type: "text",
-                  text: goalContinuePrompt(
-                    goal.condition,
-                    goalResult.reason ?? "condition not satisfied",
-                  ),
-                },
-              ],
-            });
-            yield {
-              kind: "goal_continue",
-              condition: goal.condition,
-              iteration: goal.iterations,
-            };
-          }
-          continue;
-        }
         if (isCancelled() || controller.signal.aborted) return cancelledEnding();
-        const midTurnDrain = emitQueue.drainForBoundary("mid_turn");
-        const queuedMessages = host.pendingUserInputDrainer?.() ?? [];
-        const hasMidTurnLlmInput = midTurnDrain.llmBlocks.length > 0;
-        if (hasMidTurnLlmInput) {
-          host.deps.session.messages.push({
-            role: "user",
-            content: midTurnDrain.llmBlocks,
-          });
-          yield* deliverNotificationRecords(host, midTurnDrain.notificationTexts);
-        }
-
-        if (queuedMessages.length > 0) {
-          goalHeardFromUser(host.deps.session.id);
-          const queuedBlocks: ContentBlock[] = [
-            {
-              type: "text",
-              text: "<system-reminder>\nAdditional user messages arrived while you were working. Address them, but do not abandon the original task unless a new message clearly redirects or cancels it. After handling any side question, continue the original work.\n</system-reminder>",
-              reminder_type: "queued_input",
-            },
-          ];
-          for (const msg of queuedMessages) {
-            for (const block of msg.blocks) queuedBlocks.push(block);
-          }
-          host.deps.session.messages.push({
-            role: "user",
-            content: queuedBlocks,
-          });
-          yield { kind: "queued_input_drained", messages: queuedMessages };
-        }
-        // A completion that arrived while the response streamed is now model
-        // input. Continue immediately rather than returning idle and leaving
-        // that input after the assistant message that caused the drain.
-        if (hasMidTurnLlmInput || queuedMessages.length > 0) {
-          continue;
-        }
-        if (
-          attempt.producedNothing() &&
-          !errorEmittedThisTurn &&
-          !isCancelled() &&
-          !controller.signal.aborted
-        ) {
-          consecutiveSilentTurns += 1;
-          if (consecutiveSilentTurns > 1) {
-            const haltText =
-              "Model returned an empty response again after the recovery prompt. Halting to avoid a loop. Try rephrasing your request or switching models.";
-            const meta = loopErrorMeta({
-              message: haltText,
-              provider: turnState.provider,
-              model: turnState.model,
-              attempt: consecutiveSilentTurns,
-            });
-            yield { kind: "error", error: haltText, meta };
-            return { reason: "model_failed" };
-          }
+        if (errorEmittedThisTurn) return requestFailed(requestFailure);
+        if (yield* drainPendingNotifications()) continue;
+        if (attempt.producedNothing() && !retriedEmptyReply) {
+          retriedEmptyReply = true;
           host.deps.session.messages.push({
             role: "user",
             content: [
@@ -603,30 +657,110 @@ async function* runTurnRounds(
               },
             ],
           });
-          yield {
-            kind: "silent_turn_end_recovery",
-            turn,
-            iteration: consecutiveSilentTurns,
-          };
+          yield { kind: "silent_turn_end_recovery", turn, iteration: 1 };
           continue;
         }
-        if (errorEmittedThisTurn) return requestFailed(requestFailure);
+        // An empty reply the service never said was finished is a failed request, not an answer.
+        if (attempt.producedNothing() && attempt.unconfirmedEnd !== undefined) {
+          const emptyEndMsg = unansweredReplyText(attempt.unconfirmedEnd);
+          const meta = loopErrorMeta({
+            message: emptyEndMsg,
+            provider: turnState.provider,
+            model: turnState.model,
+            attempt: turn,
+          });
+          yield { kind: "error", error: emptyEndMsg, meta };
+          await fireStopFailure(emptyEndMsg);
+          return { reason: "model_failed" };
+        }
+        const sessionId = host.deps.session.id;
+        cancelGoalIdleCheckIn(sessionId);
+        const preEvalGoal = getActiveGoal(sessionId);
+        const deferringWork = preEvalGoal ? sessionDeferringWork(sessionId) : [];
+        let checkIn: string | undefined;
+        if (preEvalGoal && deferringWork.length > 0) {
+          checkIn = holdGoalCheck(sessionId, preEvalGoal, deferringWork, Date.now());
+        } else if (preEvalGoal?.deferral !== undefined) {
+          releaseGoalCheck(sessionId);
+        }
         if (isCancelled() || controller.signal.aborted) return cancelledEnding();
+        const goalResult =
+          deferringWork.length > 0
+            ? undefined
+            : yield* evaluateGoal({
+                session: host.deps.session,
+                config: host.deps.config,
+                ctx: makeRequestContext(
+                  host.deps,
+                  host.currentTurnId ?? undefined,
+                  host.currentPromptPosition,
+                ),
+                cancelled: () => isCancelled(),
+                ...(controller.signal ? { abortSignal: controller.signal } : {}),
+              });
+        const stopHookOutcome = yield* fireStopPromptHooks(turnStreamDeps(host), controller.signal);
+        if (stopHookOutcome === "stop") return { reason: "hook_stopped" };
+        if (isCancelled() || controller.signal.aborted) return cancelledEnding();
+        if (yield* drainPendingNotifications()) continue;
+        const stopHookBlocked = stopHookOutcome === "block";
+        const goalUnmet = goalResult?.outcome === "not_met" && goalResult.paused !== true;
+        const stopBlocked =
+          (goalUnmet || stopHookBlocked || checkIn !== undefined) &&
+          !isCancelled() &&
+          !controller.signal.aborted;
+        if (stopBlocked && (yield* holdTurnOpen())) {
+          if (checkIn !== undefined) {
+            host.deps.session.messages.push({
+              role: "user",
+              content: [{ type: "text", text: checkIn }],
+            });
+          }
+          const goal = getActiveGoal(sessionId);
+          if (goalUnmet && goal) {
+            yield {
+              kind: "goal_continue",
+              condition: goal.condition,
+              iteration: goal.iterations,
+            };
+          }
+          continue;
+        }
+        if (isCancelled() || controller.signal.aborted) return cancelledEnding();
+        if (deferringWork.length > 0) {
+          if (getRuntimeKind() === "interactive") armGoalIdleCheckIn(sessionId, Date.now());
+          return { reason: "completed", goalCheck: "deferred" };
+        }
         yield* maybeCompact(compactDepsFor(host));
         return goalResult === undefined
           ? { reason: "completed" }
           : { reason: "completed", goalCheck: goalResult.outcome };
       }
 
-      const ctx = makeRequestContext(host.deps, host.currentTurnId ?? undefined);
+      const assembled = getAssembledTurn(host.deps.session.id);
+      const ctx: RequestContext = {
+        ...makeRequestContext(
+          host.deps,
+          host.currentTurnId ?? undefined,
+          host.currentPromptPosition,
+        ),
+        ...(assembled
+          ? { declaredToolNames: new Set(assembled.tools.map((tool) => tool.name)) }
+          : {}),
+      };
       const dispatchStatus = yield* dispatchTurnToolCalls({
         host,
         controller,
         toolCalls: attempt.toolCalls,
         ctx,
+        cancelled: isCancelled,
       });
       // A rejected tool or a quota stop inside a tool ends the turn like a cancel.
       if (dispatchStatus === "stop") return cancelledEnding();
+      const pauseReason = takeUnshownGoalPause(host.deps.session.id);
+      if (pauseReason !== undefined) {
+        yield turnNotice(host.deps.session, goalPauseNotice(pauseReason), "notice");
+      }
+      resetProgressGuards();
       if (!isCancelled() && !controller.signal.aborted) {
         for (const text of await collectRecallReminders(memoryRecall)) {
           host.deps.session.messages.push({

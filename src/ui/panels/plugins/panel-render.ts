@@ -1,14 +1,19 @@
 import { listPluginInstallations } from "@/engine/plugins/installations.ts";
 import { listMarketplacePlugins, OFFICIAL_MARKETPLACE_NAME } from "@/engine/plugins/marketplace.ts";
 import { getSnapshot } from "@/engine/plugins/state.ts";
+import { cellClip } from "@/terminal-runtime/text/cell-clip.ts";
+import { stringWidth } from "@/terminal-runtime/text/cell-width.js";
 import { renderTextWithStyles } from "@/terminal-runtime/text/color-codes.js";
+import { panelCommandBarLine } from "@/ui/chrome/panel-header.ts";
+import { HINT_JOINER } from "@/ui/chrome/panel-hints.ts";
 import { spinnerFrame } from "@/ui/chrome/progress/index.ts";
 import {
-  type FooterPanelSpec,
   type PanelPickerRowSpec,
   renderFooterPanel,
   renderPanelPickerRowLines,
+  roundedBoxLines,
 } from "@/ui/chrome/string-view-panel.ts";
+import { CHANGES_APPLY_ON_CLOSE } from "@/ui/panels/plugins/activation.ts";
 import {
   CONTENT_PAD,
   discoverInputGuideLines,
@@ -22,7 +27,7 @@ import {
   formatInstallCount,
   truncateDiscoverDescription,
 } from "@/ui/panels/plugins/discover-detail.ts";
-import { renderInstalledRowLines } from "@/ui/panels/plugins/installed-rows.ts";
+import { installedColumns, renderInstalledRowLines } from "@/ui/panels/plugins/installed-rows.ts";
 import {
   formatMarketplaceDate,
   marketplaceDetailView,
@@ -162,11 +167,18 @@ export function renderPanel(
   return renderDiscoverList(state, model, width, io);
 }
 
+/** A list counts the cursor's place only once some of it lies beyond the window. */
+function isPaged(window: PanelModel["browseWindow"]): boolean {
+  return window.markerAbove !== undefined || window.markerBelow !== undefined;
+}
+
+const DISCOVER_LOADING_LINE = "Loading…";
+
 /** What an empty browse says, phrased for the surface that came up short. */
-function discoverEmptyLine(query: string, browseScope: string | null): string {
-  if (query.length > 0) return "No plugins match your search.";
-  if (browseScope !== null) return "This marketplace carries no plugins.";
-  return "No plugins to discover. Add a marketplace first.";
+function discoverEmptyLines(query: string, browseScope: string | null): readonly string[] {
+  if (query.length > 0) return ["No plugins match your search."];
+  if (browseScope !== null) return ["This marketplace carries no plugins."];
+  return ["No plugins available.", "Add a marketplace first using the Marketplaces tab."];
 }
 
 /**
@@ -214,10 +226,11 @@ function renderDiscoverList(
 
   const window = model.browseWindow;
   const browseScope = state.discover.marketplaceFilter;
-  if (model.discoverFiltered.length === 0) {
-    body.push(
-      renderTextWithStyles(discoverEmptyLine(model.qlower, browseScope), { color: Color.muted }),
-    );
+  if (state.data.catalogLoading) {
+    body.push(DISCOVER_LOADING_LINE);
+  } else if (model.discoverFiltered.length === 0) {
+    for (const line of discoverEmptyLines(model.qlower, browseScope))
+      body.push(renderTextWithStyles(line, { color: Color.muted }));
   } else {
     if (window.markerAbove !== undefined) body.push(dimMarkerLine(window.markerAbove));
     for (let itemIndex = window.from; itemIndex < window.to; itemIndex++) {
@@ -251,7 +264,7 @@ function renderDiscoverList(
     body,
     width,
     pluginErrorCount: model.pluginErrorCount,
-    ...(model.discoverFiltered.length === 0 ? {} : { discoverCounter: window.counter }),
+    ...(isPaged(window) ? { discoverCounter: window.counter } : {}),
   });
 }
 
@@ -278,6 +291,7 @@ function renderInstalledList(
       );
     }
   } else {
+    const columns = installedColumns(contentWidth);
     if (window.markerAbove !== undefined) body.push(dimMarkerLine(window.markerAbove));
     for (let index = window.from; index < window.to; index++) {
       const row = model.installedRows[index]!;
@@ -285,7 +299,7 @@ function renderInstalledList(
         row,
         selected === index,
         state.installed.showDisabled,
-        contentWidth,
+        columns,
       )) {
         body.push(line);
       }
@@ -293,18 +307,13 @@ function renderInstalledList(
     if (window.markerBelow !== undefined) body.push(dimMarkerLine(window.markerBelow));
   }
 
-  if (model.pendingReload) {
-    body.push("");
-    body.push(
-      renderTextWithStyles("Run /reload to activate changes", {
-        color: Color.muted,
-        italic: true,
-      }),
-    );
-  }
-
   body.push("");
   for (const line of installedInputGuideLines(contentWidth)) body.push(line);
+  if (model.pendingReload) {
+    body.push(
+      ` ${renderTextWithStyles(CHANGES_APPLY_ON_CLOSE, { color: Color.muted, italic: true })}`,
+    );
+  }
 
   return listFooter({
     state,
@@ -402,34 +411,55 @@ function renderErrors(state: PanelState, io: RenderIo, width: number): string[] 
   });
 }
 
+const MARKETPLACE_SOURCE_EXAMPLES = [
+  "owner/repo (GitHub)",
+  "git@github.com:owner/repo.git (SSH)",
+  "https://example.com/marketplace.json",
+  "./path/to/marketplace",
+] as const;
+
+/** Columns between the add form's border and its text. */
+const FORM_PAD_X = 1;
+/** The form's key hints sit three columns in, under its border. */
+const FORM_HINT_INDENT = "   ";
+const FORM_HINTS = ["Enter to add", "Esc to cancel"] as const;
+
+/** The end of a typed value that fits beside the caret, so the caret never leaves view. */
+function fieldTail(value: string, room: number): string {
+  let visible = value;
+  while (stringWidth(visible) > room) visible = visible.slice(1);
+  return visible;
+}
+
+/**
+ * The add form, drawn as a box of its own under the `/plugins` line: what a source
+ * may look like, then the field it is typed into, the caret a reversed cell.
+ */
 export function renderAddMarketplace(state: PanelState, width: number): string[] {
+  const w = Math.max(4, Math.floor(width));
+  const inner = w - 2 - FORM_PAD_X * 2;
+  const muted = (text: string) => renderTextWithStyles(text, { color: Color.muted });
+  const caret = renderTextWithStyles(" ", { inverse: true });
+  const value = fieldTail(state.marketplaces.addInput ?? "", Math.max(0, inner - 1));
   const body: string[] = [
-    renderTextWithStyles("Add marketplace", { color: Color.textStrong, bold: true }),
-    renderTextWithStyles("git URL, github owner/repo, or local path", { color: Color.muted }),
+    renderTextWithStyles("Add Marketplace", { bold: true }),
     "",
-    renderTextWithStyles(Glyph.chevron, { color: Color.muted }) +
-      renderTextWithStyles(`${state.marketplaces.addInput ?? ""}${Glyph.blockHalf}`, {
-        color: Color.text,
-      }),
+    "Enter marketplace source:",
+    muted("Examples:"),
+    ...MARKETPLACE_SOURCE_EXAMPLES.map((example) => muted(` ${Glyph.divider.trim()} ${example}`)),
+    "",
+    value + caret,
   ];
   if (state.data.busy) {
-    body.push(
-      "",
-      renderTextWithStyles(`${spinnerFrame(Date.now())} ${state.data.busy}`, {
-        color: Color.muted,
-      }),
-    );
+    body.push("", `${spinnerFrame(Date.now())} ${state.data.busy}`);
   }
-  const spec: FooterPanelSpec = {
-    command: "/plugins",
-    flushTop: true,
-    footerHints: [
-      ["Enter", "add"],
-      ["Esc", "cancel"],
-    ],
-    body,
-  };
-  return renderFooterPanel(spec, width);
+  return [
+    panelCommandBarLine("/plugins", w),
+    ...roundedBoxLines(body, w, FORM_PAD_X),
+    FORM_HINT_INDENT +
+      renderTextWithStyles(FORM_HINTS.join(HINT_JOINER), { color: Color.muted, italic: true }),
+    "",
+  ].map((line) => cellClip(line, w));
 }
 
 function renderDiscoverDetails(
@@ -445,6 +475,8 @@ function renderDiscoverDetails(
       item,
       contentWidth: contentWidthFor(width),
       optionIndex: state.discover.optionIndex,
+      installing: state.data.busy !== null,
+      installError: state.discover.installError,
     }),
     width,
   );
@@ -523,7 +555,11 @@ function renderInstalledDetail(
       return framed(
         state,
         io,
-        mcpToolsView({ server: detail.server, toolsIndex: state.installed.mcpToolsIndex }),
+        mcpToolsView({
+          server: detail.server,
+          toolsIndex: state.installed.mcpToolsIndex,
+          contentWidth,
+        }),
         width,
       );
     case "mcp-tool":

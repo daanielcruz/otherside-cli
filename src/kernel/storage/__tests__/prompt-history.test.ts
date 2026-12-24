@@ -1,52 +1,13 @@
-import { afterAll, afterEach, beforeEach, describe, expect, mock, test } from "bun:test";
-import * as fsModule from "node:fs";
-
-const originalFs: Record<string | symbol, unknown> = {};
-for (const key of Reflect.ownKeys(fsModule)) {
-  originalFs[key] = (fsModule as Record<string | symbol, unknown>)[key];
-}
-
-const memFiles = new Map<string, string>();
-let fdCounter = 0;
-const fdPaths = new Map<number, string>();
-
-function memWrite(p: string, content: string): void {
-  memFiles.set(p, content);
-}
-
-const S = "Sync";
-const mockFs: Record<string, unknown> = {};
-mockFs[`writeFile${S}`] = (p: string, content: string | Buffer) =>
-  memFiles.set(p, typeof content === "string" ? content : content.toString("utf8"));
-mockFs[`open${S}`] = (p: string) => {
-  const fd = ++fdCounter;
-  fdPaths.set(fd, p);
-  return fd;
-};
-mockFs[`fstat${S}`] = (fd: number) => {
-  const p = fdPaths.get(fd);
-  const c = p ? (memFiles.get(p) ?? "") : "";
-  return { size: Buffer.byteLength(c) };
-};
-mockFs[`read${S}`] = (fd: number, buf: Buffer, off: number, len: number, pos: number) => {
-  const p = fdPaths.get(fd);
-  const c = p ? (memFiles.get(p) ?? "") : "";
-  const fb = Buffer.from(c, "utf8");
-  return fb.copy(buf, off, pos, pos + len);
-};
-mockFs[`close${S}`] = (fd: number) => {
-  fdPaths.delete(fd);
-};
-mockFs[`exists${S}`] = (p: string) => memFiles.has(p);
-mockFs[`mkdir${S}`] = () => {};
-mockFs[`appendFile${S}`] = (p: string, content: string | Buffer) => {
-  const prev = memFiles.get(p) ?? "";
-  memFiles.set(p, prev + (typeof content === "string" ? content : content.toString("utf8")));
-};
-
-mock.module("node:fs", () => mockFs);
-
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { mkdtempSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { withFileLock } from "@/kernel/std/fs/file-lock.ts";
+import { type IsolatedTestEnv, isolateTestEnv } from "@/kernel/std/testing/isolate-env.ts";
+import { removeScratch } from "@/kernel/std/testing/remove-scratch.ts";
 import {
+  appendPromptHistory,
+  clearPendingPromptHistory,
   loadPromptHistoryAllProjects,
   loadPromptHistoryForCwd,
   MAX_PROMPT_HISTORY_ITEMS,
@@ -57,7 +18,7 @@ import {
 const CWD = "/tmp/test-project-a";
 const OTHER_CWD = "/tmp/test-project-b";
 
-let prevConfigDir: string | undefined;
+let isolatedEnv: IsolatedTestEnv | undefined;
 
 function writeHistory(entries: Array<{ display: string; project: string }>): void {
   const lines = entries.map((e) =>
@@ -68,24 +29,36 @@ function writeHistory(entries: Array<{ display: string; project: string }>): voi
       sessionId: "test-session",
     }),
   );
-  memWrite(promptHistoryPath(), `${lines.join("\n")}\n`);
+  writeFileSync(promptHistoryPath(), `${lines.join("\n")}\n`);
 }
 
+let directory: string;
+
 beforeEach(() => {
-  memFiles.clear();
-  fdPaths.clear();
-  fdCounter = 0;
-  prevConfigDir = process.env.OTHERSIDE_CONFIG_DIR;
-  process.env.OTHERSIDE_CONFIG_DIR = "/test-history-config";
+  directory = mkdtempSync(join(tmpdir(), "prompt-history-"));
+  isolatedEnv = isolateTestEnv({ root: directory, configDir: directory, remoteHomeDir: directory });
 });
 
 afterEach(() => {
-  if (prevConfigDir === undefined) delete process.env.OTHERSIDE_CONFIG_DIR;
-  else process.env.OTHERSIDE_CONFIG_DIR = prevConfigDir;
+  clearPendingPromptHistory();
+  isolatedEnv?.restore();
+  isolatedEnv = undefined;
+  removeScratch(directory);
 });
 
-afterAll(() => {
-  mock.module("node:fs", () => originalFs);
+test("retains queued prompts in order while another writer owns the history lock", async () => {
+  const entry = { cwd: CWD, sessionId: "fixture" };
+  await withFileLock(promptHistoryPath(), async () => {
+    await appendPromptHistory({ ...entry, display: "first" });
+    await Bun.sleep(150);
+    await appendPromptHistory({ ...entry, display: "second" });
+    expect(loadPromptHistoryAllProjects()).toEqual([]);
+  });
+  const deadline = performance.now() + 2000;
+  while (loadPromptHistoryAllProjects().length < 2 && performance.now() < deadline) {
+    await Bun.sleep(10);
+  }
+  expect(loadPromptHistoryAllProjects()).toEqual(["first", "second"]);
 });
 
 describe("loadPromptHistoryForCwd", () => {
@@ -133,7 +106,7 @@ describe("loadPromptHistoryForCwd", () => {
       project: CWD,
       sessionId: "s",
     });
-    memWrite(path, `${valid}\nthis is not json\n${valid}\n`);
+    writeFileSync(path, `${valid}\nthis is not json\n${valid}\n`);
     expect(loadPromptHistoryForCwd(CWD)).toEqual(["valid", "valid"]);
   });
 
@@ -144,7 +117,7 @@ describe("loadPromptHistoryForCwd", () => {
       timestamp: 1700000000000,
       project: CWD,
     });
-    memWrite(path, a);
+    writeFileSync(path, a);
     expect(loadPromptHistoryForCwd(CWD)).toEqual(["no-trailing-newline"]);
   });
 
@@ -158,7 +131,7 @@ describe("loadPromptHistoryForCwd", () => {
     const missingDisplay = JSON.stringify({ timestamp: 1700000000000, project: CWD });
     const missingProject = JSON.stringify({ display: "x", timestamp: 1700000000000 });
     const missingTimestamp = JSON.stringify({ display: "y", project: CWD });
-    memWrite(path, `${valid}\n${missingDisplay}\n${missingProject}\n${missingTimestamp}\n`);
+    writeFileSync(path, `${valid}\n${missingDisplay}\n${missingProject}\n${missingTimestamp}\n`);
     expect(loadPromptHistoryForCwd(CWD)).toEqual(["ok"]);
   });
 });

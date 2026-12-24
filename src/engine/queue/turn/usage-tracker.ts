@@ -19,15 +19,14 @@ import {
 import { type ContextUsageSnapshot, contextUsageTotal } from "@/engine/session/usage/snapshot.ts";
 import type { AgentEvent } from "@/kernel/std/types/events.ts";
 import type { MessageUsageSnapshot } from "@/kernel/std/types/message.ts";
-import type { ProviderId } from "@/kernel/std/types/provider-ids.ts";
-import type { BrokerHandle } from "@/kernel/std/types/request.ts";
+import type { ProviderId, ProviderModelRoute } from "@/kernel/std/types/provider-ids.ts";
 
 type SetState<T> = (value: T | ((prev: T) => T)) => void;
-type BrokerState = ReturnType<BrokerHandle["read"]>;
 
 export interface TurnUsageTrackerDeps {
   session: Session;
-  turnState: BrokerState;
+  /** The route whose request the counted usage belongs to; a turn can change route between rounds. */
+  producingRoute: () => ProviderModelRoute;
   recordProviderUsage: (
     provider: ProviderId,
     model: string,
@@ -68,7 +67,7 @@ export interface TurnUsageTracker {
 export function createTurnUsageTracker(deps: TurnUsageTrackerDeps): TurnUsageTracker {
   const {
     session,
-    turnState,
+    producingRoute,
     recordProviderUsage,
     mergeContextUsageSnapshot,
     setProgressInputTokens,
@@ -88,9 +87,10 @@ export function createTurnUsageTracker(deps: TurnUsageTrackerDeps): TurnUsageTra
   const flushUsage = (): void => {
     const hasSpend = hasTokenUsage(pendingUsage);
     if (!hasSpend && !pendingContextUpdate) return;
+    const { provider, model } = producingRoute();
     recordProviderUsage(
-      turnState.provider,
-      turnState.model,
+      provider,
+      model,
       pendingUsage.inputTokens,
       pendingUsage.outputTokens,
       pendingUsage.thoughtTokens,
@@ -136,8 +136,7 @@ export function createTurnUsageTracker(deps: TurnUsageTrackerDeps): TurnUsageTra
       ts: nowIso(),
       content: "",
       usage,
-      provider: turnState.provider,
-      model: turnState.model,
+      ...producingRoute(),
     });
 
   const flushTurnEnd = (): void => {

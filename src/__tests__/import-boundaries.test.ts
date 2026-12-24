@@ -8,20 +8,7 @@ const importPattern =
 const backendEngineAllowlist = new Set<string>();
 const kernelFloorAllowlist: Array<{ file: string; specifier: string; reason: string }> = [];
 
-const infraImportAllowlist = new Map<string, string>([
-  [
-    "design/capabilities/llm-stream.ts imports @/engine/tools/_infra/command-analysis/destructive.ts",
-    "existing design bridge import pending engine tools public surface",
-  ],
-  [
-    "design/capabilities/llm-stream.ts imports @/engine/transport/_infra/classify/retry.ts",
-    "existing design bridge import pending engine transport public surface",
-  ],
-  [
-    "main.ts imports @/engine/transport/_infra/classify/classifiers/index.ts",
-    "existing main wiring import pending engine transport public surface",
-  ],
-]);
+const infraImportAllowlist = new Map<string, string>();
 
 function sourceFiles(dir: string): string[] {
   const out: string[] = [];
@@ -89,6 +76,14 @@ function allSourceFiles(): string[] {
 }
 
 describe("import boundaries", () => {
+  it("keeps the ACP mode independent of terminal presentation", () => {
+    expect(
+      importOffenders(
+        "modes/acp",
+        (specifier) => specifier.startsWith("@/ui") || specifier.startsWith("@/terminal-runtime"),
+      ),
+    ).toEqual([]);
+  });
   it("keeps runtime engine code independent of outer layers", () => {
     const offenders = importOffenders(
       "engine",
@@ -169,19 +164,6 @@ describe("import boundaries", () => {
       (specifier) => specifier.startsWith("@/ui") || specifier.startsWith("@/backend"),
     );
     expect(offenders).toEqual([]);
-  });
-
-  it("keeps backend surface subtrees independent", () => {
-    const appOffenders = importOffenders("backend/app", (specifier) =>
-      specifier.startsWith("@/backend/design"),
-    );
-    const designOffenders = importOffenders("backend/design", (specifier) =>
-      specifier.startsWith("@/backend/app"),
-    );
-    const bridgeOffenders = importOffenders("design", (specifier) =>
-      specifier.startsWith("@/backend/app"),
-    );
-    expect([...appOffenders, ...designOffenders, ...bridgeOffenders]).toEqual([]);
   });
 
   it("keeps module _infra directories private", () => {

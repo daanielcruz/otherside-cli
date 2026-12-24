@@ -1,9 +1,12 @@
 import type { ComposedHarness } from "@/harness/composer/injections.ts";
+import type { ProviderModelRoute } from "@/kernel/std/types/provider-ids.ts";
 import type { ProviderToolDeclaration } from "./types.ts";
 
+/** The system prompt and tools the session's last main request opened with, and the route it went to. */
 export interface AssembledTurnSnapshot {
   harness: ComposedHarness;
   tools: ProviderToolDeclaration[];
+  route: ProviderModelRoute;
 }
 
 const lastBySession = new Map<string, AssembledTurnSnapshot>();

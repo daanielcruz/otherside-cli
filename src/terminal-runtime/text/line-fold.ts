@@ -51,6 +51,20 @@ export function elideWrapBoundarySpace(line: string): { line: string; elided: bo
   return { line: line.slice(0, prefixLen) + rest, elided: true };
 }
 
+/**
+ * Rows of a wrapping text box: each line breaks on words, and a row the wrap opened
+ * drops the one space it broke on unless that leaves it blank.
+ */
+export function wrapBoxRows(text: string, columns: number): string[] {
+  const rows: string[] = [];
+  for (const line of text.split("\n")) {
+    const [first = "", ...continued] = wrapText(line, columns, "wrap").split("\n");
+    rows.push(first);
+    for (const row of continued) rows.push(elideWrapBoundarySpace(row).line);
+  }
+  return rows;
+}
+
 export default function wrapText(
   text: string,
   maxWidth: number,

@@ -1,13 +1,16 @@
-import { getProviderConfig } from "@/engine/contract/registry.ts";
+import { isSessionSignInStop } from "@/engine/accounts/session-sign-in.ts";
 import {
   formatProviderError,
   resolveProviderError,
 } from "@/engine/providers/_shared/provider-error.ts";
-import { getRetryDelay, ProviderHttpError } from "@/engine/providers/_shared/retry.ts";
+import {
+  DEFAULT_MAX_DELAY_MS,
+  getRetryDelay,
+  ProviderHttpError,
+} from "@/engine/providers/_shared/retry.ts";
 import { requestTooLargeMessage } from "@/engine/transport/_infra/classify/request-size.ts";
 import { StreamSilenceError } from "@/kernel/std/stream/idle-timeout.ts";
 import type { RequestFailure } from "@/kernel/std/types/error-meta.ts";
-import type { ProviderId } from "@/kernel/std/types/provider-ids.ts";
 
 export interface ClassifyOptions {
   attempt?: number;
@@ -23,6 +26,8 @@ export type RetryDecisionDetailed =
       reason: string;
       /** What the failure means should the retries run out. */
       failure: RequestFailure;
+      /** Attempts this failure may use in all, when its classification bounds it. */
+      maxAttempts?: number;
       status?: number;
       message?: string;
     }
@@ -56,14 +61,21 @@ export function classifyProviderError(
   const attempt = options.attempt ?? 1;
   if (error instanceof StreamSilenceError) {
     const reason = `${error.scope} stream idle ${error.silenceMs}ms`;
-    // Keepalives prove the connection is alive, so content silence means the
-    // model itself is wedged. Without that proof, the content deadline may fire
-    // before the quiet-provider byte deadline and reconnecting can recover.
-    if (
-      error.scope === "content" &&
-      options.provider !== undefined &&
-      getProviderConfig(options.provider as ProviderId)?.streamEmitsKeepalive === true
-    ) {
+    // Keepalives prove the connection is alive, so content silence usually
+    // means the model is wedged; one reconnect on a fresh connection rules out
+    // a stuck pooled socket before giving up. Without that proof, the content
+    // deadline may fire before the quiet-provider byte deadline and
+    // reconnecting can recover.
+    if (error.scope === "content" && error.keepaliveProven) {
+      if (attempt === 1) {
+        return {
+          kind: "retry",
+          delayMs: getRetryDelay(attempt),
+          reason: `${reason} — reconnecting on a fresh connection`,
+          failure: "transient",
+          maxAttempts: 2,
+        };
+      }
       const abortReason = `${reason} — aborting (live connection, no model output)`;
       return {
         kind: "fail",
@@ -80,6 +92,15 @@ export function classifyProviderError(
       failure: "transient",
     };
   }
+
+  if (isSessionSignInStop(error))
+    return {
+      kind: "fail",
+      reason: error.message,
+      failure: "unclassified",
+      userMessage: error.message,
+      message: error.message,
+    };
 
   if (error instanceof ProviderHttpError) {
     const terminalReason = options.terminalReasons?.(error);
@@ -111,11 +132,18 @@ export function classifyProviderError(
   const formatted = formatProviderError(classified);
 
   if (classified.retryable) {
+    const schedule = classified.retrySchedule;
     return {
       kind: "retry",
-      delayMs: getRetryDelay(attempt, classified.retryAfterMs ?? null),
+      delayMs: getRetryDelay(
+        attempt,
+        classified.retryAfterMs ?? null,
+        DEFAULT_MAX_DELAY_MS,
+        schedule?.baseDelayMs,
+      ),
       reason: formatted,
       failure: classified.failure,
+      ...(schedule !== undefined ? { maxAttempts: schedule.maxAttempts } : {}),
       ...(classified.status !== undefined ? { status: classified.status } : {}),
       message: classified.detail,
     };

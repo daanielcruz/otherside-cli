@@ -199,7 +199,7 @@ export async function handlePlugins(args: string): Promise<SlashResult> {
       }
       return {
         kind: "instant",
-        feedback: installRequested(installTarget, parsed.args, parsed.scope).message,
+        feedback: (await installRequested(installTarget, parsed.args, parsed.scope)).message,
       };
     }
     case "update": {
@@ -247,11 +247,11 @@ export async function handlePlugins(args: string): Promise<SlashResult> {
  * bare name a marketplace claims, or a path. Named first, claimed second — a
  * reader who wrote the marketplace out meant that one.
  */
-function installRequested(
+async function installRequested(
   target: string,
   args: readonly string[],
   scope: InstallScope | undefined,
-): { message: string } {
+): Promise<{ message: string }> {
   const separator = target.lastIndexOf("@");
   if (separator > 0) {
     return installMarketplacePlugin(target.slice(separator + 1), target.slice(0, separator), scope);

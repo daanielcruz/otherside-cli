@@ -1,6 +1,7 @@
 import { csi } from "@/terminal-runtime/terminal/control-sequences.js";
 
 export const DEC = {
+  AUTO_WRAP: 7,
   CURSOR_VISIBLE: 25,
   MOUSE_NORMAL: 1000,
   MOUSE_BUTTON: 1002,
@@ -27,6 +28,8 @@ export const EBP = decset(DEC.BRACKETED_PASTE);
 export const DBP = decreset(DEC.BRACKETED_PASTE);
 export const EFE = decset(DEC.FOCUS_EVENTS);
 export const DFE = decreset(DEC.FOCUS_EVENTS);
+export const AUTO_WRAP_ON = decset(DEC.AUTO_WRAP);
+export const AUTO_WRAP_OFF = decreset(DEC.AUTO_WRAP);
 export const CURSOR_DISPLAY_ON = decset(DEC.CURSOR_VISIBLE);
 export const CURSOR_DISPLAY_OFF = decreset(DEC.CURSOR_VISIBLE);
 

@@ -1,5 +1,5 @@
-import { beforeEach, describe, expect, it } from "bun:test";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { encodePluginPathSegment } from "@/engine/plugins/installations.ts";
@@ -8,10 +8,21 @@ import type { PluginManifest } from "@/engine/plugins/manifest.ts";
 import { gatherPluginMcpServers } from "@/engine/plugins/mcp.ts";
 import { applyPersistedEnabledState, clear, register } from "@/engine/plugins/registry.ts";
 import { configRoot } from "@/kernel/std/fs/paths.ts";
+import { type IsolatedTestEnv, isolateTestEnv } from "@/kernel/std/testing/isolate-env.ts";
+import { removeScratch } from "@/kernel/std/testing/remove-scratch.ts";
 
 describe("gatherPluginMcpServers", () => {
+  let isolatedEnv: IsolatedTestEnv | undefined;
+
   beforeEach(() => {
+    isolatedEnv = isolateTestEnv({ prefix: "otherside-plugin-mcp-" });
     clear();
+  });
+
+  afterEach(() => {
+    clear();
+    isolatedEnv?.restore();
+    isolatedEnv = undefined;
   });
 
   it("adapts and namespaces stdio servers, resolving relative args against the plugin dir", () => {
@@ -161,7 +172,7 @@ describe("gatherPluginMcpServers", () => {
         url: "https://override.example/sse",
       });
     } finally {
-      rmSync(pluginDir, { recursive: true, force: true });
+      removeScratch(pluginDir);
     }
   });
 
@@ -191,7 +202,7 @@ describe("gatherPluginMcpServers", () => {
         "plugin:arrayform@arrayform:one": { type: "http", url: "https://second.example/mcp" },
       });
     } finally {
-      rmSync(pluginDir, { recursive: true, force: true });
+      removeScratch(pluginDir);
     }
   });
 

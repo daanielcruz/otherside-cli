@@ -6,6 +6,7 @@ import { Auth, currentConfig } from "@/engine/providers/openai/auth.ts";
 import { fingerprint } from "@/engine/providers/openai/fingerprint.ts";
 import { fetchModelsForConfig } from "@/engine/providers/openai/models.ts";
 import { openaiPromptAdapter } from "@/engine/providers/openai/prompt-adapter.ts";
+import { customEndpointForm } from "@/engine/providers/openai/sign-in.ts";
 import { openaiCompletionsStream } from "@/engine/providers/openai/stream.ts";
 import { translateRequest, translateResponse } from "@/engine/providers/openai/translate.ts";
 import { classifyProviderError } from "@/engine/transport/_infra/classify/classify.ts";
@@ -71,6 +72,6 @@ export const config: ProviderConfig<"openai-completions"> = {
       model: ctx.model,
     }),
   usageDetails: { sourceLabel: "Custom endpoint" },
-  beginLogin: { kind: "openai_custom" },
+  beginLogin: { kind: "openai_custom", forms: [customEndpointForm] },
   composeMessages: composeFlatMessages,
 };

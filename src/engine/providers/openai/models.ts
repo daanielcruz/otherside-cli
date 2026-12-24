@@ -32,9 +32,25 @@ export interface OpenAiCustomTestResult {
   error?: string;
 }
 
+export function discoveryFailureMessage(result: OpenAiCustomModelsResult): string {
+  return `Could not fetch models from ${result.error ?? `${result.url}: unknown error`}. Type a model id manually.`;
+}
+
+export function testFailureMessage(result: OpenAiCustomTestResult): string {
+  return `Test request failed: ${result.error ?? "unknown error"}`;
+}
+
+export function formatContextWindow(value: number | undefined): string | undefined {
+  if (!value || !Number.isFinite(value)) return undefined;
+  if (value >= 1_000_000) return `${Math.round(value / 1_000_000)}M context`;
+  if (value >= 1_000) return `${Math.round(value / 1_000)}K context`;
+  return `${value} context`;
+}
+
 export async function fetchModelsForConfig(
   baseUrl: string,
   apiKey: string | null,
+  signal?: AbortSignal,
 ): Promise<OpenAiCustomModelsResult> {
   const urls = modelUrlCandidates(baseUrl);
   const fp = fingerprint({
@@ -54,7 +70,8 @@ export async function fetchModelsForConfig(
   let firstUrl = urls[0] ?? modelsUrl(baseUrl);
   for (const url of urls) {
     firstUrl = url;
-    const result = await fetchModelsFromUrl(url, headers);
+    signal?.throwIfAborted();
+    const result = await fetchModelsFromUrl(url, headers, signal);
     if (result.ok || result.models.length > 0) return result;
     if (result.error) errors.push(`${url}: ${result.error}`);
   }
@@ -62,16 +79,17 @@ export async function fetchModelsForConfig(
     ok: false,
     models: [],
     url: firstUrl,
-    error: errors.length > 0 ? errors.join("; ") : "request failed",
+    error: errors.length > 0 ? errors.join("; ") : `${firstUrl}: request failed`,
   };
 }
 
 async function fetchModelsFromUrl(
   url: string,
   headers: Record<string, string>,
+  signal?: AbortSignal,
 ): Promise<OpenAiCustomModelsResult> {
   try {
-    const resp = await fetch(url, { headers });
+    const resp = await fetch(url, { headers, signal: signal ?? null });
     if (!resp.ok) {
       const text = await resp.text().catch(() => "");
       return {
@@ -90,6 +108,7 @@ async function fetchModelsFromUrl(
       ...(models.length === 0 ? { error: "no models returned" } : {}),
     };
   } catch {
+    signal?.throwIfAborted();
     return { ok: false, models: [], url, error: "request failed" };
   }
 }
@@ -143,10 +162,15 @@ function nestedNumber(value: unknown, objectKey: string, numberKey: string): unk
   return undefined;
 }
 
+export function normalizeTokenLimitInput(value: string): number | null {
+  const count = Number(value);
+  if (!Number.isFinite(count) || count <= 0) return null;
+  return Math.floor(count);
+}
+
 function normalizeContextWindow(value: unknown): number | null {
-  const n = typeof value === "number" ? value : typeof value === "string" ? Number(value) : NaN;
-  if (!Number.isFinite(n) || n <= 0) return null;
-  return Math.floor(n);
+  if (typeof value !== "number" && typeof value !== "string") return null;
+  return normalizeTokenLimitInput(String(value));
 }
 
 export async function testConfig(
@@ -154,6 +178,7 @@ export async function testConfig(
   apiKey: string | null,
   model: string,
   outputTokenLimit?: number,
+  signal?: AbortSignal,
 ): Promise<OpenAiCustomTestResult> {
   const fp = fingerprint({
     provider: "openai",
@@ -188,6 +213,7 @@ export async function testConfig(
       method: "POST",
       headers,
       body: JSON.stringify(body),
+      signal: signal ?? null,
     });
     if (resp.ok) return { ok: true };
     const text = await resp.text().catch(() => "");
@@ -196,6 +222,7 @@ export async function testConfig(
       error: `HTTP ${resp.status}${text.length > 0 ? `: ${truncateEllipsis(text, 240)}` : ""}`,
     };
   } catch {
+    signal?.throwIfAborted();
     return { ok: false, error: "request failed" };
   }
 }

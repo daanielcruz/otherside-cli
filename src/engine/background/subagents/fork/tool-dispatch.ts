@@ -1,5 +1,7 @@
+import { agentRouteForRun } from "@/engine/background/tasks/background.ts";
 import { partitionForConcurrency } from "@/engine/queue/runtime/concurrency.ts";
 import { nowIso } from "@/engine/session/record/index.ts";
+import { agentRouteFields } from "@/engine/session/record/transcript-update.ts";
 import {
   applyToolOutputBudget,
   archiveLargeToolOutput,
@@ -204,12 +206,15 @@ export async function dispatchForkToolCalls(args: {
         });
         results.push(toolResultBlock);
         pairedCallIds.add(call.id);
+        const route = agentRouteForRun(item.nestedRun);
         args.appendSidechainRecord({
           type: "tool_result",
           ts: nowIso(),
           call_id: call.id,
           result: toolResultBlock.content,
+          ...(route ? agentRouteFields(route) : {}),
           is_error: result.is_error === true,
+          ...(result.meta ? { meta: result.meta } : {}),
         });
         trackDegenerate(call, result.is_error === true);
       }

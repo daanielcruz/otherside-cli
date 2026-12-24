@@ -14,15 +14,20 @@ export interface UsageScanResult {
   endOffset: number;
 }
 
-export function scanUsageLines(path: string, fromOffset = 0): UsageScanResult {
+/**
+ * The usage-bearing lines of one file, one read chunk at a time. Each result
+ * holds the complete lines that chunk finished and the offset just past them, so
+ * a consumer can stop or pause between chunks with memory bounded by one chunk.
+ */
+export function* usageLineChunks(path: string, fromOffset = 0): Generator<UsageScanResult> {
   let fd: number;
   try {
     fd = openSync(path, "r");
   } catch {
-    return { lines: [], endOffset: fromOffset };
+    return;
   }
   try {
-    return scanOpenFile(fd, fromOffset);
+    yield* scanOpenFile(fd, fromOffset);
   } finally {
     try {
       closeSync(fd);
@@ -30,8 +35,7 @@ export function scanUsageLines(path: string, fromOffset = 0): UsageScanResult {
   }
 }
 
-function scanOpenFile(fd: number, fromOffset: number): UsageScanResult {
-  const lines: ParsedUsageLine[] = [];
+function* scanOpenFile(fd: number, fromOffset: number): Generator<UsageScanResult> {
   const chunk = Buffer.allocUnsafe(SCAN_CHUNK_BYTES);
   let pending: Buffer = Buffer.alloc(0);
   let position = fromOffset;
@@ -40,6 +44,7 @@ function scanOpenFile(fd: number, fromOffset: number): UsageScanResult {
     const bytesRead = readSync(fd, chunk, 0, SCAN_CHUNK_BYTES, position);
     if (bytesRead <= 0) break;
     position += bytesRead;
+    const lines: ParsedUsageLine[] = [];
     let cursor = 0;
     while (cursor < bytesRead) {
       const nl = chunk.indexOf(NEWLINE_BYTE, cursor);
@@ -55,8 +60,8 @@ function scanOpenFile(fd: number, fromOffset: number): UsageScanResult {
       const rest = chunk.subarray(cursor, bytesRead);
       pending = pending.length > 0 ? Buffer.concat([pending, rest]) : Buffer.from(rest);
     }
+    yield { lines, endOffset };
   }
-  return { lines, endOffset };
 }
 
 function collectUsageLine(lines: ParsedUsageLine[], raw: Buffer): void {

@@ -1,10 +1,11 @@
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { streamErrorToHttpError } from "@/engine/providers/_shared/retry.ts";
 import { config } from "@/engine/providers/anthropic/config.ts";
 import { buildAnthropicMessages } from "@/engine/providers/anthropic/translate.ts";
+import { removeScratch } from "@/kernel/std/testing/remove-scratch.ts";
 import type { Message } from "@/kernel/std/types/message.ts";
 import type { RequestContext } from "@/kernel/std/types/request.ts";
 
@@ -22,7 +23,7 @@ beforeAll(() => {
 afterAll(() => {
   if (priorConfigDir === undefined) delete process.env.OTHERSIDE_CONFIG_DIR;
   else process.env.OTHERSIDE_CONFIG_DIR = priorConfigDir;
-  rmSync(scratchDir, { recursive: true, force: true });
+  removeScratch(scratchDir);
 });
 
 const SIGNATURE = "A".repeat(420);
@@ -30,7 +31,7 @@ const SIGNATURE = "A".repeat(420);
 function ctx(sessionId: string): RequestContext {
   return {
     provider: "anthropic",
-    model: "claude-fable-5-1",
+    model: "claude-fable-5-2",
     effort: "high",
     permissionMode: "default",
     sessionId,
@@ -44,7 +45,7 @@ function thinkingConversation(): Message[] {
     {
       role: "assistant",
       producedBy: "anthropic",
-      producedModel: "claude-fable-5-1",
+      producedModel: "claude-fable-5-2",
       content: [
         { type: "thinking", text: "prior reasoning", signature: SIGNATURE },
         { type: "text", text: "ok" },

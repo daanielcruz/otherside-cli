@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -14,6 +14,7 @@ import {
   type TransformedMcpResult,
 } from "@/kernel/mcp/client/output/handler.ts";
 import { persistBinaryBlock } from "@/kernel/mcp/client/output/persist.ts";
+import { removeScratch } from "@/kernel/std/testing/remove-scratch.ts";
 
 function result(type: TransformedMcpResult["type"], schema?: string): TransformedMcpResult {
   return { content: "", type, ...(schema === undefined ? {} : { schema }) };
@@ -115,7 +116,7 @@ describe("MCP output descriptions", () => {
       else process.env.OTHERSIDE_TOOL_RESULTS_DIR = previousDirectory;
       if (previousLimit === undefined) delete process.env.MAX_MCP_OUTPUT_TOKENS;
       else process.env.MAX_MCP_OUTPUT_TOKENS = previousLimit;
-      rmSync(outputRoot, { recursive: true, force: true });
+      removeScratch(outputRoot);
     }
   });
 
@@ -144,7 +145,7 @@ describe("MCP output descriptions", () => {
     } finally {
       if (previousDirectory === undefined) delete process.env.OTHERSIDE_TOOL_RESULTS_DIR;
       else process.env.OTHERSIDE_TOOL_RESULTS_DIR = previousDirectory;
-      rmSync(outputRoot, { recursive: true, force: true });
+      removeScratch(outputRoot);
     }
   });
 });

@@ -1,6 +1,7 @@
 import { danglingToolResultPlaceholders } from "@/engine/background/subagents/fork/builder.ts";
+import { isClaudeMessagesRoute } from "@/engine/providers/_shared/families.ts";
 import * as providers from "@/engine/providers/registry.ts";
-import { currentLocalISODate } from "@/engine/queue/runtime/turn-prompts.ts";
+import { ensureSessionOpening } from "@/engine/queue/runtime/opening.ts";
 import {
   assembleProviderTurn,
   getAssembledTurn,
@@ -34,6 +35,7 @@ export interface SideQuestionResult {
   synthetic: boolean;
   aborted: boolean;
   usage: SideQuestionUsage;
+  error?: string;
 }
 
 export interface SideQuestionHistoryEntry {
@@ -139,25 +141,37 @@ export async function askSideQuestion(params: SideQuestionInvocation): Promise<S
     wrappedQuestion: `${SIDE_QUESTION_REMINDER}\n\n${question}`,
   });
 
-  const fallbackRequest = (): SideQuestionRequest => {
+  const fallbackRequest = async (): Promise<SideQuestionRequest> => {
+    const parentCtx = { ...childCtx, sessionId: parentSessionId };
+    await ensureSessionOpening(parentCtx);
     const turn = assembleProviderTurn({
-      ctx: { ...childCtx, sessionId: parentSessionId },
+      ctx: parentCtx,
       provider,
       messages: conversation,
       injections: makeQueue(),
       config,
-      currentDate: currentLocalISODate(),
     });
     return { messages: turn.messages, tools: turn.tools };
   };
 
   const parentTurn = getAssembledTurn(parentSessionId);
-  const request: SideQuestionRequest = parentTurn
+  const canReuseParentTurn =
+    parentTurn !== undefined &&
+    parentTurn.route.provider === ctx.provider &&
+    parentTurn.route.model === ctx.model;
+  const request: SideQuestionRequest = canReuseParentTurn
     ? {
-        messages: provider.composeMessages(parentTurn.harness, sanitizeMessages(conversation)),
+        messages: provider.composeMessages(
+          parentTurn.harness,
+          sanitizeMessages(conversation, {
+            preserveToolReferences: isClaudeMessagesRoute(provider.id),
+            declaredToolNames: new Set(parentTurn.tools.map((tool) => tool.name)),
+          }),
+          childCtx,
+        ),
         tools: parentTurn.tools,
       }
-    : fallbackRequest();
+    : await fallbackRequest();
 
   const reqBody = provider.translateRequest(childCtx, request.messages, request.tools);
   const stream = streamWithRetry(childCtx, provider, reqBody, {
@@ -190,7 +204,15 @@ export async function askSideQuestion(params: SideQuestionInvocation): Promise<S
         text = "";
         toolCallName = null;
       } else if (ev.kind === "error") {
-        return abortedResult(false, { inputTokens, outputTokens });
+        return {
+          ...abortedResult(false, { inputTokens, outputTokens }),
+          error: ev.error,
+        };
+      } else if (ev.kind === "quota_exhausted") {
+        return {
+          ...abortedResult(false, { inputTokens, outputTokens }),
+          error: ev.message,
+        };
       }
     }
   } catch (err) {

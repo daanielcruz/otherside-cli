@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { runWithPermissionResolver } from "@/engine/agents/agent-context.ts";
@@ -9,6 +9,7 @@ import type { Provider } from "@/engine/contract/types.ts";
 import * as providers from "@/engine/providers/registry.ts";
 import { agentTranscriptPathForCwd } from "@/engine/session/paths.ts";
 import { Bash } from "@/engine/tools/builtins/bash.ts";
+import { removeScratch } from "@/kernel/std/testing/remove-scratch.ts";
 import type { ProviderEvent } from "@/kernel/std/types/events.ts";
 import type { Message } from "@/kernel/std/types/message.ts";
 import type { RequestContext } from "@/kernel/std/types/request.ts";
@@ -110,7 +111,7 @@ describe("worktree isolation originalCwd persistence key", () => {
     else process.env.OTHERSIDE_CONFIG_DIR = prevConfigDir;
     if (prevEphemeral === undefined) delete process.env.OTHERSIDE_EPHEMERAL_SESSIONS_DIR;
     else process.env.OTHERSIDE_EPHEMERAL_SESSIONS_DIR = prevEphemeral;
-    rmSync(tempDir, { recursive: true, force: true });
+    removeScratch(tempDir);
   });
 
   test("sets originalCwd to pre-isolation cwd and persists transcripts under it", async () => {
@@ -216,7 +217,7 @@ describe("worktree isolation originalCwd persistence key", () => {
       ).rejects.toThrow("failed to create or reuse the requested worktree");
       expect(capturedCtx).toBeUndefined();
     } finally {
-      rmSync(nonRepo, { recursive: true, force: true });
+      removeScratch(nonRepo);
     }
   });
 

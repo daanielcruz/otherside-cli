@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import chalk from "chalk";
 import type { TranscriptImage } from "@/engine/session/record/types.ts";
+import { stableMarkdownLength } from "@/kernel/std/text/markdown.ts";
 import { stringWidth } from "@/terminal-runtime/text/cell-width.js";
 import { stripAnsi } from "@/terminal-runtime/text/presentation-sequences.js";
 import { Glyph } from "@/ui/theme/theme.ts";
@@ -70,6 +71,43 @@ describe("StringViewTranscript", () => {
     const rows = transcript.render(60).filter((line) => line.length > 0);
     expect(rows.length).toBeGreaterThan(1);
     expect(stripAnsi(rows.at(-1) ?? "").startsWith("  ")).toBe(true);
+  });
+
+  it("omits assistant entries whose markdown renders no visible text instead of drawing empty bullet rows", () => {
+    const transcript = new StringViewTranscript();
+    transcript.setEntries([
+      {
+        kind: "tool",
+        data: {
+          name: "Bash",
+          args: { command: "cat k7.txt" },
+          status: "ok",
+          payload: { kind: "preview", text: "1 line" },
+        },
+      },
+      { kind: "assistant", text: "<br>" },
+      { kind: "assistant", text: "   \n\n  " },
+      { kind: "assistant", text: "", continuation: true },
+      {
+        kind: "tool",
+        data: {
+          name: "Bash",
+          args: { command: "cat m2.txt" },
+          status: "ok",
+          payload: { kind: "preview", text: "1 line" },
+        },
+      },
+    ]);
+    const rows = transcript.render(80).map((line) => stripAnsi(line));
+    expect(rows.some((row) => row.trim() === Glyph.bullet)).toBe(false);
+    expect(rows).toEqual([
+      "",
+      `${Glyph.bullet} Bash(cat k7.txt)`,
+      "  └ 1 line",
+      "",
+      `${Glyph.bullet} Bash(cat m2.txt)`,
+      "  └ 1 line",
+    ]);
   });
 
   it("renders identically across repeated renders at the same width", () => {
@@ -182,6 +220,125 @@ describe("StringViewTranscript", () => {
       const urlRows = transcript.render(60).filter((line) => /accounts\.google|z{10}/.test(line));
       expect(urlRows.length).toBeGreaterThan(1);
       for (const row of urlRows) expect(row).toContain(`\x1b]8;;${verifyAt}`);
+    });
+  });
+
+  describe("embedded server built-in tool blocks", () => {
+    it("formats webReader, web_search_prime, and analyze_image as tool rows separated from assistant prose", () => {
+      const text = [
+        "A validação no Gemini segue rodando em segundo plano. Sobre os créditos do ChatGPT: deixa eu ler o artigo oficial antes de responder.**🌐 Z.ai Built-in Tool: webReader**",
+        "",
+        "**Input:**",
+        "```json",
+        '{"url":"https://help.openai.com/en/articles/12642688-using-credits-for-flexible-usage-in-chatgpt-personal-plans"}',
+        "```",
+        "*Executing on server...*",
+        "**Output:**",
+        '**webReader_result_summary:** [{"text": {"title": "Using Credits for Flexible Usage in ChatGPT (Personal plans) | OpenAI Help Center", "description": "Key information and FAQs about using credits.", "url": "https://help.openai.com/en/articles/12642688-using-credits-for-flexible-usage-in-chatgpt-personal-plans", "content": "Key i...',
+        `${" ".repeat(48)}Li o artigo. No seu caso (provider codex/Daybreak sem cota), o caminho é esse:`,
+      ].join("\n");
+
+      const transcript = new StringViewTranscript();
+      transcript.setEntries([{ kind: "assistant", text }]);
+      const rows = transcript.render(160).map((line) => stripAnsi(line));
+      const joined = rows.join("\n");
+
+      expect(joined).not.toContain("Z.ai Built-in Tool");
+      expect(joined).not.toContain("webReader_result_summary");
+      expect(joined).not.toContain("Executing on server...");
+      expect(
+        rows.some(
+          (row) =>
+            row.startsWith(
+              `${Glyph.bullet} A validação no Gemini segue rodando em segundo plano.`,
+            ) && row.includes("deixa eu ler o artigo oficial antes de responder."),
+        ),
+      ).toBe(true);
+      expect(
+        rows.some(
+          (row) =>
+            row.startsWith(`${Glyph.bullet} Fetch(`) &&
+            row.includes(
+              "https://help.openai.com/en/articles/12642688-using-credits-for-flexible-usage-in-chatgpt-personal-plans",
+            ),
+        ),
+      ).toBe(true);
+      expect(
+        rows.some(
+          (row) =>
+            row.includes("└") &&
+            row.includes(
+              "Using Credits for Flexible Usage in ChatGPT (Personal plans) | OpenAI Help Center — Key information and FAQs about using credits.",
+            ),
+        ),
+      ).toBe(true);
+      expect(
+        rows.some((row) =>
+          row.startsWith(
+            `${Glyph.bullet} Li o artigo. No seu caso (provider codex/Daybreak sem cota)`,
+          ),
+        ),
+      ).toBe(true);
+
+      const searchAndImage = [
+        'Vou pesquisar primeiro.**🌐 Z.ai Built-in Tool: web_search_prime**\n\n**Input:**\n```json\n{"search_query":"claude mythos"}\n```\n*Executing on server...*\n**Output:**\n**web_search_prime_result_summary:** [{"text": [{"title": "Claude (AI) - Wikipedia", "link": "https://en.wikipedia.org/wiki/Claude_(AI)"}]}]\n' +
+          " ".repeat(48) +
+          'Agora vou analisar a imagem.**🌐 Z.ai Built-in Tool: analyze_image**\n\n**Input:**\n```json\n{"imageSource":"https://example.com/ui.png","prompt":"Describe in detail what is shown in this image."}\n```\n*Executing on server...*\n**Output:**\n**analyze_image_result_summary:** [{"text": "\\"The image is a **UI screenshot** with a dark background."}]\n' +
+          " ".repeat(48) +
+          "Concluído.",
+      ].join("\n");
+
+      transcript.setEntries([{ kind: "assistant", text: searchAndImage }]);
+      const multiRows = transcript.render(120).map((line) => stripAnsi(line));
+      expect(
+        multiRows.some((row) => row.startsWith(`${Glyph.bullet} Web Search("claude mythos")`)),
+      ).toBe(true);
+      expect(multiRows.some((row) => row.includes("Claude (AI) - Wikipedia"))).toBe(true);
+      expect(
+        multiRows.some((row) =>
+          row.startsWith(
+            `${Glyph.bullet} Analyze Image(Describe in detail what is shown in this image.)`,
+          ),
+        ),
+      ).toBe(true);
+      expect(
+        multiRows.some((row) =>
+          row.includes("The image is a UI screenshot with a dark background."),
+        ),
+      ).toBe(true);
+      expect(multiRows.some((row) => row.startsWith(`${Glyph.bullet} Concluído.`))).toBe(true);
+    });
+
+    it("holds an in-progress built-in tool block in the live tail and commits preceding prose cleanly", () => {
+      const preText = "Deixa eu ler o artigo oficial antes de responder.";
+      const partialTool = [
+        "**🌐 Z.ai Built-in Tool: webReader**",
+        "",
+        "**Input:**",
+        "```json",
+        '{"url":"https://help.openai.com/en/articles/12642688"}',
+        "```",
+        "*Executing on server...*",
+      ].join("\n");
+      const streaming = `${preText}${partialTool}\n`;
+
+      expect(stableMarkdownLength(streaming, 0)).toBe(preText.length);
+      expect(stableMarkdownLength(streaming, preText.length)).toBe(preText.length);
+
+      const completedWithPost = [
+        streaming,
+        "**Output:**",
+        '**webReader_result_summary:** [{"text": {"title": "Using Credits", "description": "FAQs"}}]',
+        `${" ".repeat(48)}Primeiro parágrafo após a leitura.`,
+        "",
+        "Segundo parágrafo em andamento",
+      ].join("\n");
+
+      const secondCut = stableMarkdownLength(completedWithPost, preText.length);
+      expect(secondCut).toBeGreaterThan(preText.length);
+      expect(completedWithPost.slice(preText.length, secondCut)).toContain(
+        "Primeiro parágrafo após a leitura.",
+      );
     });
   });
 });

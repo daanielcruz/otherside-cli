@@ -1,6 +1,6 @@
 import { open, stat } from "node:fs/promises";
 import { basename } from "node:path";
-import { LITE_READ_BYTES, readSessionLite } from "@/engine/session/lite.ts";
+import { LITE_READ_BYTES, readSessionLite, readSessionLiteSync } from "@/engine/session/lite.ts";
 import { findSessionPath, sessionPathForCwd } from "@/engine/session/paths.ts";
 import { appendRawLine } from "@/engine/session/persist.ts";
 
@@ -21,8 +21,17 @@ export function isTitleLine(line: string): boolean {
   return line.startsWith('{"type":"ai-title"') || line.startsWith('{"type":"custom-title"');
 }
 
+// Sessions a whole-file scan found without a title, so a restamp does not scan them again
+// until this process writes them one.
+const untitledSessions = new Set<string>();
+
+// The names this process gave sessions or read for them: a long conversation pushes the
+// title line out of the window an exit has time to read.
+const knownCustomTitles = new Map<string, string>();
+
 export async function appendAiTitle(cwd: string, sessionId: string, title: string): Promise<void> {
   const path = sessionPathForCwd(cwd, sessionId);
+  untitledSessions.delete(sessionId);
   await appendRawLine(path, aiTitleLine(sessionId, title));
 }
 
@@ -31,6 +40,8 @@ export async function appendCustomTitleToPath(
   sessionId: string,
   title: string,
 ): Promise<void> {
+  untitledSessions.delete(sessionId);
+  knownCustomTitles.set(sessionId, title);
   await appendRawLine(path, customTitleLine(sessionId, title));
 }
 
@@ -85,6 +96,13 @@ export async function loadCustomSessionTitle(id: string): Promise<string | null>
   return titles?.customTitle ?? null;
 }
 
+/** The user-assigned title, read without yielding from the session's own file. */
+export function customSessionTitleAtExit(path: string): string | null {
+  const lite = readSessionLiteSync(path);
+  const written = lite === null ? undefined : titlesFromHeadTail(lite).customTitle;
+  return written ?? knownCustomTitles.get(basename(path, ".jsonl")) ?? null;
+}
+
 async function loadSessionTitles(id: string): Promise<SessionTitles | null> {
   const path = findSessionPath(id);
   if (path === null) return null;
@@ -96,7 +114,9 @@ async function loadSessionTitles(id: string): Promise<SessionTitles | null> {
   }
   const lite = await readSessionLite({ path, sizeBytes, buffer: Buffer.alloc(LITE_READ_BYTES) });
   if (lite === null) return null;
-  return titlesFromHeadTail(lite);
+  const titles = titlesFromHeadTail(lite);
+  if (titles.customTitle !== undefined) knownCustomTitles.set(id, titles.customTitle);
+  return titles;
 }
 
 export function titlesFromText(raw: string): SessionTitles {
@@ -120,12 +140,11 @@ export function titlesFromHeadTail(slices: { head: string; tail: string }): Sess
 }
 
 /**
- * Re-appends title lines near EOF when the bounded head/tail windows can no
- * longer see the session's true titles (a title line buried behind a record
- * larger than the head window). A user rename always re-stamps; a generated
- * title re-stamps only when no rename exists anywhere, so a stale generated
- * title can never displace a rename. Runs at durable checkpoints
- * (compaction, session exit), never on the list/read path.
+ * Re-appends the session's title near EOF once its last title line has left the tail
+ * window, so listing reads it however long the session grows. A rename wins over a
+ * generated title. Runs at durable checkpoints (turn end of a held session, compaction,
+ * session exit), never on the list/read path; the whole file is scanned only when the
+ * tail holds no title.
  */
 export async function restampSessionTitles(path: string): Promise<void> {
   let sizeBytes: number;
@@ -135,33 +154,39 @@ export async function restampSessionTitles(path: string): Promise<void> {
     return;
   }
   if (sizeBytes <= 2 * LITE_READ_BYTES) return;
+  const sessionId = basename(path, ".jsonl");
+  if (untitledSessions.has(sessionId)) return;
   const lite = await readSessionLite({ path, sizeBytes, buffer: Buffer.alloc(LITE_READ_BYTES) });
   if (lite === null) return;
-  const visible = titlesFromHeadTail(lite);
+  const visible = titlesFromText(lite.tail);
+  if (visible.customTitle !== undefined || visible.aiTitle !== undefined) return;
   const truth = await scanTitlesWholeFile(path);
-  const sessionId = basename(path, ".jsonl");
-  if (truth.customTitle !== undefined && visible.customTitle !== truth.customTitle) {
+  if (truth.customTitle !== undefined) {
     await appendRawLine(path, customTitleLine(sessionId, truth.customTitle));
-    return;
-  }
-  if (
-    truth.customTitle === undefined &&
-    truth.aiTitle !== undefined &&
-    visible.aiTitle !== truth.aiTitle
-  ) {
+  } else if (truth.aiTitle !== undefined) {
     await appendRawLine(path, aiTitleLine(sessionId, truth.aiTitle));
+  } else {
+    untitledSessions.add(sessionId);
   }
 }
 
-// Whole-file title scan in bounded chunks. The carry stays a Buffer so a
-// chunk boundary can never split a UTF-8 sequence inside a title value;
-// only complete lines are decoded and scanned.
 async function scanTitlesWholeFile(path: string): Promise<SessionTitles> {
   const titles: SessionTitles = {};
-  const merge = (found: SessionTitles): void => {
+  await scanWholeSessionText(path, (text) => {
+    const found = titlesFromText(text);
     if (found.customTitle !== undefined) titles.customTitle = found.customTitle;
     if (found.aiTitle !== undefined) titles.aiTitle = found.aiTitle;
-  };
+  });
+  return titles;
+}
+
+// Whole-file scan in bounded chunks, handing over whole lines in file order. The
+// carry stays a Buffer so a chunk boundary can never split a UTF-8 sequence inside
+// a value; only complete lines are decoded.
+export async function scanWholeSessionText(
+  path: string,
+  visit: (text: string) => void,
+): Promise<void> {
   const handle = await open(path, "r");
   try {
     const { size } = await handle.stat();
@@ -183,11 +208,10 @@ async function scanTitlesWholeFile(path: string): Promise<SessionTitles> {
         carry = Buffer.from(combined);
         continue;
       }
-      merge(titlesFromText(combined.subarray(0, lastNewline + 1).toString("utf8")));
+      visit(combined.subarray(0, lastNewline + 1).toString("utf8"));
       carry = Buffer.from(combined.subarray(lastNewline + 1));
     }
-    if (carry.length > 0) merge(titlesFromText(carry.toString("utf8")));
-    return titles;
+    if (carry.length > 0) visit(carry.toString("utf8"));
   } finally {
     await handle.close();
   }

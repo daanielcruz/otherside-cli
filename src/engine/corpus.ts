@@ -6,21 +6,38 @@ import {
   loadFromMarkdown as loadAgentFromMarkdown,
   loadFromDirectory,
 } from "@/engine/agents/loader.ts";
+import type { SubagentDef } from "@/engine/agents/registry.ts";
 import * as agentRegistry from "@/engine/agents/registry.ts";
 import { isSchedulingDisabled } from "@/engine/background/cron/index.ts";
 import { loopSkillPrompt } from "@/engine/background/loop/autonomous.ts";
 import { getPluginWorkflows } from "@/engine/background/workflows/runtime/plugins/plugin-workflows.ts";
-import { listPluginInstallations } from "@/engine/plugins/installations.ts";
+import type { PluginId } from "@/engine/plugins/identity.ts";
 import {
+  listPluginInstallations,
+  type PluginInstallation,
+} from "@/engine/plugins/installations.ts";
+import {
+  type LoadedPlugin,
   loadPluginsFromDirectories,
   type PluginLoadError,
   resolvePluginComponents,
 } from "@/engine/plugins/loader.ts";
 import { gatherPluginLspServerSpecs } from "@/engine/plugins/lsp.ts";
 import { gatherPluginMcpServers } from "@/engine/plugins/mcp.ts";
+import { rewriteSavedPluginNames } from "@/engine/plugins/name-migration.ts";
+import {
+  currentPartNames,
+  type PartName,
+  type PartNameTable,
+  pluginIdForPartName,
+  pluginPartName,
+  replacePartNames,
+  resolvePartNames,
+} from "@/engine/plugins/part-names.ts";
 import { schedulePluginPayloadSweep } from "@/engine/plugins/prune.ts";
 import {
   applyPersistedEnabledState,
+  clear as clearPluginRegistry,
   isRuntimeEnabled as isPluginRuntimeEnabled,
   list as listPluginRegistry,
   pluginIdForPlugin,
@@ -28,6 +45,7 @@ import {
   replaceSnapshot as replacePluginRegistrySnapshot,
   snapshot as snapshotPluginRegistry,
 } from "@/engine/plugins/registry.ts";
+import { readEnabledPlugins } from "@/engine/plugins/settings.ts";
 import type { LoadedPluginState } from "@/engine/plugins/state.ts";
 import {
   clearErrors,
@@ -44,17 +62,16 @@ import {
   loadSkillFromMarkdown,
   readSkillsFromDir,
 } from "@/engine/skills/loader.ts";
+import type { Skill } from "@/engine/skills/registry.ts";
 import * as skillRegistry from "@/engine/skills/registry.ts";
 import { pruneAnnouncedMcpTools } from "@/engine/tools/deferred.ts";
+import { workflowAuthoringPrompt } from "@/engine/tools/dynamic/Workflow.ts";
 import { list as listToolHandlers } from "@/engine/tools/registry.ts";
 import explore from "@/harness/agents/fast-explorer/AGENT.md" with { type: "text" };
 import generalPurpose from "@/harness/agents/generalist/AGENT.md" with { type: "text" };
 import planAgent from "@/harness/agents/planner/AGENT.md" with { type: "text" };
 import verifier from "@/harness/agents/verifier/AGENT.md" with { type: "text" };
 import codeReviewSkill from "@/harness/skills/code-review/SKILL.md" with { type: "text" };
-import deepSecurityReview from "@/harness/skills/deep-security-review/SKILL.md" with {
-  type: "text",
-};
 import dreamSkill from "@/harness/skills/dream/SKILL.md" with { type: "text" };
 import grillMeSkill from "@/harness/skills/grill-me/SKILL.md" with { type: "text" };
 import initSkill from "@/harness/skills/init/SKILL.md" with { type: "text" };
@@ -63,13 +80,19 @@ import prReviewSkill from "@/harness/skills/pr-review/SKILL.md" with { type: "te
 import prSecurityReviewSkill from "@/harness/skills/pr-security-review/SKILL.md" with {
   type: "text",
 };
+import quorumSkill from "@/harness/skills/quorum/SKILL.md" with { type: "text" };
 import ultraplanSkill from "@/harness/skills/ultraplan/SKILL.md" with { type: "text" };
+import workflowAuthoringSkill from "@/harness/skills/workflow-authoring/SKILL.md" with {
+  type: "text",
+};
+import WorkflowSchema from "@/harness/tools/Workflow/tool.json" with { type: "json" };
 import type { UserConfig } from "@/kernel/config/config.ts";
 import { resolveConfig } from "@/kernel/config/resolver.ts";
 import { setPluginMcpServersProvider } from "@/kernel/mcp/config.ts";
 import { refreshMcpTools } from "@/kernel/mcp/index.ts";
 import { configRoot } from "@/kernel/std/fs/paths.ts";
 import { getTrackedCwd } from "@/kernel/std/state/cwd-state.ts";
+import type { RequestContext } from "@/kernel/std/types/request.ts";
 
 const AGENT_CORPUS: { id: string; src: string }[] = [
   { id: "explore", src: explore },
@@ -78,12 +101,13 @@ const AGENT_CORPUS: { id: string; src: string }[] = [
   { id: "verifier", src: verifier },
 ];
 
-const SKILL_CORPUS: {
-  name: string;
+interface BundledSkill extends Pick<Skill, "name" | "requiresTool" | "requestsWorkflow" | "tools"> {
   src: string;
-  promptFor?: (body: string, args: string) => string;
+  promptFor?: (body: string, args: string, ctx?: RequestContext) => string;
   isAvailable?: () => boolean;
-}[] = [
+}
+
+const SKILL_CORPUS: BundledSkill[] = [
   { name: "init", src: initSkill },
   { name: "dream", src: dreamSkill },
   { name: "grill-me", src: grillMeSkill },
@@ -95,9 +119,16 @@ const SKILL_CORPUS: {
   },
   { name: "pr-review", src: prReviewSkill },
   { name: "pr-security-review", src: prSecurityReviewSkill },
-  { name: "deep-security-review", src: deepSecurityReview },
-  { name: "code-review", src: codeReviewSkill },
-  { name: "ultraplan", src: ultraplanSkill },
+  { name: "code-review", src: codeReviewSkill, requestsWorkflow: true },
+  { name: "ultraplan", src: ultraplanSkill, requestsWorkflow: true },
+  { name: "quorum", src: quorumSkill, requestsWorkflow: true },
+  {
+    name: "workflow-authoring",
+    src: workflowAuthoringSkill,
+    requiresTool: WorkflowSchema.name,
+    promptFor: (body, _args, ctx) =>
+      ctx ? workflowAuthoringPrompt(body, ctx) : "Workflow is unavailable in this context.",
+  },
 ];
 
 // Session-only plugin dirs from `--plugin-dir` (set by modes/args.ts).
@@ -140,6 +171,7 @@ type SkillSnapshot = ReturnType<typeof skillRegistry.snapshot>;
 
 interface PluginReloadCandidate {
   readonly entries: PluginRegistryEntries;
+  readonly names: PartNameTable;
   readonly agentDefs: AgentSnapshot;
   readonly skills: SkillSnapshot;
   readonly loaded: LoadedPluginState;
@@ -151,15 +183,94 @@ interface PluginReloadCandidate {
   readonly workflows: number;
 }
 
-function pluginContributionId(pluginId: string, id: string): string {
-  return `${pluginId}:${id}`;
+function isPluginContribution(id: string, names: PartNameTable): boolean {
+  return pluginIdForPartName(id, names) !== undefined;
 }
 
-function isPluginContribution(id: string, pluginIds: ReadonlySet<string>): boolean {
-  for (const pluginId of pluginIds) {
-    if (id.startsWith(`${pluginId}:`)) return true;
+interface PluginParts {
+  readonly agents: SubagentDef[];
+  readonly skills: Skill[];
+  readonly errors: PluginLoadError[];
+}
+
+/** A part another plugin's name owns stays reachable by its full name, never offered. */
+function namedSkill(skill: Skill, part: PartName): Skill {
+  if (!part.overriddenBy) return { ...skill, name: part.name };
+  return {
+    ...skill,
+    name: part.name,
+    aliases: [],
+    modelInvocable: false,
+    overriddenBy: part.overriddenBy,
+  };
+}
+
+function commandText(content: string, description: string | undefined): string {
+  if (content.startsWith("---")) return content;
+  return `---\ndescription: ${description ?? "Plugin command"}\n---\n${content}`;
+}
+
+/** Every agent, skill and command one plugin brings, each under the name the table gives it. */
+function loadPluginParts(
+  pluginId: PluginId,
+  plugin: LoadedPlugin,
+  names: PartNameTable,
+): PluginParts {
+  const parts: PluginParts = { agents: [], skills: [], errors: [] };
+  let resolved: ReturnType<typeof resolvePluginComponents>;
+  try {
+    resolved = resolvePluginComponents(plugin);
+  } catch (error) {
+    parts.errors.push(componentLoadError(pluginId, plugin.path, error));
+    return parts;
   }
-  return false;
+  for (const agent of resolved.agents) {
+    try {
+      const part = pluginPartName(pluginId, agent.id, names);
+      const def = loadAgentFromMarkdown(part.name, agent.content, "user", agent.path);
+      parts.agents.push(part.overriddenBy ? { ...def, overriddenBy: part.overriddenBy } : def);
+    } catch (error) {
+      parts.errors.push(componentLoadError(pluginId, agent.path, error));
+    }
+  }
+  for (const skill of resolved.skills) {
+    try {
+      const part = pluginPartName(pluginId, skill.name, names);
+      parts.skills.push(
+        namedSkill(loadSkillFromMarkdown(part.name, skill.content, false, "plugin"), part),
+      );
+    } catch (error) {
+      parts.errors.push(componentLoadError(pluginId, skill.path, error));
+    }
+  }
+  for (const command of resolved.commands) {
+    try {
+      const part = pluginPartName(pluginId, command.name, names);
+      const declared = command.metadata;
+      const content = commandText(command.content, declared?.description);
+      const loaded = loadSkillFromMarkdown(part.name, content, false, "plugin");
+      parts.skills.push(
+        namedSkill(
+          {
+            ...loaded,
+            ...(declared?.description ? { description: declared.description } : {}),
+            ...(declared?.argumentHint ? { argumentHint: declared.argumentHint } : {}),
+          },
+          part,
+        ),
+      );
+    } catch (error) {
+      parts.errors.push(componentLoadError(pluginId, command.path, error));
+    }
+  }
+  return parts;
+}
+
+function partNamesFor(
+  entries: readonly { pluginId: PluginId; plugin: LoadedPlugin }[],
+  installations: readonly PluginInstallation[],
+): PartNameTable {
+  return resolvePartNames({ entries, installations, sessionPluginDirs: cliPluginDirs() });
 }
 
 function candidateRuntimeDisabled(
@@ -181,22 +292,20 @@ function candidateRuntimeDisabled(
   return disabled;
 }
 
-function pluginAgentAndSkillSnapshots(pluginIds: ReadonlySet<string>): {
+function pluginAgentAndSkillSnapshots(names: PartNameTable): {
   agents: AgentSnapshot;
   skills: SkillSnapshot;
 } {
   return {
-    agents: agentRegistry.snapshot().filter((def) => !isPluginContribution(def.id, pluginIds)),
-    skills: skillRegistry
-      .snapshot()
-      .filter((skill) => !isPluginContribution(skill.name, pluginIds)),
+    agents: agentRegistry.snapshot().filter((def) => !isPluginContribution(def.id, names)),
+    skills: skillRegistry.snapshot().filter((skill) => !isPluginContribution(skill.name, names)),
   };
 }
 
 async function reloadCandidate(
   config: UserConfig,
   cwd: string,
-  previousPluginIds: ReadonlySet<string>,
+  previousNames: PartNameTable,
 ): Promise<PluginReloadCandidate> {
   const pluginDirs = [join(configRoot(), "plugins", "installed"), ...cliPluginDirs()];
   const pluginResult = loadPluginsFromDirectories(pluginDirs, { cwd });
@@ -204,66 +313,28 @@ async function reloadCandidate(
     pluginId: pluginIdForPlugin(plugin),
     plugin,
   }));
-  const runtimeDisabled = candidateRuntimeDisabled(entries, config.enabledPlugins);
-  const retained = pluginAgentAndSkillSnapshots(previousPluginIds);
+  const runtimeDisabled = candidateRuntimeDisabled(entries, {
+    ...readEnabledPlugins(cwd),
+    ...config.enabledPlugins,
+  });
+  const retained = pluginAgentAndSkillSnapshots(previousNames);
   const agentDefs = [...retained.agents];
   const skills = [...retained.skills];
   const errors = [...pluginResult.errors];
+  const enabledEntries = entries.filter(({ pluginId }) => !runtimeDisabled.has(pluginId));
+  const names = partNamesFor(enabledEntries, listPluginInstallations());
   let agents = 0;
   let skillsCount = 0;
 
-  for (const { pluginId, plugin } of entries) {
-    if (runtimeDisabled.has(pluginId)) continue;
-    let resolved: ReturnType<typeof resolvePluginComponents>;
-    try {
-      resolved = resolvePluginComponents(plugin);
-    } catch (error) {
-      errors.push(componentLoadError(pluginId, plugin.path, error));
-      continue;
-    }
-    for (const agent of resolved.agents) {
-      try {
-        agentDefs.push(
-          loadAgentFromMarkdown(
-            pluginContributionId(pluginId, agent.id),
-            agent.content,
-            "user",
-            agent.path,
-          ),
-        );
-        agents += 1;
-      } catch (error) {
-        errors.push(componentLoadError(pluginId, agent.path, error));
-      }
-    }
-    for (const skill of resolved.skills) {
-      try {
-        const skillId = pluginContributionId(pluginId, skill.name);
-        const loadedSkill = loadSkillFromMarkdown(skillId, skill.content, false, "plugin");
-        skills.push({ ...loadedSkill, name: skillId });
-        skillsCount += 1;
-      } catch (error) {
-        errors.push(componentLoadError(pluginId, skill.path, error));
-      }
-    }
-    for (const command of resolved.commands) {
-      try {
-        let content = command.content;
-        if (!content.startsWith("---")) {
-          const description = command.metadata?.description ?? "Plugin command";
-          content = `---\ndescription: ${description}\n---\n${content}`;
-        }
-        const commandId = pluginContributionId(pluginId, command.name);
-        const loadedCommand = loadSkillFromMarkdown(commandId, content, false, "plugin");
-        skills.push({ ...loadedCommand, name: commandId });
-        skillsCount += 1;
-      } catch (error) {
-        errors.push(componentLoadError(pluginId, command.path, error));
-      }
-    }
+  for (const { pluginId, plugin } of enabledEntries) {
+    const parts = loadPluginParts(pluginId, plugin, names);
+    agentDefs.push(...parts.agents);
+    skills.push(...parts.skills);
+    errors.push(...parts.errors);
+    agents += parts.agents.length;
+    skillsCount += parts.skills.length;
   }
 
-  const enabledEntries = entries.filter(({ pluginId }) => !runtimeDisabled.has(pluginId));
   const enabled = enabledEntries.map(({ plugin }) => plugin);
   const disabled = entries
     .filter(({ pluginId }) => runtimeDisabled.has(pluginId))
@@ -274,11 +345,12 @@ async function reloadCandidate(
       hooks += hookEntries?.length ?? 0;
     }
   }
-  const mcpServers = Object.keys(gatherPluginMcpServers({ entries: enabledEntries })).length;
+  const mcpServers = Object.keys(gatherPluginMcpServers({ entries: enabledEntries, names })).length;
   const lspServers = gatherPluginLspServerSpecs({ entries: enabledEntries }).length;
-  const workflows = (await getPluginWorkflows({ entries: enabledEntries })).length;
+  const workflows = (await getPluginWorkflows({ entries: enabledEntries, names })).length;
   return {
     entries,
+    names,
     agentDefs,
     skills,
     loaded: {
@@ -296,14 +368,27 @@ async function reloadCandidate(
   };
 }
 
-function restorePluginRuntime(
-  pluginSnapshot: ReturnType<typeof snapshotPluginRegistry>,
-  agentSnapshot: ReturnType<typeof agentRegistry.snapshot>,
-  skillSnapshot: ReturnType<typeof skillRegistry.snapshot>,
-): void {
-  replacePluginRegistrySnapshot(pluginSnapshot);
-  agentRegistry.replaceSnapshot(agentSnapshot);
-  skillRegistry.replaceSnapshot(skillSnapshot);
+interface PluginRuntimeSnapshot {
+  readonly plugins: ReturnType<typeof snapshotPluginRegistry>;
+  readonly names: PartNameTable;
+  readonly agents: AgentSnapshot;
+  readonly skills: SkillSnapshot;
+}
+
+function snapshotPluginRuntime(): PluginRuntimeSnapshot {
+  return {
+    plugins: snapshotPluginRegistry(),
+    names: currentPartNames(),
+    agents: agentRegistry.snapshot(),
+    skills: skillRegistry.snapshot(),
+  };
+}
+
+function restorePluginRuntime(before: PluginRuntimeSnapshot): void {
+  replacePluginRegistrySnapshot(before.plugins);
+  replacePartNames(before.names);
+  agentRegistry.replaceSnapshot(before.agents);
+  skillRegistry.replaceSnapshot(before.skills);
 }
 
 function removeStaleManagedPayloads(
@@ -342,14 +427,12 @@ export interface PluginReloadResult {
 export async function reloadPlugins(options?: PluginReloadOptions): Promise<PluginReloadResult> {
   const refresh = options?.refreshMcpTools ?? refreshMcpTools;
   const beforeState = getSnapshot();
-  const beforePlugins = snapshotPluginRegistry();
-  const beforeAgents = agentRegistry.snapshot();
-  const beforeSkills = skillRegistry.snapshot();
+  const before = snapshotPluginRuntime();
   const cwd = getTrackedCwd();
   let activeMutationStarted = false;
 
   const fail = (error: unknown): PluginReloadResult => {
-    restorePluginRuntime(beforePlugins, beforeAgents, beforeSkills);
+    restorePluginRuntime(before);
     replaceSnapshot({ ...beforeState, needsRefresh: true });
     return {
       ok: false,
@@ -359,8 +442,7 @@ export async function reloadPlugins(options?: PluginReloadOptions): Promise<Plug
 
   try {
     const config = resolveConfig(cwd);
-    const previousPluginIds = new Set(beforePlugins.entries.map(({ pluginId }) => pluginId));
-    const candidate = await reloadCandidate(config, cwd, previousPluginIds);
+    const candidate = await reloadCandidate(config, cwd, before.names);
     replaceDesiredState(desiredState(config));
     replaceDiskState({ installations: listPluginInstallations() });
 
@@ -374,6 +456,7 @@ export async function reloadPlugins(options?: PluginReloadOptions): Promise<Plug
         .filter(({ plugin }) => candidate.loaded.disabled.includes(plugin))
         .map(({ pluginId }) => pluginId),
     });
+    replacePartNames(candidate.names);
     agentRegistry.replaceSnapshot(candidate.agentDefs);
     skillRegistry.replaceSnapshot(candidate.skills);
     setPluginMcpServersProvider(gatherPluginMcpServers);
@@ -381,7 +464,7 @@ export async function reloadPlugins(options?: PluginReloadOptions): Promise<Plug
     await refresh(cwd);
     pruneAnnouncedMcpTools(new Set(listToolHandlers().map((handler) => handler.schema.name)));
     replaceLoadedState(candidate.loaded);
-    removeStaleManagedPayloads(beforePlugins, candidate.entries);
+    removeStaleManagedPayloads(before.plugins, candidate.entries);
     return {
       ok: true,
       agents: candidate.agents,
@@ -394,12 +477,62 @@ export async function reloadPlugins(options?: PluginReloadOptions): Promise<Plug
     };
   } catch (error) {
     if (activeMutationStarted) {
-      restorePluginRuntime(beforePlugins, beforeAgents, beforeSkills);
+      restorePluginRuntime(before);
       try {
         await refresh(cwd);
       } catch {}
     }
     return fail(error);
+  }
+}
+
+/**
+ * Loads skills, agents, and plugins afresh for a directory and swaps the plugin
+ * runtime (plugin MCP servers included) to match. A failed swap reports itself and
+ * leaves the freshly loaded corpus in place.
+ */
+export async function reloadCorpus(
+  config: UserConfig,
+  cwd: string,
+): Promise<ReturnType<typeof loadCorpus> & { pluginReload: PluginReloadResult }> {
+  skillRegistry.clear();
+  agentRegistry.clear();
+  clearPluginRegistry();
+  const loaded = loadCorpus({ config, cwd });
+  const pluginReload = await reloadPlugins();
+  return { ...loaded, pluginReload };
+}
+
+/** Registers the skills that ship with the cli and returns how many it registered. */
+export function registerBundledSkills(): number {
+  let skills = 0;
+  for (const { name, src, promptFor, isAvailable, ...options } of SKILL_CORPUS) {
+    if (isAvailable !== undefined && !isAvailable()) continue;
+    try {
+      const skill = { ...loadSkillFromMarkdown(name, src, true), ...options };
+      skillRegistry.register(
+        promptFor === undefined
+          ? skill
+          : { ...skill, promptFor: (args, ctx) => promptFor(skill.body, args, ctx) },
+      );
+      skills += 1;
+    } catch {}
+  }
+  return skills;
+}
+
+function recordedInstallations(): PluginInstallation[] {
+  try {
+    return listPluginInstallations();
+  } catch (error) {
+    recordError({
+      path: join(configRoot(), "plugins", "installed_plugins.json"),
+      stage: "discovery",
+      code: "PLUGIN_REGISTRY_INVALID",
+      message: error instanceof Error ? error.message : String(error),
+      recoveryHint: "Repair or remove the installed plugin registry, then reload plugins.",
+    });
+    return [];
   }
 }
 
@@ -427,20 +560,12 @@ export function loadCorpus(options?: CorpusLoadOptions): {
   const agentFailures = [...userAgents.failures, ...projectAgents.failures].map(
     agentLoadFailureText,
   );
-  let skills = 0;
-  for (const { name, src, promptFor, isAvailable } of SKILL_CORPUS) {
-    if (isAvailable !== undefined && !isAvailable()) continue;
-    try {
-      const skill = loadSkillFromMarkdown(name, src, true);
-      skillRegistry.register(
-        promptFor === undefined
-          ? skill
-          : { ...skill, promptFor: (args) => promptFor(skill.body, args) },
-      );
-      skills += 1;
-    } catch {}
-  }
-  skills += readSkillsFromDir(join(configRoot(), "skills"));
+  let skills = registerBundledSkills();
+  skills += readSkillsFromDir(
+    join(configRoot(), "skills"),
+    "user",
+    (directory) => !existsSync(join(directory, ".claude-plugin", "plugin.json")),
+  );
   skills += readSkillsFromDir(join(cwd, ".otherside", "skills"), "project");
   skills += loadProjectCommandsFromDirectory(join(cwd, ".otherside", "commands"));
 
@@ -448,77 +573,34 @@ export function loadCorpus(options?: CorpusLoadOptions): {
   const pluginResult = loadPluginsFromDirectories(pluginDirs, { cwd });
   for (const error of pluginResult.errors) recordError(error);
   for (const plugin of pluginResult.plugins) registerPlugin(plugin);
-  applyPersistedEnabledState(config.enabledPlugins);
-  try {
-    replaceDiskState({ installations: listPluginInstallations() });
-  } catch (error) {
-    recordError({
-      path: join(configRoot(), "plugins", "installed_plugins.json"),
-      stage: "discovery",
-      code: "PLUGIN_REGISTRY_INVALID",
-      message: error instanceof Error ? error.message : String(error),
-      recoveryHint: "Repair or remove the installed plugin registry, then reload plugins.",
-    });
-    replaceDiskState({ installations: [] });
-  }
+  applyPersistedEnabledState({ ...readEnabledPlugins(cwd), ...config.enabledPlugins });
+  const installations = recordedInstallations();
+  replaceDiskState({ installations });
 
-  let plugins = 0;
-  const enabledPlugins = new Set(
-    pluginResult.plugins.filter((plugin) => {
-      const entry = listPluginRegistry().find((candidate) => candidate.plugin === plugin);
-      return entry !== undefined && isPluginRuntimeEnabled(entry.pluginId);
-    }),
+  const enabledEntries = listPluginRegistry().filter((entry) =>
+    isPluginRuntimeEnabled(entry.pluginId),
   );
-  for (const plugin of pluginResult.plugins) {
-    const registryEntry = listPluginRegistry().find((entry) => entry.plugin === plugin);
-    const pluginId = registryEntry?.pluginId;
-    if (!pluginId || !enabledPlugins.has(plugin)) {
-      plugins += 1;
-      continue;
-    }
-    let resolved: ReturnType<typeof resolvePluginComponents>;
-    try {
-      resolved = resolvePluginComponents(plugin);
-    } catch (error) {
-      recordError(componentLoadError(pluginId, plugin.path, error));
-      plugins += 1;
-      continue;
-    }
-    for (const agent of resolved.agents) {
-      try {
-        loadAgent(`${pluginId}:${agent.id}`, agent.content, "user", agent.path);
-        agents += 1;
-      } catch (error) {
-        recordError(componentLoadError(pluginId, agent.path, error));
-      }
-    }
-    for (const skill of resolved.skills) {
-      try {
-        const skillId = `${pluginId}:${skill.name}`;
-        const loadedSkill = loadSkillFromMarkdown(skillId, skill.content, false);
-        skillRegistry.register({ ...loadedSkill, name: skillId });
-        skills += 1;
-      } catch (error) {
-        recordError(componentLoadError(pluginId, skill.path, error));
-      }
-    }
-    for (const cmd of resolved.commands) {
-      try {
-        let content = cmd.content;
-        if (!content.startsWith("---")) {
-          const desc = cmd.metadata?.description ?? "Plugin command";
-          content = `---\ndescription: ${desc}\n---\n${content}`;
-        }
-        const commandId = `${pluginId}:${cmd.name}`;
-        const loadedCommand = loadSkillFromMarkdown(commandId, content, false);
-        skillRegistry.register({ ...loadedCommand, name: commandId });
-        skills += 1;
-      } catch (error) {
-        recordError(componentLoadError(pluginId, cmd.path, error));
-      }
-    }
-    plugins += 1;
+  const names = partNamesFor(enabledEntries, installations);
+  replacePartNames(names);
+  rewriteSavedPluginNames(
+    {
+      cwd,
+      entries: listPluginRegistry(),
+      enabled: new Set(enabledEntries.map(({ pluginId }) => pluginId)),
+      installations,
+      sessionPluginDirs: cliPluginDirs(),
+    },
+    recordError,
+  );
+  for (const { pluginId, plugin } of enabledEntries) {
+    const parts = loadPluginParts(pluginId, plugin, names);
+    for (const def of parts.agents) agentRegistry.register(def);
+    for (const skill of parts.skills) skillRegistry.register(skill);
+    for (const error of parts.errors) recordError(error);
+    agents += parts.agents.length;
+    skills += parts.skills.length;
   }
+  const plugins = pluginResult.plugins.length;
 
   replaceLoadedState({
     enabled: listPluginRegistry()

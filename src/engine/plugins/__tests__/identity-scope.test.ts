@@ -4,7 +4,6 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
-  rmSync,
   symlinkSync,
   writeFileSync,
 } from "node:fs";
@@ -31,22 +30,30 @@ import type { LoadedPlugin } from "@/engine/plugins/loader.ts";
 import { loadPluginsFromDirectories } from "@/engine/plugins/loader.ts";
 import { clear, lookup, register } from "@/engine/plugins/registry.ts";
 import { getTrackedCwd, setTrackedCwd } from "@/kernel/std/state/cwd-state.ts";
+import { type IsolatedTestEnv, isolateTestEnv } from "@/kernel/std/testing/isolate-env.ts";
+import { removeScratch } from "@/kernel/std/testing/remove-scratch.ts";
 
 const originalTrackedCwd = getTrackedCwd();
 let configDirectory = "";
 let projectDirectory = "";
+let isolatedEnv: IsolatedTestEnv | undefined;
 
 beforeEach(() => {
   configDirectory = mkdtempSync(join(tmpdir(), "otherside-plugin-config-"));
   projectDirectory = mkdtempSync(join(tmpdir(), "otherside-plugin-project-"));
-  process.env.OTHERSIDE_CONFIG_DIR = configDirectory;
+  isolatedEnv = isolateTestEnv({
+    root: configDirectory,
+    configDir: configDirectory,
+    remoteHomeDir: configDirectory,
+  });
 });
 
 afterEach(() => {
   setTrackedCwd(originalTrackedCwd);
-  delete process.env.OTHERSIDE_CONFIG_DIR;
-  rmSync(configDirectory, { recursive: true, force: true });
-  rmSync(projectDirectory, { recursive: true, force: true });
+  isolatedEnv?.restore();
+  isolatedEnv = undefined;
+  removeScratch(configDirectory);
+  removeScratch(projectDirectory);
 });
 
 describe("plugin identity", () => {
@@ -328,8 +335,8 @@ describe("plugin installation paths", () => {
         candidates: [],
       });
     } finally {
-      rmSync(projectA, { recursive: true, force: true });
-      rmSync(projectB, { recursive: true, force: true });
+      removeScratch(projectA);
+      removeScratch(projectB);
     }
   });
 
@@ -380,7 +387,7 @@ describe("plugin installation paths", () => {
         candidates: [communityId, officialId],
       });
     } finally {
-      rmSync(unrelatedProject, { recursive: true, force: true });
+      removeScratch(unrelatedProject);
     }
   });
 
@@ -509,8 +516,8 @@ describe("managed plugin loading", () => {
       expect(unrelated.plugins).toHaveLength(1);
       expect(unrelated.plugins[0]?.manifest.version).toBe("1.0.0");
     } finally {
-      rmSync(otherProject, { recursive: true, force: true });
-      rmSync(unrelatedProject, { recursive: true, force: true });
+      removeScratch(otherProject);
+      removeScratch(unrelatedProject);
     }
   });
 

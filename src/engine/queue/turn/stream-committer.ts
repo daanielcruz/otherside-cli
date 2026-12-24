@@ -1,4 +1,4 @@
-import { accountFingerprint } from "@/engine/providers/_shared/account-identity.ts";
+import { producedAccount } from "@/engine/accounts/session-sign-in.ts";
 import {
   type AssistantRequestUsage,
   appendRecord,
@@ -7,16 +7,23 @@ import {
 } from "@/engine/session/index.ts";
 import type { TranscriptEntry } from "@/engine/session/record/types.ts";
 import { stableMarkdownLength } from "@/kernel/std/text/markdown.ts";
-import { lastAssistantRequestId } from "@/kernel/std/types/message.ts";
-import type { BrokerHandle } from "@/kernel/std/types/request.ts";
+import {
+  type AssistantPhase,
+  type AssistantTextRun,
+  appendAssistantTextRun,
+  applyAssistantTextPhase,
+  lastAssistantRequestId,
+  persistedTextRuns,
+} from "@/kernel/std/types/message.ts";
+import type { ProviderModelRoute } from "@/kernel/std/types/provider-ids.ts";
 
 type SetState<T> = (value: T | ((prev: T) => T)) => void;
-type BrokerState = ReturnType<BrokerHandle["read"]>;
 
 export interface StreamCommitterDeps {
   startId: string;
   session: Session;
-  turnState: BrokerState;
+  /** The route that produced the reply being committed; a turn can change route between rounds. */
+  producingRoute: () => ProviderModelRoute;
   setStreamingText: SetState<string>;
   setStreamingThinking: SetState<string>;
   setStreamingCommittedLen: SetState<number>;
@@ -74,12 +81,13 @@ function stripThinkingHeadlines(
 }
 
 export interface StreamCommitter {
-  addText: (text: string) => void;
+  addText: (text: string, opts?: { phase?: AssistantPhase; itemId?: string }) => void;
+  setTextPhase: (itemId: string, phase: AssistantPhase) => void;
   addThinking: (text: string) => void;
   setSignature: (signature: string) => void;
   setCurId: (id: string) => void;
   flushLive: () => void;
-  freeze: () => void;
+  freeze: () => Array<{ text: string; phase?: AssistantPhase }>;
   reset: () => void;
   flushAssistant: (opts?: { allowEmpty?: boolean }) => Promise<TranscriptEntry[]>;
   snapshot: () => { acc: string; accThinking: string };
@@ -91,7 +99,7 @@ export function createStreamCommitter(deps: StreamCommitterDeps): StreamCommitte
   const {
     startId,
     session,
-    turnState,
+    producingRoute,
     setStreamingText,
     setStreamingThinking,
     setStreamingCommittedLen,
@@ -112,6 +120,7 @@ export function createStreamCommitter(deps: StreamCommitterDeps): StreamCommitte
       : { body: text, lastHeadline: null };
 
   let acc = "";
+  let accTextRuns: AssistantTextRun[] = [];
   let accThinking = "";
   let accThinkingSignature = "";
   let thinkingBlockBoundaryPending = false;
@@ -174,12 +183,13 @@ export function createStreamCommitter(deps: StreamCommitterDeps): StreamCommitte
     clearTimeout(streamFlushTimer);
     streamFlushTimer = null;
   };
-  const freeze = (): void => {
+  const freeze = (): Array<{ text: string; phase?: AssistantPhase }> => {
     frozen = true;
     cancelStreamFlush();
     // Cancel drops partial thinking (only partial text is preserved by the
     // interruption path), so clear the live line to keep it from lingering.
     setStreamingThinking("");
+    return persistedTextRuns(accTextRuns);
   };
   const reset = (): void => {
     // stream_reset: the current provider attempt is void and the turn will
@@ -199,6 +209,7 @@ export function createStreamCommitter(deps: StreamCommitterDeps): StreamCommitte
     setStreamingThinking("");
     setStreamingCommittedLen(0);
     acc = "";
+    accTextRuns = [];
     accThinking = "";
     accThinkingSignature = "";
     thinkingBlockBoundaryPending = false;
@@ -287,7 +298,11 @@ export function createStreamCommitter(deps: StreamCommitterDeps): StreamCommitte
       const signature = accThinkingSignature;
       if (signature.length > 0) {
         accThinkingSignature = "";
-        const account = accountFingerprint(turnState.provider);
+        const { provider, model } = producingRoute();
+        const account = producedAccount(
+          { sessionId: session.id, cwd: session.storageCwd },
+          provider,
+        );
         const requestId = lastAssistantRequestId(session.messages);
         await appendRecord(session, {
           type: "assistant_message",
@@ -295,8 +310,8 @@ export function createStreamCommitter(deps: StreamCommitterDeps): StreamCommitte
           content: "",
           thinkingSignature: signature,
           ...(usage ? { usage } : {}),
-          provider: turnState.provider,
-          model: turnState.model,
+          provider,
+          model,
           ...(account ? { producedAccount: account } : {}),
           ...(requestId ? { requestId } : {}),
         });
@@ -307,6 +322,7 @@ export function createStreamCommitter(deps: StreamCommitterDeps): StreamCommitte
     }
     const committedId = uniqueCommittedId();
     const committedText = acc;
+    const committedRuns = persistedTextRuns(accTextRuns);
     const { body: committedThinking, lastHeadline } = stripHeadlines(accThinking);
     if (lastHeadline !== null) promoteHeadline(lastHeadline);
     const committedSignature = accThinkingSignature;
@@ -315,17 +331,19 @@ export function createStreamCommitter(deps: StreamCommitterDeps): StreamCommitte
     // no longer matches it, which the API rejects. Signed thinking persists
     // verbatim; headline stripping stays display-only (transcript entry below).
     const persistedThinking = committedSignature.length > 0 ? accThinking : committedThinking;
-    const account = accountFingerprint(turnState.provider);
+    const { provider, model } = producingRoute();
+    const account = producedAccount({ sessionId: session.id, cwd: session.storageCwd }, provider);
     const requestId = lastAssistantRequestId(session.messages);
     await appendRecord(session, {
       type: "assistant_message",
       ts: nowIso(),
       content: committedText,
+      ...(committedRuns.length > 0 ? { textRuns: committedRuns } : {}),
       ...(hasThinking ? { thinking: persistedThinking } : {}),
       ...(committedSignature.length > 0 ? { thinkingSignature: committedSignature } : {}),
       ...(usage ? { usage } : {}),
-      provider: turnState.provider,
-      model: turnState.model,
+      provider,
+      model,
       ...(account ? { producedAccount: account } : {}),
       ...(requestId ? { requestId } : {}),
     });
@@ -361,6 +379,7 @@ export function createStreamCommitter(deps: StreamCommitterDeps): StreamCommitte
     setStreamingThinking("");
     setStreamingCommittedLen(0);
     acc = "";
+    accTextRuns = [];
     accThinking = "";
     accThinkingSignature = "";
     thinkingBlockBoundaryPending = false;
@@ -383,10 +402,18 @@ export function createStreamCommitter(deps: StreamCommitterDeps): StreamCommitte
   };
 
   return {
-    addText: (text) => {
+    addText: (text, opts) => {
       acc += text;
+      appendAssistantTextRun(accTextRuns, {
+        text,
+        ...(opts?.phase !== undefined ? { phase: opts.phase } : {}),
+        ...(opts?.itemId !== undefined ? { itemId: opts.itemId } : {}),
+      });
       if (accThinking.length > 0) thinkingBlockBoundaryPending = true;
       scheduleStreamFlush({ leading: true });
+    },
+    setTextPhase: (itemId, phase) => {
+      applyAssistantTextPhase(accTextRuns, itemId, phase);
     },
     addThinking: (text) => {
       // Interleaved thinking arrives as multiple wire blocks; the boundary is a

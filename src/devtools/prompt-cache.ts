@@ -30,11 +30,14 @@ interface CacheMetrics {
   inputTokens?: number;
   outputTokens?: number;
   cacheCreationInputTokens?: number;
+  cacheCreation5mInputTokens?: number;
+  cacheCreation1hInputTokens?: number;
   cacheReadInputTokens?: number;
 }
 
 interface CacheBaseline {
   sequence: number;
+  startedAtMs: number;
   finishedAtMs: number;
   provider: string;
   model: string;
@@ -100,6 +103,8 @@ export interface PromptCacheDiagnosticRecord {
     systemHash: string;
     systemCount: number;
     systemBytes: number;
+    availableModelsHash: string | null;
+    availableModels: string[];
     toolsHash: string;
     toolCount: number;
     toolNames: string[];
@@ -173,6 +178,8 @@ export function recordPromptCacheEvent(
     assignMetric(attempt.metrics, "inputTokens", event.inputTokens);
     assignMetric(attempt.metrics, "outputTokens", event.outputTokens);
     assignMetric(attempt.metrics, "cacheCreationInputTokens", event.cacheCreationInputTokens);
+    assignMetric(attempt.metrics, "cacheCreation5mInputTokens", event.cacheCreation5mInputTokens);
+    assignMetric(attempt.metrics, "cacheCreation1hInputTokens", event.cacheCreation1hInputTokens);
     assignMetric(attempt.metrics, "cacheReadInputTokens", event.cacheReadInputTokens);
     return;
   }
@@ -223,6 +230,8 @@ export function finishPromptCacheAttempt(
         systemHash: attempt.projection.systemHash,
         systemCount: attempt.projection.systemCount,
         systemBytes: attempt.projection.systemBytes,
+        availableModelsHash: attempt.projection.availableModelsHash,
+        availableModels: attempt.projection.availableModels,
         toolsHash: attempt.projection.toolsHash,
         toolCount: attempt.projection.toolCount,
         toolNames: attempt.projection.toolNames,
@@ -267,7 +276,16 @@ function classifyAttempt(
 } {
   const baselines = states;
   const baseline = baselines?.get(attempt.trackingKey);
-  const comparison = compareRequests(baseline, attempt, nowMs);
+  const timing = cacheTiming(baseline, attempt, nowMs);
+  if (timing === null) {
+    return {
+      classification: "excluded",
+      reasonCodes: ["out_of_order_attempt"],
+      comparison: { commonMessagePrefix: 0, changes: [] },
+    };
+  }
+  const { gapMs, ttlExpired } = timing;
+  const comparison = compareRequests(baseline, attempt, gapMs);
 
   if (outcome !== "completed") {
     return {
@@ -343,7 +361,6 @@ function classifyAttempt(
     };
   }
 
-  const ttlExpired = (comparison.gapMs ?? 0) > baseline.projection.cacheTtlMs;
   if (comparison.changes.length > 0 || ttlExpired) {
     promoteBaseline(attempt, nowMs);
     return {
@@ -361,10 +378,27 @@ function classifyAttempt(
   };
 }
 
-function compareRequests(
+function cacheTiming(
   baseline: CacheBaseline | undefined,
   attempt: PromptCacheAttempt,
   nowMs: number,
+): { gapMs: number; ttlExpired: boolean } | null {
+  if (!baseline) return { gapMs: 0, ttlExpired: false };
+
+  const { cacheTtlMs } = baseline.projection;
+  if (baseline.provider === "anthropic" && attempt.provider === "anthropic") {
+    const gapMs = attempt.startedAtMs - baseline.startedAtMs;
+    if (attempt.sequence < baseline.sequence || gapMs < 0) return null;
+    return { gapMs, ttlExpired: gapMs >= cacheTtlMs };
+  }
+  const gapMs = Math.max(0, nowMs - baseline.finishedAtMs);
+  return { gapMs, ttlExpired: gapMs > cacheTtlMs };
+}
+
+function compareRequests(
+  baseline: CacheBaseline | undefined,
+  attempt: PromptCacheAttempt,
+  gapMs: number,
 ): PromptCacheComparison {
   if (!baseline) {
     return { commonMessagePrefix: 0, changes: [] };
@@ -381,6 +415,8 @@ function compareRequests(
   if (baseline.model !== attempt.model) changes.push("model_changed");
   if (baseline.projection.systemHash !== attempt.projection.systemHash)
     changes.push("system_changed");
+  if (baseline.projection.availableModelsHash !== attempt.projection.availableModelsHash)
+    changes.push("available_models_changed");
   if (baseline.projection.toolsHash !== attempt.projection.toolsHash) changes.push("tools_changed");
   if (baseline.projection.cacheControlHash !== attempt.projection.cacheControlHash)
     changes.push("cache_control_changed");
@@ -403,7 +439,7 @@ function compareRequests(
           reuseRatio: expectedRead === 0 ? 1 : actualRead / expectedRead,
         }
       : {}),
-    gapMs: Math.max(0, nowMs - baseline.finishedAtMs),
+    gapMs,
     cacheTtlMs: baseline.projection.cacheTtlMs,
     commonMessagePrefix,
     changes,
@@ -427,6 +463,7 @@ function promoteBaseline(attempt: PromptCacheAttempt, nowMs: number): void {
   }
   states.set(attempt.trackingKey, {
     sequence: attempt.sequence,
+    startedAtMs: attempt.startedAtMs,
     finishedAtMs: nowMs,
     provider: attempt.provider,
     model: attempt.model,

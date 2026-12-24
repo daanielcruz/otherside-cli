@@ -1,3 +1,4 @@
+import { withholdRefusal } from "@/engine/contract/defaults/withheld-refusals.ts";
 import { formatResetTime } from "@/kernel/std/intl.ts";
 import { StreamSilenceError } from "@/kernel/std/stream/idle-timeout.ts";
 import {
@@ -25,6 +26,7 @@ import {
   RATE_LIMIT_PATTERNS,
   REQUEST_TOO_LARGE_CODES,
   SERVER_CODES,
+  SOCKET_OPEN_TIMEOUT,
   TERMINAL_NETWORK_CODES,
   TERMINAL_NETWORK_PATTERNS,
   TRANSIENT_NETWORK_CODES,
@@ -47,15 +49,26 @@ const PROVIDER_ERROR_CLASSES = [
 
 export type ProviderErrorClass = (typeof PROVIDER_ERROR_CLASSES)[number];
 
+/** A retry bound of its own for one failure, tighter than the shared retry budget. */
+export interface RetrySchedule {
+  /** Attempts the failure may use in all, the first request included. */
+  maxAttempts: number;
+  /** The first backoff; each later retry doubles it. A wait the provider names still wins. */
+  baseDelayMs: number;
+}
+
 export interface ProviderErrorClassification {
   class: ProviderErrorClass;
   retryable: boolean;
   /** What the failure means for the work that sent the request, whatever the provider. */
   failure: RequestFailure;
+  retrySchedule?: RetrySchedule;
   retryAfterMs?: number;
   provider: string;
   model?: string;
   detail: string;
+  /** A safety refusal, whose wording is withheld from every model. */
+  refusal?: true;
 }
 
 export interface ResolvedProviderError extends ProviderErrorClassification {
@@ -87,6 +100,7 @@ const USAGE_WINDOW_WAIT_MS = 300_000;
 
 export function resolveProviderError(input: ProviderErrorInput): ResolvedProviderError {
   const resolved = resolveProviderClass(input);
+  if (resolved.refusal === true) withholdRefusal(refusalWordings(input, resolved.detail));
   return { ...resolved, failure: resolved.failure ?? failureOfClass(resolved) };
 }
 
@@ -144,7 +158,7 @@ function resolveProviderClass(input: ProviderErrorInput): ClassResolution {
       status,
     ),
   );
-  const wireRule = providerWireRule(input.provider, parsed, status);
+  const wireRule = providerWireRule(input.provider, parsed, status, body);
   const eventRule = providerEventRule(input.provider, parsed);
   const common = {
     provider: input.provider,
@@ -153,6 +167,20 @@ function resolveProviderClass(input: ProviderErrorInput): ClassResolution {
     ...(status !== null ? { status } : {}),
     ...(retryAfterMs !== null ? { retryAfterMs } : {}),
   };
+
+  const challenged = readHeader(input.headers, "cf-mitigated") === "challenge";
+  const html = /^\s*(?:<!doctype\s+html\b|<html\b)/i.test(body);
+  if (status === 403 && (challenged || html)) {
+    return {
+      ...common,
+      class: "invalid_request",
+      failure: "rejected",
+      retryable: false,
+      detail: challenged
+        ? "HTTP 403: a browser challenge blocked the request. This is not evidence of expired credentials."
+        : "HTTP 403: the endpoint returned an HTML access-denied page, not an API authentication response. Check service status and network/proxy access.",
+    };
+  }
 
   // No stored sign-in at all: nothing but signing in again serves the request.
   if (/\bnot logged in\b/i.test(messageFromError(input.error))) {
@@ -188,15 +216,7 @@ function resolveProviderClass(input: ProviderErrorInput): ClassResolution {
       quotaResetEpochMs: resetEpochMs,
     };
   }
-  if (wireRule) {
-    return {
-      ...common,
-      class: wireRule.class,
-      retryable: ruleRetryable(wireRule, retryAfterMs),
-      ...(wireRule.failure !== undefined ? { failure: wireRule.failure } : {}),
-      detail: detailWithPrefix(common.detail, wireRule.detailPrefix),
-    };
-  }
+  if (wireRule) return ruleResolution(common, wireRule, retryAfterMs);
   const quota = quotaResolution({ input, parsed, status, retryAfterMs, haystack });
   if (quota.exhausted) {
     return {
@@ -226,15 +246,7 @@ function resolveProviderClass(input: ProviderErrorInput): ClassResolution {
   ) {
     return { ...common, class: "context_overflow", retryable: false };
   }
-  if (eventRule) {
-    return {
-      ...common,
-      class: eventRule.class,
-      retryable: ruleRetryable(eventRule, retryAfterMs),
-      ...(eventRule.failure !== undefined ? { failure: eventRule.failure } : {}),
-      detail: detailWithPrefix(common.detail, eventRule.detailPrefix),
-    };
-  }
+  if (eventRule) return ruleResolution(common, eventRule, retryAfterMs);
   if (readHeader(input.headers, "x-should-retry") === "true") {
     const errorClass = status === 429 ? "rate_limit" : status === 529 ? "overloaded" : "server";
     return { ...common, class: errorClass, retryable: true };
@@ -279,12 +291,51 @@ function resolveProviderClass(input: ProviderErrorInput): ClassResolution {
     return { ...common, class: "invalid_request", retryable: false };
   }
   if (isRetryableNetworkError(input.error)) {
-    return { ...common, class: "network", retryable: true };
+    return {
+      ...common,
+      class: "network",
+      retryable: true,
+      detail: SOCKET_OPEN_TIMEOUT.test(detail) ? "The connection timed out." : detail,
+    };
+  }
+  if (isContentSilence(input.error)) {
+    return { ...common, class: "network", retryable: false };
   }
   if (input.error && typeof input.error === "object" && isTerminalNetworkError(input.error)) {
     return { ...common, class: "network", retryable: false };
   }
   return { ...common, class: "unknown", retryable: false };
+}
+
+// Content silence is a stream-liveness failure, so it is named like byte
+// silence. Whether it retries was already decided by the retry classifier,
+// the only layer that knows whether keepalives prove the socket alive.
+function isContentSilence(error: unknown): boolean {
+  if (error instanceof StreamSilenceError) return error.scope === "content";
+  if (!error || typeof error !== "object") return false;
+  return isContentSilence((error as { cause?: unknown }).cause);
+}
+
+function ruleResolution(
+  common: Pick<ClassResolution, "provider" | "model" | "detail" | "status" | "retryAfterMs">,
+  rule: ProviderWireRule,
+  retryAfterMs: number | null,
+): ClassResolution {
+  return {
+    ...common,
+    class: rule.class,
+    retryable: ruleRetryable(rule, retryAfterMs),
+    ...(rule.failure !== undefined ? { failure: rule.failure } : {}),
+    ...(rule.retrySchedule !== undefined ? { retrySchedule: rule.retrySchedule } : {}),
+    ...(rule.refusal === true ? { refusal: true } : {}),
+    detail: detailWithPrefix(common.detail, rule.detailPrefix),
+  };
+}
+
+/** Every form a refusal's wording takes on its way to the user. */
+function refusalWordings(input: ProviderErrorInput, detail: string): string[] {
+  const parsed = parseWireError(input.body ?? bodyFromError(input.error));
+  return [detail, parsed.uiMessage, parsed.message];
 }
 
 function ruleRetryable(rule: ProviderWireRule, retryAfterMs: number | null): boolean {
@@ -360,8 +411,19 @@ function providerDetail(
   detail: string,
 ): string {
   if (parsed.verificationUrl) return withVerificationLink(detail, parsed.verificationUrl);
+  const family = providerFamily(input.provider);
+  if (family === "opencode-go") {
+    const raw = [parsed.code, parsed.type, parsed.message, input.body ?? ""].join("\n");
+    if (/Account\.RegionUnavailable/i.test(raw)) {
+      return "This model is unavailable in your current region. Enable Settings > Privacy > Regions > Global in the OpenCode Console.";
+    }
+    if (/EntitlementError/i.test(raw)) {
+      return "This OpenCode workspace does not have an active OpenCode Go subscription.";
+    }
+    return detail;
+  }
   if (
-    providerFamily(input.provider) !== "codex" ||
+    family !== "codex" ||
     ![parsed.code, parsed.type].some((value) =>
       ["usage_limit_reached", "usage_not_included"].includes(value),
     )

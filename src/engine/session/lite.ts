@@ -1,3 +1,4 @@
+import { closeSync, fstatSync, openSync, readSync } from "node:fs";
 import { open } from "node:fs/promises";
 
 // Bounded head/tail window for cheap per-session metadata extraction
@@ -30,6 +31,25 @@ export async function readSessionLite(request: SessionLiteRequest): Promise<Sess
       return { head, tail: request.buffer.toString("utf8", 0, tailRead.bytesRead) };
     } finally {
       await handle.close();
+    }
+  } catch {
+    return null;
+  }
+}
+
+/** The same window read without yielding, for an exit that cannot wait. */
+export function readSessionLiteSync(path: string): SessionLite | null {
+  try {
+    const file = openSync(path, "r");
+    try {
+      const buffer = Buffer.alloc(LITE_READ_BYTES);
+      const windowAt = (offset: number): string =>
+        buffer.toString("utf8", 0, readSync(file, buffer, 0, LITE_READ_BYTES, offset));
+      const head = windowAt(0);
+      const tailOffset = Math.max(0, fstatSync(file).size - LITE_READ_BYTES);
+      return { head, tail: tailOffset === 0 ? head : windowAt(tailOffset) };
+    } finally {
+      closeSync(file);
     }
   } catch {
     return null;

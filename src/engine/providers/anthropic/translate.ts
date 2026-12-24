@@ -1,14 +1,18 @@
+import { producedAccount } from "@/engine/accounts/session-sign-in.ts";
+import type { ProviderRequest } from "@/engine/contract/types.ts";
 import {
   defaultEffortForModel,
   effortLevelsForModel,
   parseModelId,
 } from "@/engine/model/catalog.ts";
-import { modelHasContextManagement as anthropicModelSupportsContextManagement } from "@/engine/model/facts/model-family.ts";
+import { midSystemPromotionFor } from "@/engine/model/facts/mid-system-promotion.ts";
 import {
-  accountFingerprint,
-  sameAccountFingerprint,
-} from "@/engine/providers/_shared/account-identity.ts";
-import { isAnthropicFamily } from "@/engine/providers/_shared/families.ts";
+  modelHasContextManagement as anthropicModelSupportsContextManagement,
+  isEffortlessHaiku,
+} from "@/engine/model/facts/model-family.ts";
+import { sameAccountFingerprint } from "@/engine/providers/_shared/account-identity.ts";
+import { isClaudeMessagesRoute } from "@/engine/providers/_shared/families.ts";
+import { isRetryableNetworkError } from "@/engine/providers/_shared/provider-error.ts";
 import { isReasoningReplayRejected } from "@/engine/providers/_shared/reasoning-replay-state.ts";
 import { streamErrorToHttpError } from "@/engine/providers/_shared/retry.ts";
 import { toolArgumentsObject } from "@/engine/providers/_shared/streaming-json-repair.ts";
@@ -22,14 +26,23 @@ import {
   anthropicWireModelId,
   requestQualifiesForExtendedCacheTtl,
 } from "@/engine/providers/anthropic/_infra/fingerprint.ts";
+import { canPrecedeMidConversationSystem } from "@/engine/providers/anthropic/compose.ts";
 import {
   anthropicEnvelopeDefaults,
   maxOutputTokensForModel as anthropicMaxOutputTokensForModel,
   applyAnthropicThinkingDisplay,
 } from "@/engine/providers/anthropic/envelope.ts";
 import { anthropicUserIdMetadata } from "@/engine/providers/anthropic/metadata.ts";
+import { liftAvailabilityNotices } from "@/engine/providers/anthropic/notice-placement.ts";
+import {
+  AnthropicConnectionError,
+  AnthropicStreamHttpError,
+} from "@/engine/providers/anthropic/request-recovery.ts";
+import { anthropicSignInForQuestion } from "@/engine/providers/anthropic/request-sign-in.ts";
+import { StreamSilenceError } from "@/kernel/std/stream/idle-timeout.ts";
 import { parseSse } from "@/kernel/std/stream/sse.ts";
 import type { EffortLevel } from "@/kernel/std/types/effort.ts";
+import { ProviderHttpError } from "@/kernel/std/types/error-meta.ts";
 import type { ProviderEvent } from "@/kernel/std/types/events.ts";
 import {
   type ContentBlock,
@@ -87,7 +100,7 @@ function thinkingBlockToAnthropic(
       signature: block.signature,
     };
   }
-  if (!isAnthropicFamily(produced.producedBy)) return null;
+  if (produced.producedBy !== opts.target) return null;
   // Signatures are bound to the credential that generated them, not the
   // model: replaying a block signed by another account is rejected with a
   // "thinking blocks cannot be modified" 400. Unstamped (legacy) blocks are
@@ -116,7 +129,7 @@ function anthropicToolResultContent(
       }
       return part;
     }
-    if (target !== "anthropic") {
+    if (!isClaudeMessagesRoute(target)) {
       return { type: "text", text: PDF_UNAVAILABLE_PLACEHOLDER };
     }
     return {
@@ -184,8 +197,8 @@ export function buildAnthropicMessages(
   const target = ctx.provider;
   // Derived fresh at request build (not threaded through ctx) so a credential
   // switch — even one made mid-turn by another client — gates the very next
-  // request, and tier-routed ctx clones can never carry a stale fingerprint.
-  const currentAccount = accountFingerprint(target);
+  // request, and rerouted ctx clones can never carry a stale fingerprint.
+  const currentAccount = producedAccount(ctx, target);
   const suppressThinkingReplay = isReasoningReplayRejected(ctx.sessionId, target);
   const systemBlocks: AnthropicBlock[] = [];
   const out: AnthropicMessage[] = [];
@@ -238,13 +251,77 @@ function dropExtendedCacheTtlFromBlocks(blocks: AnthropicBlock[]): AnthropicBloc
   });
 }
 
+function frameSystemReminder(block: AnthropicBlock): AnthropicBlock {
+  if (block.type !== "text" || typeof block.text !== "string") return block;
+  const trimmed = block.text.trim();
+  if (trimmed.startsWith("<system-reminder>") && trimmed.endsWith("</system-reminder>")) {
+    return block;
+  }
+  return { ...block, text: `<system-reminder>\n${block.text}\n</system-reminder>` };
+}
+
+/** Keeps textual system turns at accepted wire positions without moving their instructions. */
+export function normalizeAnthropicSystemMessages(messages: AnthropicMessage[]): AnthropicMessage[] {
+  const coalesced: AnthropicMessage[] = [];
+  for (const message of messages) {
+    const previous = coalesced.at(-1);
+    if (message.role === "system" && previous?.role === "system") {
+      coalesced[coalesced.length - 1] = {
+        ...previous,
+        content: [...previous.content, ...message.content],
+      };
+    } else {
+      coalesced.push(message);
+    }
+  }
+
+  let changed = coalesced.length !== messages.length;
+  const positioned = coalesced.map((message, index): AnthropicMessage => {
+    if (message.role !== "system") return message;
+    const next = coalesced[index + 1];
+    if (
+      canPrecedeMidConversationSystem(coalesced[index - 1]) &&
+      (next === undefined || next.role === "assistant")
+    ) {
+      return message;
+    }
+    changed = true;
+    return { ...message, role: "user", content: message.content.map(frameSystemReminder) };
+  });
+  const hasAdjacentUsers = positioned.some(
+    (message, index) =>
+      index > 0 && message.role === "user" && positioned[index - 1]?.role === "user",
+  );
+  if (!changed && !hasAdjacentUsers) return messages;
+
+  const out: AnthropicMessage[] = [];
+  for (const message of positioned) {
+    const previous = out.at(-1);
+    if (message.role === "user" && previous?.role === "user") {
+      const content = [...previous.content, ...message.content];
+      out[out.length - 1] = {
+        ...previous,
+        content: [
+          ...content.filter((block) => block.type === "tool_result"),
+          ...content.filter((block) => block.type !== "tool_result"),
+        ],
+      };
+    } else {
+      out.push(message);
+    }
+  }
+  return out;
+}
+
 function toWireSystemMessage(
   msg: AnthropicMessage,
 ): AnthropicMessage | { role: AnthropicMessage["role"]; content: string } {
   if (msg.role !== "system") return msg;
-  // The trailing cache breakpoint keeps its block shape; only breakpoint-free
-  // system messages flatten to string content.
+  // The trailing cache breakpoint keeps its block shape; only a breakpoint-free
+  // system message of one block flattens to string content. Several blocks
+  // stay blocks, so a block added later never rewrites the ones before it.
   if (msg.content.some((block) => block.cache_control !== undefined)) return msg;
+  if (msg.content.length > 1) return msg;
   const text = msg.content
     .map((block) => (typeof block.text === "string" ? block.text : ""))
     .join("\n");
@@ -275,13 +352,22 @@ function anchorCacheOnSharedPrefix(messages: AnthropicMessage[]): AnthropicMessa
   return out;
 }
 
+export interface AnthropicRequestOptions {
+  /** Whether real tool declarations stream their input eagerly; only api.anthropic.com accepts it. */
+  eagerInputStreaming?: boolean;
+}
+
 export function translateRequestAnthropic(
   ctx: RequestContext,
   messages: Message[],
   tools: unknown[],
+  { eagerInputStreaming = ctx.provider === "anthropic" }: AnthropicRequestOptions = {},
 ): unknown {
   const parsed = parseModelId(ctx.model);
-  const { system, out } = buildAnthropicMessages(messages, ctx);
+  const { system, out } = buildAnthropicMessages(
+    liftAvailabilityNotices(messages, midSystemPromotionFor(ctx)),
+    ctx,
+  );
   const envelope = anthropicEnvelopeDefaults();
   const isTitle = ctx.cacheRole === "title";
   const extendedCacheTtl = requestQualifiesForExtendedCacheTtl(ctx);
@@ -292,7 +378,10 @@ export function translateRequestAnthropic(
     return blocks;
   };
   const wireSystem = system ? scrubCacheControl(system) : system;
-  let conversation = out.map((msg) => ({ ...msg, content: scrubCacheControl(msg.content) }));
+  let conversation = normalizeAnthropicSystemMessages(out).map((msg) => ({
+    ...msg,
+    content: scrubCacheControl(msg.content),
+  }));
   if (ctx.cacheRole === "side-question") conversation = anchorCacheOnSharedPrefix(conversation);
   const wireOut = conversation.map(toWireSystemMessage);
 
@@ -301,32 +390,41 @@ export function translateRequestAnthropic(
     messages: wireOut,
   };
   if (wireSystem && wireSystem.length > 0) body.system = wireSystem;
-  if (tools && tools.length > 0) body.tools = withEagerInputStreaming(tools, ctx.provider);
-  body.metadata = { user_id: anthropicUserIdMetadata(ctx.sessionId) };
+  if (tools && tools.length > 0) {
+    body.tools = eagerInputStreaming ? withEagerInputStreaming(tools) : tools;
+  }
+  // A sign-in that can no longer be used names no install: its request stops before it is sent.
+  const signIn = anthropicSignInForQuestion(ctx);
+  if (signIn !== null) body.metadata = { user_id: anthropicUserIdMetadata(ctx.sessionId, signIn) };
 
   Object.assign(body, envelope);
-  body.max_tokens = anthropicMaxOutputTokensForModel(parsed.base);
-  applyAnthropicEffortEnvelope(
-    body,
-    parsed.base,
-    ctx.provider,
-    ctx.effort,
-    ctx.disableThinking === true,
-  );
+  applyAnthropicModelEnvelope(body, ctx);
   if (ctx.showThinkingSummaries === false || ctx.suppressThinkingSummary === true) {
     applyAnthropicThinkingDisplay(body, "omitted");
   }
-  if (!anthropicModelSupportsContextManagement(parsed.base)) delete body.context_management;
   return body;
+}
+
+/**
+ * Fits the shared envelope to the request's model: its output ceiling, an effort it
+ * accepts, and context management only where the model has it. Every request built on
+ * the shared envelope needs this, or a model without the default effort refuses it.
+ */
+export function applyAnthropicModelEnvelope(
+  body: Record<string, unknown>,
+  ctx: Pick<RequestContext, "model" | "provider" | "effort" | "disableThinking">,
+): void {
+  const base = parseModelId(ctx.model).base;
+  body.max_tokens = anthropicMaxOutputTokensForModel(base);
+  applyAnthropicEffortEnvelope(body, base, ctx.provider, ctx.effort, ctx.disableThinking === true);
+  if (!anthropicModelSupportsContextManagement(base)) delete body.context_management;
 }
 
 const DEFERRED_PLACEHOLDER_NAME = "DeferredToolPlaceholder";
 
 // Every real tool declaration streams its input eagerly; the deferred
-// placeholder is the single carve-out. The field is rejected off
-// api.anthropic.com, so reusing translators never inherit it.
-function withEagerInputStreaming(tools: unknown[], target: ProviderId): unknown[] {
-  if (target !== "anthropic") return tools;
+// placeholder is the single carve-out.
+function withEagerInputStreaming(tools: unknown[]): unknown[] {
   return tools.map((tool) => {
     if (typeof tool !== "object" || tool === null || Array.isArray(tool)) return tool;
     const record = tool as Record<string, unknown>;
@@ -342,7 +440,10 @@ function applyAnthropicEffortEnvelope(
   effort: EffortLevel | null,
   disableThinking: boolean,
 ): void {
-  const levels = effortLevelsForModel({ provider, model });
+  // The catalog's effort fallback answers for models it does not list; the
+  // family fact outranks it: haiku before 5.5 accepts neither adaptive
+  // thinking nor effort control, so its only valid envelope is neither.
+  const levels = isEffortlessHaiku(model) ? [] : effortLevelsForModel({ provider, model });
   const selected = disableThinking ? null : (effort ?? defaultEffortForModel({ provider, model }));
   if (selected === null || levels.length === 0 || !levels.some((level) => level === selected)) {
     delete body.thinking;
@@ -359,7 +460,10 @@ function applyAnthropicEffortEnvelope(
 function stripAnthropicOutputEffort(body: Record<string, unknown>): void {
   const output = body.output_config;
   if (output && typeof output === "object" && !Array.isArray(output)) {
-    delete (output as Record<string, unknown>).effort;
+    const record = output as Record<string, unknown>;
+    delete record.effort;
+    // An output_config with nothing left in it is not a wire shape to send.
+    if (Object.keys(record).length === 0) delete body.output_config;
   }
 }
 
@@ -369,8 +473,167 @@ interface AnthropicToolBlockState {
   buffer: string;
 }
 
+interface AnthropicResponseState {
+  openBlocks: Map<number, { type: string; hasContent: boolean }>;
+  completedAnswer: boolean;
+  completedTool: boolean;
+  stopped: boolean;
+  stopReason?: string;
+}
+
+function responseError(text: string, request?: ProviderRequest, truncated = false): ProviderEvent {
+  return {
+    kind: "error",
+    error: text,
+    meta: {
+      source: "transport",
+      errorClass: "api-retryable-exhausted",
+      modal: false,
+      retryable: false,
+      title: "API error",
+      summary: text,
+      rawDetail: text,
+      displayText: text,
+      ...(truncated ? { truncatedAfterOutput: true } : {}),
+      actions: [],
+      providerContext: {
+        provider: request?.ctx.provider ?? "anthropic",
+        model: request?.ctx.model,
+        failure: "transient",
+      },
+    },
+  };
+}
+
+async function* translateAnthropicJson(
+  raw: AsyncIterable<Uint8Array>,
+  request: ProviderRequest,
+): AsyncIterable<ProviderEvent> {
+  const decoder = new TextDecoder();
+  let text = "";
+  for await (const chunk of raw) text += decoder.decode(chunk, { stream: true });
+  text += decoder.decode();
+  let message: unknown;
+  try {
+    message = JSON.parse(text);
+  } catch {
+    yield responseError("API Error: The response body was malformed. Try again.", request);
+    return;
+  }
+  if (
+    !isRecord(message) ||
+    message.type !== "message" ||
+    !Array.isArray(message.content) ||
+    typeof message.stop_reason !== "string"
+  ) {
+    yield responseError("API Error: The response body was malformed. Try again.", request);
+    return;
+  }
+  yield { kind: "message_start", ...(typeof message.id === "string" ? { id: message.id } : {}) };
+  const usage = usageFromAnthropic(message.usage);
+  if (usage) yield usage;
+  for (const block of message.content) {
+    if (!isRecord(block)) continue;
+    if (block.type === "text" && typeof block.text === "string")
+      yield { kind: "text_delta", text: block.text };
+    if (block.type === "thinking") {
+      if (typeof block.thinking === "string")
+        yield { kind: "thinking_delta", text: block.thinking };
+      if (typeof block.signature === "string")
+        yield { kind: "thinking_signature", signature: block.signature };
+    }
+    if (
+      block.type === "tool_use" &&
+      typeof block.id === "string" &&
+      typeof block.name === "string"
+    ) {
+      yield { kind: "tool_call_start", id: block.id, name: block.name };
+      yield {
+        kind: "tool_call_complete",
+        id: block.id,
+        name: block.name,
+        input: isRecord(block.input) ? block.input : {},
+      };
+    }
+  }
+  yield { kind: "message_stop", stop_reason: mapAnthropicStopReason(message.stop_reason) };
+}
+
 export async function* translateResponseAnthropic(
   raw: AsyncIterable<Uint8Array>,
+  request?: ProviderRequest,
+): AsyncIterable<ProviderEvent> {
+  if (
+    request?.ctx.provider === "anthropic" &&
+    isRecord(request.body) &&
+    request.body.stream === false
+  ) {
+    yield* translateAnthropicJson(raw, request);
+    return;
+  }
+  const state: AnthropicResponseState = {
+    openBlocks: new Map(),
+    completedAnswer: false,
+    completedTool: false,
+    stopped: false,
+  };
+  if (request && !isClaudeMessagesRoute(request.ctx.provider)) {
+    yield* translateAnthropicSse(raw, state);
+    return;
+  }
+  if (request)
+    request.finalizeResponseError = (error) => finalizeAnthropicResponse(state, error, request);
+  let failure: unknown;
+  try {
+    yield* translateAnthropicSse(raw, state);
+    if (state.stopped) return;
+    failure = Object.assign(new Error("Part of the response never arrived"), {
+      code: "ConnectionClosed",
+    });
+  } catch (error) {
+    if (request?.ctx.abortSignal?.aborted) throw error;
+    failure = error;
+  }
+  yield* finalizeAnthropicResponse(state, failure, request);
+}
+
+async function* finalizeAnthropicResponse(
+  state: AnthropicResponseState,
+  failure: unknown,
+  request?: ProviderRequest,
+): AsyncIterable<ProviderEvent> {
+  if (request?.ctx.abortSignal?.aborted) throw failure;
+  if (state.stopReason !== undefined && state.openBlocks.size === 0) {
+    yield { kind: "message_stop", stop_reason: state.stopReason };
+    return;
+  }
+  if (state.completedAnswer || state.completedTool) {
+    const detail =
+      failure instanceof StreamSilenceError
+        ? "The response stopped arriving"
+        : failure instanceof AnthropicStreamHttpError
+          ? "Server error mid-response"
+          : failure instanceof SyntaxError
+            ? "The response stream was malformed"
+            : failure instanceof Error && failure.message === "Part of the response never arrived"
+              ? failure.message
+              : "Connection lost mid-response";
+    yield { kind: "message_stop", stop_reason: state.completedTool ? "tool_calls" : "stop" };
+    yield responseError(
+      `API Error: ${detail}. The response above may be incomplete.`,
+      request,
+      !state.completedTool,
+    );
+    return;
+  }
+  if (failure instanceof ProviderHttpError || failure instanceof StreamSilenceError) throw failure;
+  if (isRetryableNetworkError(failure)) throw new AnthropicConnectionError(failure);
+  throw failure;
+}
+
+async function* translateAnthropicSse(
+  raw: AsyncIterable<Uint8Array>,
+  state: AnthropicResponseState,
 ): AsyncIterable<ProviderEvent> {
   const tools = new Map<number, AnthropicToolBlockState>();
   let stopReason = "stop";
@@ -404,6 +667,11 @@ export async function* translateResponseAnthropic(
       case "content_block_start": {
         const block = data.content_block as Record<string, unknown> | undefined;
         const idx = typeof data.index === "number" ? data.index : -1;
+        if (block)
+          state.openBlocks.set(idx, {
+            type: String(block.type),
+            hasContent: typeof block.text === "string" && block.text.length > 0,
+          });
         if (block && block.type === "tool_use") {
           const id = String(block.id ?? "");
           const name = String(block.name ?? "");
@@ -419,7 +687,11 @@ export async function* translateResponseAnthropic(
         const dt = String(delta.type ?? "");
         if (dt === "text_delta") {
           const text = String(delta.text ?? "");
-          if (text) yield { kind: "text_delta", text };
+          if (text) {
+            const block = state.openBlocks.get(idx);
+            if (block) block.hasContent = true;
+            yield { kind: "text_delta", text };
+          }
         } else if (dt === "thinking_delta") {
           const text = String(delta.thinking ?? "");
           if (text) yield { kind: "thinking_delta", text };
@@ -438,8 +710,12 @@ export async function* translateResponseAnthropic(
       }
       case "content_block_stop": {
         const idx = typeof data.index === "number" ? data.index : -1;
+        const block = state.openBlocks.get(idx);
+        if (block?.type === "text" && block.hasContent) state.completedAnswer = true;
+        state.openBlocks.delete(idx);
         const tool = tools.get(idx);
         if (tool) {
+          state.completedTool = true;
           tools.delete(idx);
           yield {
             kind: "tool_call_complete",
@@ -454,6 +730,7 @@ export async function* translateResponseAnthropic(
         const delta = data.delta as Record<string, unknown> | undefined;
         if (delta && typeof delta.stop_reason === "string") {
           stopReason = mapAnthropicStopReason(delta.stop_reason);
+          state.stopReason = stopReason;
         }
         const details = delta?.stop_details as Record<string, unknown> | undefined;
         if (details?.type === "refusal" && typeof details.explanation === "string") {
@@ -464,16 +741,18 @@ export async function* translateResponseAnthropic(
         break;
       }
       case "message_stop": {
+        state.stopped = true;
         yield refusal !== undefined
           ? { kind: "message_stop", stop_reason: stopReason, refusal }
           : { kind: "message_stop", stop_reason: stopReason };
         return;
       }
       case "error": {
-        throw streamErrorToHttpError({
+        const error = streamErrorToHttpError({
           provider: "/v1/messages",
           rawBody: ev.data,
         });
+        throw new AnthropicStreamHttpError(error);
       }
       default:
         break;
@@ -486,12 +765,16 @@ function mapAnthropicStopReason(r: string): string {
     case "end_turn":
     case "stop_sequence":
       return "stop";
+    // A reply cut at the context window is cut mid-output like one cut at
+    // max_tokens, so both take the same resume-from-where-it-stopped recovery.
     case "max_tokens":
+    case "model_context_window_exceeded":
       return "length";
     case "tool_use":
       return "tool_calls";
     case "refusal":
       return "refusal";
+    // pause_turn and compaction end the turn: only tool calls continue it.
     default:
       return "stop";
   }

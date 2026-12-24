@@ -2,7 +2,9 @@ import { afterEach, describe, expect, it } from "bun:test";
 import {
   ask,
   clear as clearPermissionQueue,
+  mountPermissionPrompt,
   type PermissionResult,
+  PermissionResults,
   peek,
 } from "@/kernel/channels/permission.ts";
 import type { Session } from "@/kernel/std/types/session.ts";
@@ -64,6 +66,28 @@ function respond(id: string, response: string, extra: Record<string, unknown> = 
 }
 
 describe("remote permission_response through durable events", () => {
+  it("cannot answer a local request even with its exact id", async () => {
+    const terminal = mountPermissionPrompt(() => {});
+    try {
+      const decision = ask({
+        toolName: "ComputerUse",
+        argsPreview: "observe",
+        rule: null,
+        localOnly: true,
+      });
+      const id = peek()?.id;
+      if (!id) throw new Error("no pending prompt");
+      for (const response of ["allow", "allow_always", "deny"]) {
+        respond(id, response);
+        expect(peek()?.id).toBe(id);
+      }
+      expect(terminal.answer(id, PermissionResults.deny())).toBe(true);
+      expect(await decision).toEqual(PermissionResults.deny());
+    } finally {
+      terminal.unmount();
+    }
+  });
+
   it("allow_always persists the CLI-computed rule, ignoring the companion's rule", async () => {
     const { tracked, id } = raisePrompt({ rule: "Bash(rm *)" });
 

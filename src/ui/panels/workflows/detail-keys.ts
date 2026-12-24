@@ -1,6 +1,58 @@
+import type { MergedPhase } from "@/engine/background/workflows/runtime/progress/merge.ts";
+import type { WorkflowAgentStatus } from "@/engine/background/workflows/runtime/store/types.ts";
 import type { KeyEventData } from "@/terminal-runtime/input/key-decoder.js";
 import { panelKey } from "@/ui/chrome/panel-keys.ts";
 import type { DetailLevel } from "@/ui/panels/types.ts";
+import { type AgentFilter, agentFilterLabel } from "./agent-filter.ts";
+import {
+  agentStatusLabel,
+  canResumeWorkflow,
+  isPromptExpandable,
+  recoverableWorkflowAgents,
+  type WorkflowListItem,
+} from "./items.ts";
+
+export function detailFooterHints(input: {
+  item: WorkflowListItem;
+  phases: MergedPhase[];
+  agent: WorkflowAgentStatus | undefined;
+  workflowActive: boolean;
+  detailLevel: DetailLevel;
+  agentFilter: AgentFilter;
+}): [string, string][] {
+  const { item, phases, agent, workflowActive, detailLevel, agentFilter } = input;
+  const hints: [string, string][] = [];
+  const agentStatus = agent ? agentStatusLabel({ agent, workflowActive }) : undefined;
+  const canControlAgent =
+    workflowActive &&
+    detailLevel === "agent" &&
+    agent?.agentId !== undefined &&
+    agentStatus === "running";
+  const promptExpandable = detailLevel === "agent" && agent ? isPromptExpandable(agent) : false;
+  const filterLabel = agentFilterLabel(agentFilter);
+  if (detailLevel === "agent") {
+    hints.push(["↑↓", "agent"], ["j/k", "scroll"]);
+    if (promptExpandable) hints.push(["p", "prompt"]);
+    if (canControlAgent) hints.push(["r", "restart"], ["s", "skip"]);
+  } else if (phases.length > 0) hints.push(["↑↓", "select"], ["Enter", "open"]);
+  if (detailLevel === "agents" && phases.length > 0)
+    hints.push(["f", filterLabel === undefined ? "filter" : `filter: ${filterLabel}`]);
+  if (workflowActive && detailLevel === "phases") hints.push(["x", "stop"], ["p", "pause"]);
+  else if (workflowActive) hints.push(["Space", "pause"]);
+  if (recoverableWorkflowAgents(item).length) hints.push(["d", "failed tasks / multi-select"]);
+  if (
+    agent?.state === "error" &&
+    !agent.skipped &&
+    !agent.stopped &&
+    agent.taskId &&
+    detailLevel !== "phases"
+  )
+    hints.push(["m", "Retry with model…"], ["r", "Retry (same route)"], ["k", "Skip"]);
+  if (canResumeWorkflow(item)) hints.push(["Space", "resume"]);
+  hints.push(["←/Esc", "back"]);
+  if (item.script.length > 0 && !canControlAgent) hints.push(["s", "save"]);
+  return hints;
+}
 
 /**
  * What a press means inside the workflow detail — the tree of phases, the agents

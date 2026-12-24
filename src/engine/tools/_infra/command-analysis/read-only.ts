@@ -1,7 +1,16 @@
-import { containsUnsafeRedirect } from "@/kernel/permissions/bash-matcher.ts";
+import {
+  containsUnsafeRedirect,
+  stripLeadingSafeEnvVars,
+  tokenizeRespectingQuotes,
+} from "@/kernel/permissions/bash-matcher.ts";
 import { splitCommandParts } from "./commands.ts";
+import { CHECKSUM_FLAGS, DATE_FLAGS, GREP_FLAGS, RG_FLAGS, SORT_FLAGS } from "./flag-lists.ts";
+import { isReadOnlyGitInvocation } from "./git-read-only.ts";
+import { hasOnlyListedFlags, listedFlagOperands } from "./listed-flags.ts";
+import { commandWords, hasOption } from "./options.ts";
 import { isReadOnlySedInvocation } from "./sed-read-only.ts";
 import { tokenizeSegment, unquote } from "./shell-tokens.ts";
+import { isTableCommand, isTableReadOnlyInvocation } from "./table-read-only.ts";
 
 // Read-only Bash classifier — the gate that lets safe inspection commands run
 // without a permission prompt.
@@ -20,21 +29,21 @@ const ALWAYS_READ_ONLY: ReadonlySet<string> = new Set([
   // file content / metadata viewers
   "cat",
   "head",
+  // following a file with -f/-F only waits for more to read
+  "tail",
   "nl",
-  "stat",
-  "file",
+  "wc",
+  "du",
   "strings",
+  "stat",
   "od",
   "hexdump",
   "readlink",
   "realpath",
   "basename",
   "dirname",
-  // listing / search (no write or exec flag exists)
+  // listing (no write or exec flag exists)
   "ls",
-  "grep",
-  "egrep",
-  "fgrep",
   // text transforms to stdout
   "cut",
   "paste",
@@ -50,14 +59,6 @@ const ALWAYS_READ_ONLY: ReadonlySet<string> = new Set([
   "comm",
   "cmp",
   "diff",
-  "wc",
-  // checksums (read + compute only)
-  "sha256sum",
-  "sha1sum",
-  "md5sum",
-  "cksum",
-  // structured-data query to stdout (no write or exec mode)
-  "jq",
   // system info (no mutating positional)
   "pwd",
   "whoami",
@@ -65,25 +66,18 @@ const ALWAYS_READ_ONLY: ReadonlySet<string> = new Set([
   "uname",
   "nproc",
   "groups",
-  "arch",
-  "tty",
   "cal",
   "uptime",
   "locale",
-  "getconf",
   "tsort",
-  "du",
   "df",
   // shell-neutral
   "echo",
-  "printf",
   "true",
   "false",
   "which",
   "type",
   "seq",
-  "test",
-  "[",
   "expr",
 ]);
 
@@ -109,156 +103,81 @@ const FIND_WRITE_OR_EXEC_FLAGS: ReadonlySet<string> = new Set([
   "-fls",
 ]);
 
-const RG_EXEC_FLAGS: ReadonlySet<string> = new Set(["--pre", "--pre-glob", "--hostname-bin"]);
+const SEARCH_FLAGS = {
+  grep: { flags: GREP_FLAGS, gluedCounts: true },
+  rg: { flags: RG_FLAGS, gluedCounts: true },
+} as const;
 
-// git subcommands that only ever inspect — no write/exec/network mode exists for
-// them (their per-invocation write/exec flags are screened by GIT_WRITE_OR_EXEC).
-const GIT_ALWAYS_READ_ONLY: ReadonlySet<string> = new Set([
-  "status",
-  "log",
-  "show",
-  "diff",
-  "blame",
-  "grep",
-  "shortlog",
-  "whatchanged",
-  "rev-parse",
-  "rev-list",
-  "ls-files",
-  "ls-tree",
-  "cat-file",
-  "for-each-ref",
-  "name-rev",
-  "merge-base",
-  "show-ref",
-  "describe",
-  "var",
-  "count-objects",
-  "cherry",
-]);
-
-// Global (pre-subcommand) options that relocate where git finds code or config —
-// each can turn an inspection command into arbitrary execution, so any one in the
-// global position fails the check.
-const GIT_RELOCATING_GLOBAL_FLAGS: ReadonlySet<string> = new Set([
-  "-c",
-  "-C",
-  "--exec-path",
-  "--config-env",
-  "--git-dir",
-  "--work-tree",
-  "--namespace",
-]);
-
-// Per-invocation flags that make an otherwise-read-only git command write a file
-// or run a configured program (external diff/textconv/filter drivers, grep pager).
-const GIT_WRITE_OR_EXEC_FLAGS: ReadonlySet<string> = new Set([
-  "--output",
-  "--ext-diff",
-  "--textconv",
-  "--filters",
-  "--open-files-in-pager",
-]);
-
-const GIT_BRANCH_MUTATING: ReadonlySet<string> = new Set([
-  "-d",
-  "-D",
-  "-m",
-  "-M",
-  "-c",
-  "-C",
-  "-f",
-  "-u",
-  "--delete",
-  "--move",
-  "--copy",
-  "--force",
-  "--set-upstream-to",
-  "--unset-upstream",
-  "--edit-description",
-]);
-
-const GIT_TAG_MUTATING: ReadonlySet<string> = new Set([
-  "-a",
-  "-s",
-  "-m",
-  "-d",
-  "-f",
-  "-F",
-  "--annotate",
-  "--sign",
-  "--message",
-  "--file",
-  "--delete",
-  "--force",
-  "--create-reflog",
-]);
-
-const GIT_CONFIG_READ_FLAGS: ReadonlySet<string> = new Set([
-  "--get",
-  "--get-all",
-  "--get-regexp",
-  "--get-urlmatch",
-  "--list",
-  "-l",
-]);
-
-const GIT_CONFIG_WRITE_FLAGS: ReadonlySet<string> = new Set([
-  "--add",
-  "--unset",
-  "--unset-all",
-  "--replace-all",
-  "--rename-section",
-  "--remove-section",
-  "-e",
-  "--edit",
-]);
-
-function gitBareArgs(args: string[]): string[] {
-  return args.filter((raw) => !unquote(raw).startsWith("-"));
+function testsNoVariable(args: string[]): boolean {
+  return !args.some((arg) => arg === "-v" || arg === "-R");
 }
 
-function gitHasFlag(args: string[], flags: ReadonlySet<string>): boolean {
-  return blocksAnyFlag(args, (token) => flags.has(token));
+const UNIQ_COUNTED = new Set(["-f", "-s", "-w"]);
+
+function isUniqFilter(args: string[]): boolean {
+  for (let at = 0; at < args.length; at++) {
+    const token = args[at] ?? "";
+    if (UNIQ_COUNTED.has(token) && /^\d+$/.test(args[at + 1] ?? "")) at++;
+    else if (!/^-[a-zA-Z]+$|^--[a-zA-Z-]+(?:=\S+)?$/.test(token)) return false;
+  }
+  return true;
 }
 
 // Base command → guard validating that THIS invocation stays read-only. A guard
 // runs only after the global substitution/redirect checks pass.
 const GUARDED: Readonly<Record<string, SubcommandGuard>> = {
-  // tail without -f is read-only; -f/-F would block forever (hang, not a write).
-  tail: (args) => !blocksAnyFlag(args, (t) => t === "-f" || t === "-F" || t === "--follow"),
-  // find is read-only unless it can exec or write.
-  find: (args) => !blocksAnyFlag(args, (t) => FIND_WRITE_OR_EXEC_FLAGS.has(t)),
-  // ripgrep can execute a preprocessor (--pre) — everything else only reads.
-  rg: (args) => !blocksAnyFlag(args, (t) => RG_EXEC_FLAGS.has(t)),
-  // sort -o / --output writes a file; otherwise read-only (common in pipes).
-  sort: (args) =>
-    !args.some((raw) => {
-      const t = unquote(raw);
-      return /^-[a-z]*o/i.test(t) || t === "--output" || t.startsWith("--output=");
-    }),
-  // uniq's second positional is an OUTPUT file; allow at most one (the input).
-  uniq: (args) => args.filter((raw) => !unquote(raw).startsWith("-")).length <= 1,
-  // date prints unless it SETS the clock (-s/--set, a privileged write).
-  date: (args) => !blocksAnyFlag(args, (t) => t === "-s" || t === "--set"),
+  // file reports types unless -C/--compile writes a compiled magic file; it
+  // also asks before -m loads magic from a file and before -f reads the files
+  // a list names, unseen by the read-path check.
+  file: (args) => !hasOption("file", args, ["--compile", "--magic-file", "--files-from"], "Cfm"),
+  // grep, egrep and fgrep search with their listed flags only; BSD -S, which
+  // follows every link, is not among them.
+  grep: (args) => hasOnlyListedFlags(args, SEARCH_FLAGS.grep),
+  egrep: (args) => hasOnlyListedFlags(args, SEARCH_FLAGS.grep),
+  fgrep: (args) => hasOnlyListedFlags(args, SEARCH_FLAGS.grep),
+  sha256sum: (args) => hasOnlyListedFlags(args, { flags: CHECKSUM_FLAGS }),
+  sha1sum: (args) => hasOnlyListedFlags(args, { flags: CHECKSUM_FLAGS }),
+  md5sum: (args) => hasOnlyListedFlags(args, { flags: CHECKSUM_FLAGS }),
+  // jq runs a filter it reads from a file (-f), which may read modules or the
+  // environment; it reads modules from -L directories, or as the filter says;
+  // `env` and `$ENV` print the environment, as `env` itself would, and any word
+  // `env` asks, a field of that name too; it asks
+  // before binding files to names (--rawfile, --slurpfile).
+  jq: (args) =>
+    !hasOption("jq", args, ["--from-file", "--library-path", "--rawfile", "--slurpfile"], "fL") &&
+    !args.some((token) => /\b(?:import|include)\b|\$ENV\b|\benv\b/.test(token)),
+  // printf -v assigns its output to a shell variable, PATH among them.
+  printf: (args) => !(args[0]?.startsWith("-") && args[0] !== "--"),
+  // -v and -R evaluate an array subscript, which can run a command substitution.
+  test: testsNoVariable,
+  "[": testsNoVariable,
+  // arch prints the architecture; given arguments, macOS runs them as a command.
+  arch: (args) => args.length === 0,
+  // find is read-only unless it can exec or write, or takes its starting points
+  // from a file (-files0-from) the read-path check never sees.
+  find: (args) =>
+    !blocksAnyFlag(args, (t) => FIND_WRITE_OR_EXEC_FLAGS.has(t) || t === "-files0-from"),
+  // ripgrep searches with its listed flags only: no preprocessor (--pre), no
+  // ignore rules read from a file (--ignore-file).
+  rg: (args) => hasOnlyListedFlags(args, SEARCH_FLAGS.rg),
+  // sort writes no file and runs no program with its listed flags.
+  sort: (args) => hasOnlyListedFlags(args, { flags: SORT_FLAGS }),
+  // uniq filters standard input to standard output: an operand is a file to
+  // read or, the second, one to write.
+  uniq: isUniqFilter,
+  // date prints with its listed flags, and an operand that is not a +format
+  // sets the clock. The file -r names is a read the read-path check sees.
+  date: (args) =>
+    listedFlagOperands(args, { flags: DATE_FLAGS })?.every((operand) => operand.startsWith("+")) ??
+    false,
   // tree prints the listing unless -o redirects it into a file.
-  tree: (args) => !blocksAnyFlag(args, (t) => t === "-o"),
+  tree: (args) => !hasOption("tree", args, [], "o"),
   // hostname prints the name unless it SETS it: any positional argument sets the
   // hostname, and -b/--boot / -F/--file / -y/--yp/--nis set it from another
   // source. Only display flags (-f/-s/-i/-I/-a/-d/-A/…) keep it read-only.
   hostname: (args) =>
-    !args.some((raw) => !unquote(raw).startsWith("-")) &&
-    !blocksAnyFlag(
-      args,
-      (t) =>
-        t === "-b" ||
-        t === "--boot" ||
-        t === "-F" ||
-        t === "--file" ||
-        t === "-y" ||
-        t === "--yp" ||
-        t === "--nis",
-    ),
+    commandWords("hostname", args).operands.length === 0 &&
+    !hasOption("hostname", args, ["--boot", "--file", "--yp", "--nis"], "bFy"),
   // git is read-only only for an explicit inspection allowlist, with no global
   // relocation and no per-invocation write/exec flag (see isReadOnlyGitInvocation).
   git: (args) => isReadOnlyGitInvocation(args),
@@ -266,69 +185,6 @@ const GUARDED: Readonly<Record<string, SubcommandGuard>> = {
   // stdout; the script is parsed and w/W/e + -i gated (see sed-read-only.ts).
   sed: (args) => isReadOnlySedInvocation(args),
 };
-
-function gitArgvSafe(rest: string[]): boolean {
-  if (gitHasFlag(rest, GIT_WRITE_OR_EXEC_FLAGS)) return false;
-  // grep's `-O[pager]` / diff's `-O<orderfile>` — the glued short form launches
-  // a program or reads an arbitrary order file; reject either, fail closed.
-  return !rest.some((raw) => /^-O/.test(unquote(raw)));
-}
-
-function isReadOnlyGitConfig(rest: string[]): boolean {
-  if (gitHasFlag(rest, GIT_CONFIG_WRITE_FLAGS)) return false;
-  return gitHasFlag(rest, GIT_CONFIG_READ_FLAGS);
-}
-
-function isReadOnlyGitRemote(rest: string[]): boolean {
-  if (rest.length === 0) return true;
-  const head = unquote(rest[0] ?? "");
-  // `remote show` reaches the network; only the local listings are read-only.
-  return head === "-v" || head === "--verbose" || head === "get-url";
-}
-
-function gitSubcommandReadOnly(sub: string, rest: string[]): boolean {
-  if (GIT_ALWAYS_READ_ONLY.has(sub)) return true;
-  switch (sub) {
-    case "branch":
-      return !gitHasFlag(rest, GIT_BRANCH_MUTATING) && gitBareArgs(rest).length === 0;
-    case "tag":
-      return !gitHasFlag(rest, GIT_TAG_MUTATING) && gitBareArgs(rest).length === 0;
-    case "config":
-      return isReadOnlyGitConfig(rest);
-    case "remote":
-      return isReadOnlyGitRemote(rest);
-    case "stash": {
-      const head = unquote(rest[0] ?? "");
-      return head === "list" || head === "show";
-    }
-    case "worktree":
-      return unquote(rest[0] ?? "") === "list";
-    case "reflog": {
-      const head = unquote(rest[0] ?? "");
-      return head === "" || head === "show";
-    }
-    case "symbolic-ref":
-      return (
-        !blocksAnyFlag(rest, (t) => t === "-d" || t === "--delete") && gitBareArgs(rest).length <= 1
-      );
-    default:
-      return false;
-  }
-}
-
-function isReadOnlyGitInvocation(args: string[]): boolean {
-  let index = 0;
-  for (; index < args.length; index++) {
-    const token = unquote(args[index] ?? "");
-    if (!token.startsWith("-")) break;
-    if (GIT_RELOCATING_GLOBAL_FLAGS.has(token.split("=")[0] ?? token)) return false;
-  }
-  const sub = unquote(args[index] ?? "");
-  if (sub.length === 0) return false;
-  const rest = args.slice(index + 1);
-  if (!gitArgvSafe(rest)) return false;
-  return gitSubcommandReadOnly(sub, rest);
-}
 
 // Detects command substitution `$(…)` and backticks outside single quotes —
 // both execute arbitrary code. `${VAR}` and `$((arith))` are not substitution
@@ -402,7 +258,8 @@ const GLOB_SAFE_READ_ONLY: ReadonlySet<string> = new Set([
 
 // `$VAR`-style expansion is unknowable at approval time: it could become a
 // dangerous flag or path we never validated. `$` expands inside double-quotes
-// too; single-quoted text is literal. `$(`/backtick is handled by
+// too; single-quoted text is literal. `$'…'` and `$"…"` can spell any character
+// through escapes, so the word is not what it looks like. `$(`/backtick is handled by
 // hasCommandSubstitution.
 function containsDollarExpansion(command: string): boolean {
   let inSingle = false;
@@ -432,7 +289,41 @@ function containsDollarExpansion(command: string): boolean {
       // `{` covers `${VAR}` parameter expansion; `(` is command substitution,
       // handled separately by hasCommandSubstitution.
       if (/[A-Za-z_@*#?!${0-9-]/.test(next)) return true;
+      if (!inDouble && (next === "'" || next === '"')) return true;
     }
+  }
+  return false;
+}
+
+// Expansions that turn a word into paths the read-path check cannot see from
+// its spelling: braces (`{..,x}/f` is `../f x/f`), tilde forms other than
+// `~` and `~/` (`~user`, `~+`, `~-`), and zsh's `=command`.
+function containsPathExpansion(command: string): boolean {
+  let inSingle = false;
+  let inDouble = false;
+  let inBrace = false;
+  for (let i = 0; i < command.length; i++) {
+    const ch = command[i] ?? "";
+    if (ch === "\\" && !inSingle) {
+      i++;
+      continue;
+    }
+    if (ch === "'" && !inDouble) {
+      inSingle = !inSingle;
+      continue;
+    }
+    if (ch === '"' && !inSingle) {
+      inDouble = !inDouble;
+      continue;
+    }
+    if (inSingle || inDouble) continue;
+    if (ch === "{") inBrace = true;
+    else if (ch === "}") inBrace = false;
+    else if (inBrace && (ch === "," || (ch === "." && command[i + 1] === "."))) return true;
+    const wordStart = i === 0 || /[\s|&;(]/.test(command[i - 1] ?? "");
+    const next = command[i + 1] ?? "";
+    if (wordStart && ch === "~" && !/^(?:$|[\s/|&;)])/.test(next)) return true;
+    if (wordStart && ch === "=" && /[A-Za-z_]/.test(next)) return true;
   }
   return false;
 }
@@ -467,21 +358,66 @@ function containsGlobExpansion(command: string): boolean {
   return false;
 }
 
+/**
+ * The words of one command after its leading assignments to the locale, colour
+ * and layout variables, which change neither what it runs nor what it reads.
+ */
+function commandTokens(part: string): string[] {
+  return stripLeadingSafeEnvVars(tokenizeRespectingQuotes(part.trim()));
+}
+
 function isSubcommandReadOnly(part: string): boolean {
-  const tokens = tokenizeSegment(part.trim());
+  // Flags are judged as the command receives them, after the shell removes
+  // quotes: `-"exec"` is `-exec`.
+  const tokens = commandTokens(part);
   if (tokens.length === 0) return false;
   const base = unquote(tokens[0] ?? "");
   if (base.length === 0) return false;
+  const args = tokens.slice(1);
   if (ALWAYS_READ_ONLY.has(base)) return true;
   const guard = GUARDED[base];
-  if (guard) return guard(tokens.slice(1));
-  return false;
+  if (guard) return guard(args);
+  return isTableCommand(base) && isTableReadOnlyInvocation(base, args);
 }
 
 function isGlobSafeSubcommand(part: string): boolean {
-  const tokens = tokenizeSegment(part.trim());
+  const tokens = stripLeadingSafeEnvVars(tokenizeSegment(part.trim()));
   const base = unquote(tokens[0] ?? "");
   return GLOB_SAFE_READ_ONLY.has(base);
+}
+
+// What the part splitter does not separate, a shell still runs: a second command after an
+// unquoted line break or a lone `&`, and code inside parentheses attached to a word (zsh's
+// `=(cmd)` and `<(cmd)` substitutions, a glob qualifier such as `*(e:'cmd':)`). None of
+// these can be proven read-only from the parts, so any of them leaves the command to the prompt.
+function containsUnsplitExecution(command: string): boolean {
+  let inSingle = false;
+  let inDouble = false;
+  for (let i = 0; i < command.length; i++) {
+    const ch = command[i] ?? "";
+    if (ch === "\\" && !inSingle) {
+      i += 1;
+      continue;
+    }
+    if (ch === "'" && !inDouble) {
+      inSingle = !inSingle;
+      continue;
+    }
+    if (ch === '"' && !inSingle) {
+      inDouble = !inDouble;
+      continue;
+    }
+    if (inSingle) continue;
+    if (ch === "\n" || ch === "\r") return true;
+    if (inDouble) continue;
+    const previous = command[i - 1] ?? "";
+    const next = command[i + 1] ?? "";
+    if (ch === "&" && previous !== "&" && next !== "&" && next !== ">" && !/[<>]/.test(previous)) {
+      return true;
+    }
+    if (ch === "(" && i > 0 && !/[\s|&;($]/.test(previous)) return true;
+  }
+  return false;
 }
 
 export function isReadOnlyBashCommand(command: string): boolean {
@@ -489,6 +425,8 @@ export function isReadOnlyBashCommand(command: string): boolean {
   if (trimmed.length === 0) return false;
   if (hasCommandSubstitution(trimmed)) return false;
   if (containsDollarExpansion(trimmed)) return false;
+  if (containsPathExpansion(trimmed)) return false;
+  if (containsUnsplitExecution(trimmed)) return false;
   if (containsUnsafeRedirect(trimmed)) return false;
   const parts = splitCommandParts(trimmed);
   if (parts.length === 0) return false;
@@ -498,4 +436,11 @@ export function isReadOnlyBashCommand(command: string): boolean {
   // unknowable (the expansion could feed it a flag or path never validated).
   if (containsGlobExpansion(trimmed)) return parts.every(isGlobSafeSubcommand);
   return true;
+}
+
+/** Whether a part of `command` runs git, read by the same words as the proof. */
+export function runsGit(command: string): boolean {
+  return splitCommandParts(command.trim()).some(
+    (part) => unquote(commandTokens(part)[0] ?? "") === "git",
+  );
 }

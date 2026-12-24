@@ -8,9 +8,14 @@ import {
   isAsyncStopHook,
   launchAsyncStopHook,
 } from "@/engine/queue/runtime/stop-hook-rewake.ts";
+import type { StopCtx } from "@/kernel/hooks/events.ts";
 import type { CommandHookEntry } from "@/kernel/std/types/hook-entry.ts";
 
-const SESSION = "sess-rewake-test";
+const STOP_INPUT: StopCtx = {
+  sessionId: "sess-rewake-test",
+  transcriptPath: "/fictional/project/sess-rewake-test.jsonl",
+  cwd: "/fictional/project",
+};
 
 function entry(overrides: Partial<CommandHookEntry> = {}): CommandHookEntry {
   return { matcher: "*", command: "true", ...overrides };
@@ -28,19 +33,21 @@ afterEach(() => {
 
 describe("async stop-hook gates (reference Okd: (async || asyncRewake && interactive) && !forceSync)", () => {
   test("plain entry is not async", () => {
-    expect(isAsyncStopHook({ entry: entry(), interactive: true, sessionId: SESSION })).toBe(false);
+    expect(isAsyncStopHook({ entry: entry(), interactive: true, hookInput: STOP_INPUT })).toBe(
+      false,
+    );
   });
 
   test("async backgrounds regardless of interactivity", () => {
     expect(
-      isAsyncStopHook({ entry: entry({ async: true }), interactive: false, sessionId: SESSION }),
+      isAsyncStopHook({ entry: entry({ async: true }), interactive: false, hookInput: STOP_INPUT }),
     ).toBe(true);
   });
 
   test("asyncRewake requires an interactive session", () => {
     const e = entry({ asyncRewake: true });
-    expect(isAsyncStopHook({ entry: e, interactive: true, sessionId: SESSION })).toBe(true);
-    expect(isAsyncStopHook({ entry: e, interactive: false, sessionId: SESSION })).toBe(false);
+    expect(isAsyncStopHook({ entry: e, interactive: true, hookInput: STOP_INPUT })).toBe(true);
+    expect(isAsyncStopHook({ entry: e, interactive: false, hookInput: STOP_INPUT })).toBe(false);
   });
 
   test("forceSyncExecution suppresses both flags", () => {
@@ -49,7 +56,7 @@ describe("async stop-hook gates (reference Okd: (async || asyncRewake && interac
         entry: entry({ async: true, asyncRewake: true }),
         interactive: true,
         forceSyncExecution: true,
-        sessionId: SESSION,
+        hookInput: STOP_INPUT,
       }),
     ).toBe(false);
   });
@@ -87,7 +94,7 @@ describe("launchAsyncStopHook", () => {
     const launched = launchAsyncStopHook({
       entry: entry({ command: "echo 'needs more work' >&2; exit 2", asyncRewake: true }),
       interactive: true,
-      sessionId: SESSION,
+      hookInput: STOP_INPUT,
     });
     expect(launched).toBe(true);
     await drainPendingAsyncRewakeHooks();
@@ -106,7 +113,7 @@ describe("launchAsyncStopHook", () => {
     launchAsyncStopHook({
       entry: entry({ command: "exit 0", asyncRewake: true }),
       interactive: true,
-      sessionId: SESSION,
+      hookInput: STOP_INPUT,
     });
     await drainPendingAsyncRewakeHooks();
     expect(emitQueue.peek().length).toBe(0);
@@ -116,7 +123,7 @@ describe("launchAsyncStopHook", () => {
     launchAsyncStopHook({
       entry: entry({ command: "echo err >&2; exit 1", asyncRewake: true }),
       interactive: true,
-      sessionId: SESSION,
+      hookInput: STOP_INPUT,
     });
     await drainPendingAsyncRewakeHooks();
     expect(emitQueue.peek().length).toBe(0);
@@ -126,19 +133,19 @@ describe("launchAsyncStopHook", () => {
     launchAsyncStopHook({
       entry: entry({ command: "exit 2", async: true }),
       interactive: true,
-      sessionId: SESSION,
+      hookInput: STOP_INPUT,
     });
     await drainPendingAsyncRewakeHooks();
     expect(emitQueue.peek().length).toBe(0);
   });
 
   test("non-async entry is not launched (caller keeps sync semantics)", () => {
-    expect(launchAsyncStopHook({ entry: entry(), interactive: true, sessionId: SESSION })).toBe(
+    expect(launchAsyncStopHook({ entry: entry(), interactive: true, hookInput: STOP_INPUT })).toBe(
       false,
     );
   });
 
-  test("flush constant pairs the reference ASYNC_REWAKE_FLUSH_TIMEOUT_MS", () => {
+  test("a flush waits at most thirty seconds", () => {
     expect(ASYNC_REWAKE_FLUSH_TIMEOUT_MS).toBe(30_000);
   });
 });

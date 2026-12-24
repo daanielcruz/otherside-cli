@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -21,6 +21,7 @@ import {
   MCP_SKILLS_EXTENSION_URI,
   McpRpcError,
 } from "@/kernel/mcp/protocol/types.ts";
+import { removeScratch } from "@/kernel/std/testing/remove-scratch.ts";
 import type { RequestContext } from "@/kernel/std/types/request.ts";
 
 class ResourceClient implements McpClient {
@@ -93,7 +94,7 @@ describe("MCP resource tools (handlers)", () => {
     await closeAllClients();
     setMcpClientSpawnerForTests(null);
     setMcpSkillsEnabledForTests(null);
-    if (cwd) rmSync(cwd, { recursive: true, force: true });
+    if (cwd) removeScratch(cwd);
     cwd = undefined;
     if (prevConfigDir === undefined) delete process.env.OTHERSIDE_CONFIG_DIR;
     else process.env.OTHERSIDE_CONFIG_DIR = prevConfigDir;

@@ -108,6 +108,8 @@ export class ProviderHttpError extends Error {
   }
 }
 
+export class AccountSuspendedError extends ProviderHttpError {}
+
 function normalizeHeaders(
   headers: Headers | Record<string, string | null | undefined> | undefined,
 ): Record<string, string> {
@@ -128,6 +130,17 @@ function normalizeHeaders(
 export type ErrorClass = ErrorKind;
 
 export type ErrorActionId = "retry" | "switch-model" | "compact" | "continue-anyway" | "cancel";
+
+export class RequestRetryExhaustedError extends Error {
+  constructor(
+    message: string,
+    readonly meta: ErrorMeta,
+    cause: unknown,
+  ) {
+    super(message, { cause });
+    this.name = "RequestRetryExhaustedError";
+  }
+}
 
 export interface ErrorAction {
   id: ErrorActionId;
@@ -160,7 +173,14 @@ export type RequestFailure =
   /** The conversation no longer fits the model's context. */
   | "context_full";
 
-export interface ProviderContext {
+/** What a provider's error body names: identifiers only, never its message text. */
+export interface ProviderErrorNames {
+  errorCode?: string;
+  errorType?: string;
+  errorParam?: string;
+}
+
+export interface ProviderContext extends ProviderErrorNames {
   provider?: string | undefined;
   model?: string | undefined;
   status?: number | undefined;
@@ -184,6 +204,8 @@ export interface ErrorMeta {
   title: string;
   summary: string;
   rawDetail: string;
+  displayText?: string;
+  truncatedAfterOutput?: true;
   actions: ErrorAction[];
   providerContext?: ProviderContext;
 }

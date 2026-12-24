@@ -57,7 +57,14 @@ export function buildForeignChainGraph(lines: string[]): Map<string, ChainNode> 
     if ("_os" in obj) return null;
     const type = typeof obj.type === "string" ? obj.type : null;
     if (!type) continue;
-    if (type === "user" || type === "assistant" || type === "summary" || type === "attachment") {
+    const compactBoundary = type === "system" && obj.subtype === "compact_boundary";
+    if (
+      type === "user" ||
+      type === "assistant" ||
+      type === "summary" ||
+      type === "attachment" ||
+      compactBoundary
+    ) {
       foreign = true;
     }
     if (!foreign) continue;
@@ -252,6 +259,19 @@ export function reconstructForeignConversation(
       ? reattached.filter((node) => node.agentId === options.agentId)
       : reattached;
   return scoped.map((node) => node.raw);
+}
+
+// The lines of a foreign main-session transcript on its active chain, in file order, with every
+// line that is not a chain node; null for a native file or one the walk cannot place.
+export function selectForeignChainLines(lines: string[]): string[] | null {
+  const chain = reconstructForeignConversation(lines, { sidechain: false });
+  if (chain === null || chain.length === 0) return null;
+  const kept = new Set(chain.map((node) => node.uuid));
+  return lines.filter((line) => {
+    const envelope = parseLineEnvelope(line);
+    if (envelope === null) return false;
+    return typeof envelope.uuid !== "string" || kept.has(envelope.uuid);
+  });
 }
 
 // The active leaf uuid of a foreign main-session transcript, or null when the

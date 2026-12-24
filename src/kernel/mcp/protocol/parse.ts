@@ -1,4 +1,5 @@
 import { isEnvTruthy } from "@/kernel/std/proc/env.ts";
+import { isRecord } from "@/kernel/std/value-guards.ts";
 import { DEFAULT_INPUT_SCHEMA } from "./constants.ts";
 import {
   MCP_SKILLS_EXTENSION_URI,
@@ -7,6 +8,7 @@ import {
   type McpResourceInfo,
   type McpServerCapabilities,
   type McpToolInfo,
+  type McpToolProgress,
 } from "./types.ts";
 
 export function parseInstructions(value: unknown): string | null {
@@ -166,4 +168,22 @@ export function sanitizeMcpUri(uri: string): string {
     current = sanitized;
   }
   return current;
+}
+
+/** A `notifications/progress` payload: the call it belongs to, and how far along it is. */
+export function parseProgressNotice(
+  params: unknown,
+): { token: string | number; progress: McpToolProgress } | null {
+  if (!isRecord(params)) return null;
+  const { progressToken: token, progress, total, message } = params;
+  if (typeof token !== "string" && typeof token !== "number") return null;
+  if (typeof progress !== "number" || !Number.isFinite(progress)) return null;
+  return {
+    token,
+    progress: {
+      progress,
+      ...(typeof total === "number" && Number.isFinite(total) ? { total } : {}),
+      ...(typeof message === "string" ? { message } : {}),
+    },
+  };
 }

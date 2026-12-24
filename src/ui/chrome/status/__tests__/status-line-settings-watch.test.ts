@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { userSettingsPath } from "@/kernel/config/scope.ts";
@@ -8,6 +8,7 @@ import {
   stopWatchingSettings,
   watchSettingsFiles,
 } from "@/kernel/config/settings-watch.ts";
+import { removeScratch } from "@/kernel/std/testing/remove-scratch.ts";
 import { StringViewStatusLine } from "@/ui/chrome/status/string-view-status-line.ts";
 
 // Owned by this file: the suite shares one process, so a config dir another file
@@ -26,7 +27,7 @@ afterEach(() => {
   stopWatchingSettings();
   if (priorConfigDir === undefined) delete process.env.OTHERSIDE_CONFIG_DIR;
   else process.env.OTHERSIDE_CONFIG_DIR = priorConfigDir;
-  rmSync(configDir, { recursive: true, force: true });
+  removeScratch(configDir);
 });
 
 async function startWatching(): Promise<void> {

@@ -1,3 +1,5 @@
+import { chainedRequestId, signInAccount } from "@/engine/accounts/session-sign-in.ts";
+import { anthropicSignInForQuestion } from "@/engine/providers/anthropic/request-sign-in.ts";
 import { CACHE_CONTROL_1H, CACHE_CONTROL_1H_GLOBAL } from "@/engine/transport/cache/index.ts";
 import type {
   ComposedHarness,
@@ -5,23 +7,27 @@ import type {
   SystemTextBlock,
 } from "@/harness/composer/injections.ts";
 import { stripSystemReminderWrapper } from "@/harness/composer/reminder-wrapper.ts";
+import type { ContentBlock, Message } from "@/kernel/std/types/message.ts";
+import type { PromptPosition } from "@/kernel/std/types/prompt-position.ts";
+import type { RequestContext } from "@/kernel/std/types/request.ts";
 import {
-  type ContentBlock,
-  lastAssistantRequestId,
-  type Message,
-} from "@/kernel/std/types/message.ts";
+  type NoticeGroup,
+  noticeSystemMessage,
+  openingSystemMessage,
+  splitAtNotices,
+} from "./notice-placement.ts";
 import { SYSTEM_OPENER, systemBillingHeader } from "./preamble.ts";
 
 // User-context envelope wrapping structure.
-// Wraps the WHOLE bundle ONCE; per-entry separator is a single '\n'.
-// The 6-space indent on the IMPORTANT line is part of the wire format.
+// Wraps the WHOLE bundle ONCE; per-entry separator is a single '\n', and a
+// blank line sets the closing note apart from the last entry.
 const BUNDLE_OPEN = "<system-reminder>\n";
 const BUNDLE_PREAMBLE = "As you answer the user's questions, you can use the following context:\n";
-const BUNDLE_IMPORTANT_LINE =
-  "\n      IMPORTANT: this context may or may not be relevant to your tasks. You should not respond to this context unless it is highly relevant to your task.\n";
-const BUNDLE_CLOSE = "</system-reminder>\n";
+const BUNDLE_CLOSING_NOTE =
+  "\n\notherside attached this context automatically; it isn't part of the user's message. It describes the user's own account and workspace, so they don't need it reported back.\n";
+const BUNDLE_CLOSE = "</system-reminder>";
 
-// User-context content contains top-level headings (# claudeMd, # currentDate, # gitStatus, etc). Inject it raw to avoid a redundant `# user-context` taxonomy header.
+// User-context content contains top-level headings (# otherside, # gitStatus). Inject it raw to avoid a redundant `# user-context` taxonomy header.
 const USER_CONTEXT_BUNDLE_KEY = "user-context";
 
 // The only Anthropic server tool-result block named in this client today.
@@ -37,47 +43,98 @@ function bundleEntryText(block: SystemTextBlock): string {
 function bundleUserPrependBlocks(blocks: SystemTextBlock[]): string | null {
   if (blocks.length === 0) return null;
   const body = blocks.map(bundleEntryText).join("\n");
-  return BUNDLE_OPEN + BUNDLE_PREAMBLE + body + BUNDLE_IMPORTANT_LINE + BUNDLE_CLOSE;
+  return BUNDLE_OPEN + BUNDLE_PREAMBLE + body + BUNDLE_CLOSING_NOTE + BUNDLE_CLOSE;
 }
 
-function firstUserText(messages: Message[]): string {
+export function firstUserText(messages: Message[]): string {
   const firstUser = messages.find((m) => m.role === "user");
   const block = firstUser?.content.find((b) => b.type === "text");
   return block?.type === "text" ? block.text : "";
 }
 
-// Phase-split: static layers fold into one global-scope cache block; dynamic layers (env-info, scratchpad, bg-session, memory-guidance, injections) fold into a separate org-scope block. Empty buckets emit zero blocks, and order is preserved within each bucket.
-function consolidateHarnessBlocks(blocks: SystemTextBlock[]): ContentBlock[] {
-  if (blocks.length === 0) return [];
-  const staticParts: string[] = [];
-  const dynamicParts: string[] = [];
+/** The harness system texts in send order: every static layer, then every dynamic one. */
+export function phasedHarnessTexts(blocks: SystemTextBlock[]): {
+  staticTexts: string[];
+  dynamicTexts: string[];
+} {
+  const staticTexts: string[] = [];
+  const dynamicTexts: string[] = [];
   for (const b of blocks) {
-    if (b.phase === "dynamic") dynamicParts.push(b.text);
-    else staticParts.push(b.text);
+    if (b.phase === "dynamic") dynamicTexts.push(b.text);
+    else staticTexts.push(b.text);
   }
+  return { staticTexts, dynamicTexts };
+}
+
+// Static layers fold into one global-scope cache block; dynamic layers (env-info, bg-session, memory-guidance, injections) fold into a separate org-scope block. Empty buckets emit zero blocks, and order is preserved within each bucket. The server reads system blocks as one run of text, so the dynamic block opens with a line break or its first sentence lands on the static block's last one.
+function consolidateHarnessBlocks(blocks: SystemTextBlock[]): ContentBlock[] {
+  const { staticTexts, dynamicTexts } = phasedHarnessTexts(blocks);
   const out: ContentBlock[] = [];
-  const staticJoined = staticParts.join("\n\n");
+  const staticJoined = staticTexts.join("\n\n");
   if (staticJoined) {
     out.push({ type: "text", text: staticJoined, cache_control: CACHE_CONTROL_1H_GLOBAL });
   }
-  const dynamicJoined = dynamicParts.join("\n\n");
+  const dynamicJoined = dynamicTexts.join("\n\n");
   if (dynamicJoined) {
-    out.push({ type: "text", text: dynamicJoined, cache_control: CACHE_CONTROL_1H });
+    const text = staticJoined ? `\n${dynamicJoined}` : dynamicJoined;
+    out.push({ type: "text", text, cache_control: CACHE_CONTROL_1H });
   }
   return out;
 }
 
-export function composeAnthropicMessages(harness: ComposedHarness, messages: Message[]): Message[] {
-  const out: Message[] = [];
-  const preambleBlocks: ContentBlock[] = [
+/** The system prompt a Claude route opens every request with. */
+export type ClaudeSystemLayout = (
+  harness: ComposedHarness,
+  messages: Message[],
+  ctx: RequestContext | null,
+) => ContentBlock[];
+
+/**
+ * The main conversation's requests carry their prompt position. Requests the
+ * client makes on its own behalf (a title, a side question) do not.
+ */
+function mainConversationPosition(ctx: RequestContext | null): PromptPosition | undefined {
+  if (ctx === null || ctx.agentic === false || ctx.cacheRole !== undefined) return undefined;
+  return ctx.promptPosition;
+}
+
+function anthropicSystemLayout(
+  harness: ComposedHarness,
+  messages: Message[],
+  ctx: RequestContext | null,
+): ContentBlock[] {
+  const signIn = anthropicSignInForQuestion(ctx);
+  const account = signIn === null ? "" : signInAccount("anthropic", signIn);
+  return [
     {
       type: "text",
-      text: systemBillingHeader(firstUserText(messages), lastAssistantRequestId(messages)),
+      text: systemBillingHeader(
+        signIn,
+        firstUserText(messages),
+        chainedRequestId(messages, account),
+        mainConversationPosition(ctx),
+      ),
     },
     { type: "text", text: SYSTEM_OPENER.trim() },
+    ...consolidateHarnessBlocks(harness.systemBlocks),
   ];
-  const harnessBlocks = consolidateHarnessBlocks(harness.systemBlocks);
-  out.push({ role: "system", content: [...preambleBlocks, ...harnessBlocks] });
+}
+
+export function composeAnthropicMessages(
+  harness: ComposedHarness,
+  messages: Message[],
+  ctx: RequestContext | null,
+): Message[] {
+  return composeClaudeMessages(harness, messages, anthropicSystemLayout, ctx);
+}
+
+export function composeClaudeMessages(
+  harness: ComposedHarness,
+  messages: Message[],
+  systemLayout: ClaudeSystemLayout,
+  ctx: RequestContext | null,
+): Message[] {
+  const out: Message[] = [{ role: "system", content: systemLayout(harness, messages, ctx) }];
   // Short-circuit on ORIGINAL userPrepend length so an all-stripped-to-empty
   // bundle still skips prepend logic correctly (per design risk: empty-bundle
   // short-circuit must track input, not output).
@@ -86,66 +143,84 @@ export function composeAnthropicMessages(harness: ComposedHarness, messages: Mes
   const bundledBlocks = harness.userPrepend.filter((b) => !b.standalone);
   const userPrependBundle = bundleUserPrependBlocks(bundledBlocks);
   // The promoted harness reminders travel as ONE system message after the
-  // first user turn, every reminder joined into a single text block; the
-  // composer already resolved the wrapper per model.
-  const midJoined = (harness.midSystemBlocks ?? [])
-    .map((b) => b.text)
-    .filter((text) => text.length > 0)
-    .join("\n\n");
-  const midSystemMessage: Message | undefined =
-    midJoined.length > 0
-      ? { role: "system", content: [{ type: "text", text: midJoined }] }
-      : undefined;
-  let insertedMidSystemMessage = false;
+  // first user turn; the composer already resolved the wrapper per model.
+  // Availability notices leave their user turn for a system message where they
+  // stand; the first turn's notices join that opening message.
+  const promotion = harness.midSystemPromotion;
+  const midBlocks = harness.midSystemBlocks ?? [];
+  // The opening system message waits for the first user turn and gathers the
+  // notices that turn carries; it goes out before anything that follows.
+  let openingPending = midBlocks.length > 0;
+  let firstUserSeen = false;
+  const openingGroups: NoticeGroup[] = [];
+  const flushOpening = (): void => {
+    if (!openingPending) return;
+    openingPending = false;
+    const opening = openingSystemMessage(openingGroups, midBlocks, promotion);
+    if (opening) out.push(opening);
+  };
   for (const msg of messages) {
-    const stripped = stripUserCacheControl(msg);
-    // The API only accepts a mid-conversation system message after a user or
-    // an assistant ending in a server tool result. Inspect `out`, rather than
-    // the source history, so earlier transformations determine the position.
-    const promoted = promoteReminderMessage(msg, harness.midSystemPromotion, out[out.length - 1]);
-    if (promoted) {
-      out.push(promoted);
-      continue;
-    }
-    if (!prependedFirstUser && msg.role === "user") {
-      const prependBlocks: ContentBlock[] = [];
-      for (const block of standaloneBlocks) {
-        prependBlocks.push({
-          type: "text",
-          text:
-            "<system-reminder>\n" + stripSystemReminderWrapper(block.text) + "\n</system-reminder>",
-        });
+    if (firstUserSeen && msg.role !== "user") flushOpening();
+    for (const piece of splitAtNotices(msg, promotion)) {
+      if (piece.kind === "notices") {
+        const groups = piece.groups.map((group) => group.map(dropTextCacheControl));
+        if (openingPending) openingGroups.push(...groups);
+        else pushSystemBlocks(out, noticeSystemMessage(groups, promotion));
+        if (msg.role === "user") firstUserSeen = true;
+        continue;
       }
-      if (userPrependBundle) {
-        prependBlocks.push({
-          type: "text",
-          text: userPrependBundle,
-        });
-      }
-      let insertAt = 0;
-      while (
-        insertAt < stripped.content.length &&
-        stripped.content[insertAt]?.type === "tool_result"
-      ) {
-        insertAt++;
-      }
-      const head = stripped.content.slice(0, insertAt);
-      const tail = stripped.content.slice(insertAt);
-      out.push({ ...stripped, content: [...head, ...prependBlocks, ...tail] });
-      prependedFirstUser = true;
-    } else {
-      out.push(stripped);
-    }
-    if (!insertedMidSystemMessage && midSystemMessage && msg.role === "user") {
-      out.push(midSystemMessage);
-      insertedMidSystemMessage = true;
+      if (openingPending && firstUserSeen && msg.role === "user") flushOpening();
+      const body: Message = { ...msg, content: piece.content };
+      // The API only accepts a mid-conversation system message after a user or
+      // an assistant ending in a server tool result. Inspect `out`, rather than
+      // the source history, so earlier transformations determine the position.
+      const promoted = promoteReminderMessage(body, promotion, out[out.length - 1]);
+      if (promoted) out.push(promoted);
+      else if (!prependedFirstUser && msg.role === "user") {
+        out.push(withUserPrepend(stripUserCacheControl(body), standaloneBlocks, userPrependBundle));
+        prependedFirstUser = true;
+      } else out.push(stripUserCacheControl(body));
+      if (msg.role === "user") firstUserSeen = true;
     }
   }
-  if (midSystemMessage && !insertedMidSystemMessage) out.push(midSystemMessage);
+  flushOpening();
   // The trailing breakpoint lands on whatever conversation message is last —
   // on the opening request that is the promoted system message.
   applyTrailingConversationCacheControl(out, "1h");
   return out;
+}
+
+// A round's reminders read as one system message: notices that follow a
+// promoted reminder join it as blocks of their own, after what it already says.
+function pushSystemBlocks(out: Message[], message: Message): void {
+  const previous = out.at(-1);
+  // The first message is the system prompt itself, never a reminder to join.
+  if (previous?.role !== "system" || out.length === 1) {
+    out.push(message);
+    return;
+  }
+  out[out.length - 1] = { ...previous, content: [...previous.content, ...message.content] };
+}
+
+// The harness's user-context blocks open the first user turn, after any tool
+// results it answers.
+function withUserPrepend(
+  message: Message,
+  standaloneBlocks: readonly SystemTextBlock[],
+  userPrependBundle: string | null,
+): Message {
+  const prependBlocks: ContentBlock[] = standaloneBlocks.map((block) => ({
+    type: "text",
+    text: `<system-reminder>\n${stripSystemReminderWrapper(block.text)}\n</system-reminder>`,
+  }));
+  if (userPrependBundle) prependBlocks.push({ type: "text", text: userPrependBundle });
+  let insertAt = 0;
+  while (insertAt < message.content.length && message.content[insertAt]?.type === "tool_result") {
+    insertAt++;
+  }
+  const head = message.content.slice(0, insertAt);
+  const tail = message.content.slice(insertAt);
+  return { ...message, content: [...head, ...prependBlocks, ...tail] };
 }
 
 // A text-only user message carrying a harness reminder marker can become a
@@ -178,12 +253,21 @@ function promoteReminderMessage(
   return { role: "system", content: [{ type: "text", text }] };
 }
 
-function canPrecedeMidConversationSystem(message: Message | undefined): boolean {
+export function canPrecedeMidConversationSystem(
+  message: { role: string; content: readonly { type: string }[] } | undefined,
+): boolean {
   if (!message) return false;
   if (message.role === "user") return true;
   if (message.role !== "assistant") return false;
   const last = message.content[message.content.length - 1];
   return last !== undefined && SERVER_TOOL_RESULT_TYPES.has(last.type);
+}
+
+function dropTextCacheControl(
+  block: Extract<ContentBlock, { type: "text" }>,
+): Extract<ContentBlock, { type: "text" }> {
+  const { cache_control: _cacheControl, ...rest } = block;
+  return rest;
 }
 
 function dropCacheControl(b: ContentBlock): ContentBlock {

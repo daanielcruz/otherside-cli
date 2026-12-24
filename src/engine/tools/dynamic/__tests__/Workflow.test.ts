@@ -1,29 +1,30 @@
-import { describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { registerBundledSkills } from "@/engine/corpus.ts";
+import { setCredentialsLoaderForTests } from "@/engine/model/facts/provider-usability.ts";
+import * as skills from "@/engine/skills/registry.ts";
+import { INLINE_OUTPUT_CHARACTER_LIMIT } from "@/engine/tool-output-archive/contract.ts";
+import { Skill } from "@/engine/tools/builtins/skill.ts";
 import workflowTool from "@/harness/tools/Workflow/tool.json" with { type: "json" };
 import { buildWorkflowDescription, workflowSizeGuidelineGuidance } from "../Workflow.ts";
 
 describe("buildWorkflowDescription", () => {
-  it("pairs the base wording when orchestration is disabled", () => {
-    const description = buildWorkflowDescription("codex", "disabled");
-
-    expect(description).toContain("model?: string, effort?: string");
-    expect(description).toContain(
-      "opts.model selects a concrete model from the current provider. Default to omitting it — the agent inherits the current route. If the model is unavailable, the call fails instead of selecting another provider.",
-    );
-    expect(description).toContain("opts.effort overrides the reasoning effort");
-    expect(description).toContain("(e.g. 'general-purpose', 'code-reviewer')");
-    expect(description).toContain(
-      "Before diagnosing why a completed workflow returned an empty or unexpected result",
-    );
-    expect(description).toContain("othersidecli.com");
-    expect(description).not.toContain("tierRank");
-    expect(description).not.toContain("opts.tier");
-    expect(description).not.toContain("opts.provider");
-    expect(description).not.toContain("provider/model");
-    expect(description).not.toContain("tier?: 'emperor' | 'shogun' | 'daimyo' | 'samurai'");
+  it("keeps consent, script metadata and the authoring entry point without the manual", () => {
+    const description = buildWorkflowDescription();
+    expect(description).toContain("ONLY call this tool when the user has explicitly opted");
+    expect(description).not.toContain('"ultracode"');
+    expect(description).toContain('Skill({skill: "workflow-authoring"})');
+    expect(description).toContain("export const meta = {...}");
+    expect(description).toContain("PURE LITERAL");
+    expect(description).toContain("Required fields: `name`, `description`");
+    expect(description).toContain("Add `model`");
+    expect(description).not.toContain("Script body hooks:");
+    expect(description).not.toContain("agent(prompt: string");
+    expect(description).not.toContain("## Resume");
+    expect(description).not.toContain("## Multi-provider orchestration");
+    expect(Buffer.byteLength(description)).toBeLessThan(5_000);
   });
 
-  it("pairs CC parameter descriptions with Otherside workflow scopes", () => {
+  it("describes the supported workflow scopes and arguments", () => {
     const properties = workflowTool.inputSchema.properties;
 
     expect(properties.script.description).toBe(
@@ -36,22 +37,20 @@ describe("buildWorkflowDescription", () => {
     expect(properties.scriptPath.description).toContain(
       "Every Workflow invocation persists its script",
     );
-    expect(properties.resumeFromRunId.description).toContain("Stop the prior run first (TaskStop)");
+    expect(properties.resumeFromRunId.description).toContain("including from another session");
   });
 
-  it("appends configured-size guidance in every orchestration mode", () => {
+  it("appends configured-size guidance", () => {
     for (const [guideline, limit] of [
       ["small", 5],
-      ["medium", 15],
+      ["medium", 10],
       ["large", 50],
     ] as const) {
-      for (const mode of ["disabled", "default", "feudalism"] as const) {
-        const description = buildWorkflowDescription("codex", mode, guideline);
-        expect(description).toContain(
-          `A workflow size guideline is configured for this session: ${guideline} — keep workflows under ${limit} agents.`,
-        );
-        expect(description).toContain("This is a guideline, not a hard limit");
-      }
+      const description = buildWorkflowDescription(guideline);
+      expect(description).toContain(
+        `A workflow size guideline is configured for this session: ${guideline} — keep workflows under ${limit} agents.`,
+      );
+      expect(description).toContain("This is a guideline, not a hard limit");
     }
   });
 
@@ -59,7 +58,7 @@ describe("buildWorkflowDescription", () => {
     for (const value of [undefined, "invalid"]) {
       const guidance = workflowSizeGuidelineGuidance(value);
       expect(guidance).toContain(
-        "This session has the default workflow size guideline: medium — keep workflows under 15 agents.",
+        "This session has the default workflow size guideline: medium — keep workflows under 10 agents.",
       );
       expect(guidance).toContain(
         'The user can raise or remove it with "Dynamic workflow size" in /config.',
@@ -70,28 +69,93 @@ describe("buildWorkflowDescription", () => {
   it("adds nothing for an unrestricted guideline", () => {
     expect(workflowSizeGuidelineGuidance("unrestricted")).toBe("");
   });
+});
 
-  it("adds literal provider/model guidance without tier fields in Default mode", () => {
-    const description = buildWorkflowDescription("codex", "default");
+describe("workflow-authoring", () => {
+  let previous: skills.SkillRegistrySnapshot;
 
-    expect(description).toContain("provider?: string");
-    expect(description).toContain("model?: string");
-    expect(description).toContain("Explicit pins are literal");
-    expect(description).not.toContain("tier?: 'emperor' | 'shogun' | 'daimyo' | 'samurai'");
-    expect(description).not.toContain("diversify?: boolean");
+  beforeEach(() => {
+    previous = skills.snapshot();
+    skills.clear();
+    registerBundledSkills();
+    setCredentialsLoaderForTests(() => null);
   });
 
-  it("keeps tier doctrine but removes concrete pins in feudalism", () => {
-    const description = buildWorkflowDescription("codex", "feudalism");
+  afterEach(() => {
+    skills.replaceSnapshot(previous);
+    setCredentialsLoaderForTests(null);
+  });
 
-    expect(description).toContain("tier?: 'emperor' | 'shogun' | 'daimyo' | 'samurai'");
-    expect(description).toContain("opts.tier selects a model by multi-provider");
-    expect(description).toContain("diversify?: boolean");
-    expect(description).not.toContain("To pin a model from another provider");
-    expect(description).not.toContain("provider?: string");
-    expect(description).not.toContain("model?: string");
-    expect(description).toContain("opts.effort overrides the reasoning effort");
-    expect(description).toContain("effort?: string");
-    expect(description).not.toContain("tierRank");
+  function invoke(multiProvider: boolean, declaredToolNames?: ReadonlySet<string>) {
+    return Skill.run(
+      { id: "guide", name: "Skill", input: { skill: "workflow-authoring" } },
+      {
+        sessionId: "guide-test",
+        cwd: process.cwd(),
+        provider: "codex",
+        model: "test-model",
+        effort: null,
+        permissionMode: "default",
+        multiProvider,
+        ...(declaredToolNames ? { declaredToolNames } : {}),
+      },
+    );
+  }
+
+  async function guideFor(multiProvider: boolean): Promise<string> {
+    const result = await invoke(multiProvider, new Set(["Skill", "Workflow"]));
+    expect(result.is_error).toBeUndefined();
+    const guide = String(result.content);
+    expect(guide.length).toBeLessThanOrEqual(INLINE_OUTPUT_CHARACTER_LIMIT);
+    expect(guide).not.toContain("{{WORKFLOW_");
+    return guide;
+  }
+
+  it("loads inline only on requests that declare Workflow, even across consecutive turns", async () => {
+    expect(skills.get("workflow-authoring")).toMatchObject({
+      builtin: true,
+      context: "inline",
+      userInvocable: false,
+      modelInvocable: true,
+      requiresTool: "Workflow",
+    });
+    expect((await invoke(false)).is_error).toBe(true);
+    expect(await guideFor(false)).toContain("Script body hooks:");
+    const denied = await invoke(false, new Set(["Skill"]));
+    expect(denied.is_error).toBe(true);
+    expect(denied.content).not.toContain("Script body hooks:");
+    expect(skills.availableNames(new Set(["Skill"]))).not.toContain("workflow-authoring");
+  });
+
+  it("includes the script API, worked examples and the full resume contract", async () => {
+    const guide = await guideFor(false);
+    expect(guide).toContain("pipeline(items, stage1, stage2, ...)");
+    expect(guide).toContain("parallel(thunks:");
+    expect(guide).toContain("budget.remaining()");
+    expect(guide).toContain("workflow(nameOrRef:");
+    expect(guide).toContain("name: 'review-changes'");
+    expect(guide).toContain("opts.effort overrides the reasoning effort");
+    expect(guide).toContain("(e.g. 'general-purpose', 'code-reviewer')");
+    expect(guide).toContain("othersidecli.com");
+    expect(guide).toContain("## Resume");
+    expect(guide).toContain(
+      "Every agent() independently reuses its first committed compatible success BEFORE routing",
+    );
+    expect(guide).toContain("Do not hand-edit digests to force reuse.");
+  });
+
+  it("keeps concrete pins on the current provider while Multi-provider is off", async () => {
+    const guide = await guideFor(false);
+    expect(guide).toContain("model?: string, effort?: string");
+    expect(guide).toContain("opts.model selects a concrete model from the current provider");
+    expect(guide).not.toContain("opts.provider");
+    expect(guide).not.toContain("provider?: string");
+  });
+
+  it("adds literal provider/model guidance while Multi-provider is on", async () => {
+    const guide = await guideFor(true);
+    expect(guide).toContain("provider?: string");
+    expect(guide).toContain("model?: string");
+    expect(guide).toContain("Explicit pins are literal");
   });
 });

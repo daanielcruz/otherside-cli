@@ -1,8 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { appendRecord } from "@/engine/session/append.ts";
+import { appendRecord, appendRecords } from "@/engine/session/append.ts";
 import {
   createPreservedImageLedger,
   hydratePreservedImages,
@@ -20,6 +20,7 @@ import {
   type SessionStamp,
   serializeRecord,
 } from "@/engine/session/record/index.ts";
+import { removeScratch } from "@/kernel/std/testing/remove-scratch.ts";
 
 const TS = "2024-01-01T00:00:00.000Z";
 const STAMP: SessionStamp = { sessionId: "preserved-images", cwd: "/repo", version: "test" };
@@ -180,7 +181,33 @@ describe("appending compaction marks that preserve images", () => {
   afterEach(() => {
     if (savedConfigDir === undefined) delete process.env.OTHERSIDE_CONFIG_DIR;
     else process.env.OTHERSIDE_CONFIG_DIR = savedConfigDir;
-    rmSync(base, { recursive: true, force: true });
+    removeScratch(base);
+  });
+
+  it("rolls back the private batch ledger and deduplicates only committed image slots", async () => {
+    const session = new Session("preserved-images-batch", base);
+    const records = [
+      mark("batch-first", [imageBlock(ALPHA)]),
+      mark("batch-second", [imageBlock(ALPHA), imageBlock(BETA)]),
+    ];
+    const ledger = session.preservedImageLedger;
+    await appendRecords(session, records, { accept: () => false });
+    expect(session.preservedImageLedger).toBe(ledger);
+    expect(ledger.size).toBe(0);
+    expect(session.records).toHaveLength(0);
+    await appendRecords(session, records);
+    const written = readFileSync(sessionPathForCwd(session.storageCwd, session.id), "utf8")
+      .trim()
+      .split("\n");
+    expect(written[1]).not.toContain(ALPHA);
+    const reloaded = readLines(written);
+    expect(preservedImagesOf(reloaded[1])).toEqual([
+      { type: "image_ref", markUuid: "batch-first", index: 0 },
+      imageBlock(BETA),
+    ]);
+    hydratePreservedImages([reloaded]);
+    expect(reloaded.map(preservedImagesOf)).toEqual(records.map(preservedImagesOf));
+    expect(session.records.map(preservedImagesOf)).toEqual(records.map(preservedImagesOf));
   });
 
   it("persists the payload once while every in-memory mark keeps the full block", async () => {

@@ -8,9 +8,17 @@ export interface AntigravityTurnIds {
   trajectoryId: string;
 }
 
-// The installed client sends one session id for every request: the 64-bit
-// FNV-1a hash of an empty string, as a signed decimal.
-export const CODE_ASSIST_SESSION_ID = "-3750763034362895579";
+const FNV_OFFSET = 0xcbf29ce484222325n;
+const FNV_PRIME = 0x100000001b3n;
+
+/** The request's session id: the 64-bit FNV-1a hash of the task's cascade id, as a signed decimal. */
+export function codeAssistSessionId(ids: AntigravityTurnIds): string {
+  let hash = FNV_OFFSET;
+  for (const byte of Buffer.from(ids.conversationId, "utf8")) {
+    hash = BigInt.asUintN(64, (hash ^ BigInt(byte)) * FNV_PRIME);
+  }
+  return BigInt.asIntN(64, hash).toString();
+}
 
 function digest(seed: string): Buffer {
   return createHash("sha1").update(seed).digest();
@@ -18,7 +26,7 @@ function digest(seed: string): Buffer {
 
 function deriveUuid(seed: string, salt: string): string {
   const b = Buffer.from(digest(`${seed}:${salt}`).subarray(0, 16));
-  b.writeUInt8((b.readUInt8(6) & 0x0f) | 0x50, 6);
+  b.writeUInt8((b.readUInt8(6) & 0x0f) | 0x40, 6);
   b.writeUInt8((b.readUInt8(8) & 0x3f) | 0x80, 8);
   const hex = b.toString("hex");
   return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20, 32)}`;
@@ -76,15 +84,31 @@ export function lastStepIndex(request: Record<string, unknown>): number {
   return Math.max(0, steps - 1);
 }
 
-/** How many times the model has already been asked in this trajectory. */
-export function priorModelReplies(request: Record<string, unknown>): number {
-  return contentsOf(request).filter(isModelReply).length;
+function isUserInput(content: WireContent): boolean {
+  return content.role === "user" && toolResponseCount(content) === 0;
+}
+
+/** User inputs stopped before any reply: each is directly followed by the next input. */
+function unansweredInputs(request: Record<string, unknown>): number {
+  const contents = contentsOf(request);
+  return contents.filter((content, index) => {
+    const next = contents[index + 1];
+    return isUserInput(content) && next !== undefined && isUserInput(next);
+  }).length;
 }
 
 /**
- * An execution is one user input answered to the end. The id of the last one
- * appears once a later input opens a new execution; derived locally and stably
- * because no server-issued id is available.
+ * How many times the model has already been asked in this trajectory: once per
+ * reply it gave, and once per input that was stopped before it replied.
+ */
+export function priorModelRequests(request: Record<string, unknown>): number {
+  return contentsOf(request).filter(isModelReply).length + unansweredInputs(request);
+}
+
+/**
+ * An execution is one user input, answered to the end or stopped. The id of the
+ * last one appears once a later input opens a new execution; derived locally and
+ * stably because no server-issued id is available.
  */
 export function lastExecutionId(
   sessionId: string,
@@ -92,14 +116,40 @@ export function lastExecutionId(
   request: Record<string, unknown>,
 ): string | undefined {
   let sawReply = false;
-  let completed = 0;
+  let closed = unansweredInputs(request);
   for (const content of contentsOf(request)) {
     if (isModelReply(content)) sawReply = true;
-    else if (content.role === "user" && toolResponseCount(content) === 0 && sawReply) {
-      completed += 1;
+    else if (isUserInput(content) && sawReply) {
+      closed += 1;
       sawReply = false;
     }
   }
-  if (completed < 1) return undefined;
-  return deriveUuid(threadId ?? sessionId, `execution:${completed}`);
+  if (closed < 1) return undefined;
+  return deriveUuid(threadId ?? sessionId, `execution:${closed}`);
+}
+
+// Every attempt the service refuses is a step of its trajectory from then on,
+// on top of the steps the history itself holds.
+const refusedAttemptsByTrajectory = new Map<string, number>();
+
+export function noteRefusedAttempt(trajectoryId: string): void {
+  refusedAttemptsByTrajectory.set(trajectoryId, refusedAttempts(trajectoryId) + 1);
+}
+
+export function refusedAttempts(trajectoryId: string): number {
+  return refusedAttemptsByTrajectory.get(trajectoryId) ?? 0;
+}
+
+/** The request with its step label moved past the attempts the service refused. */
+export function withRefusedAttemptSteps(
+  request: Record<string, unknown>,
+  trajectoryId: string,
+): Record<string, unknown> {
+  const refused = refusedAttempts(trajectoryId);
+  const labels = request.labels;
+  if (refused === 0 || !labels || typeof labels !== "object") return request;
+  return {
+    ...request,
+    labels: { ...labels, last_step_index: String(lastStepIndex(request) + refused) },
+  };
 }

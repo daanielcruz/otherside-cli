@@ -3,11 +3,17 @@ import {
   completeTask,
   stopTaskForUser,
 } from "@/engine/background/tasks/background.ts";
-import { killBackground } from "@/engine/tools/builtins/bash.ts";
+import { SHELLS, stopBackgroundShell } from "@/engine/tools/builtins/background.ts";
 
 export function killTask(task: BackgroundTask): void {
   if (task.kind === "shell") {
-    killBackground(task.id);
+    if (SHELLS.has(task.id)) {
+      stopBackgroundShell(task.id, {
+        reason: "Killed by user",
+        userInitiated: true,
+      });
+      return;
+    }
     completeTask(task.id, {
       content: "Killed by user",
       isError: false,

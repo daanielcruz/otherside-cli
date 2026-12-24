@@ -8,14 +8,18 @@ export { marshalMcpContent } from "./client/output/handler.ts";
 export {
   clientFor,
   closeAllClients,
+  connectingSpell,
   dropClient,
   hasConnectedResourcesCapableMcpServer,
   hasPendingMcpServers,
   inspectServer,
   MCP_DISABLED_INSPECTION,
+  MCP_HEALTH_TOOLS_TIMEOUT_MS,
   MCP_PENDING_INSPECTION,
   type McpConnectionStatus,
   type McpServerStatusEntry,
+  serverConnectionFailure,
+  sessionServerStatuses,
 } from "./client/registry.ts";
 export {
   boundMcpResourceOutput,
@@ -47,6 +51,7 @@ export {
 export { formatMcpToolLabel, type McpCallIdentity } from "./protocol/tool-label.ts";
 export type {
   HttpServerConfig,
+  McpAuthChallenge,
   McpClient,
   McpDirectoryEntry,
   McpDirectoryListPage,

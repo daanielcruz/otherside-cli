@@ -171,7 +171,7 @@ class ThemePanel implements StringViewPanel {
       rowWidth: 0,
     };
     if (!this.firstLaunch) spec.command = "/theme";
-    this.pageRows = listPanelPageSize(spec);
+    this.pageRows = listPanelPageSize(spec, width);
     return renderListPanel(spec, width);
   }
 
@@ -355,7 +355,7 @@ class ThemePanel implements StringViewPanel {
         ["Esc", "done"],
       ],
     };
-    this.pageRows = listPanelPageSize(spec);
+    this.pageRows = listPanelPageSize(spec, width);
     const lines = renderListPanel(spec, width);
     lines.push(slotStatusLine(editor), ...slotPreviewLines(editor.selected()));
     return lines;

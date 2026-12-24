@@ -1,10 +1,10 @@
-import { computeRowBudgetWindow, terminalRowBudget } from "@/kernel/std/list-window.ts";
 import { renderTextWithStyles } from "@/terminal-runtime/text/color-codes.js";
 import { hintChord, hintFor, type PanelHint } from "@/ui/chrome/panel-hints.ts";
 import {
   type FooterPanelSpec,
   footerPanelBodyBudget,
   renderFooterPanel,
+  windowedListBody,
 } from "@/ui/chrome/string-view-panel.ts";
 import {
   clip,
@@ -66,42 +66,34 @@ export function renderResumePreview(input: ResumePreviewInput, width: number): R
     body.push(renderTextWithStyles(metaHeaderFor(preview), { color: Color.muted }));
     body.push(renderTextWithStyles("No messages to preview.", { color: Color.muted }));
   } else {
-    body.push(renderTextWithStyles(metaHeaderFor(preview), { color: Color.muted }));
-    const chromeAndShellRows = terminalRows - footerPanelBodyBudget(spec, terminalRows, width);
-    const budgetRows = terminalRowBudget({
-      terminalRows,
-      reservedRows: chromeAndShellRows + body.length,
-      floorRows: PREVIEW_FLOOR,
-      capRows: PREVIEW_CAP,
-    });
+    const bodyBudget = footerPanelBodyBudget(spec, terminalRows, width);
+    if (bodyBudget > 1) {
+      body.push(renderTextWithStyles(metaHeaderFor(preview), { color: Color.muted }));
+    }
+    const budgetRows = Math.min(PREVIEW_CAP, Math.max(1, bodyBudget - body.length));
     // Clamp the scroll so the last page stays full (one row goes to the marker).
     const maxStart =
       preview.lines.length > budgetRows ? preview.lines.length - (budgetRows - 1) : 0;
     scroll = Math.min(Math.max(0, scroll), maxStart);
-    const window = computeRowBudgetWindow({
+    const windowed = windowedListBody({
+      items: preview.lines,
       cursor: scroll,
-      itemRows: preview.lines.map(() => 1),
       budgetRows,
       previousStart: scroll,
+      renderItem: (line) => {
+        const marker = line.role === "user" ? "❯ " : "  ";
+        const markerColor = line.role === "user" ? Color.panelAccent : Color.muted;
+        const textColor = line.role === "user" ? Color.text : Color.muted;
+        return [
+          renderTextWithStyles(marker, { color: markerColor }) +
+            renderTextWithStyles(clip(line.text.replace(/\s+/g, " "), LABEL_CLIP_CHARS), {
+              color: textColor,
+            }),
+        ];
+      },
     });
-    visiblePreviewRows = Math.max(1, window.to - window.from);
-    if (window.markerAbove !== undefined) {
-      body.push(renderTextWithStyles(window.markerAbove, { color: Color.muted }));
-    }
-    for (const line of preview.lines.slice(window.from, window.to)) {
-      const marker = line.role === "user" ? "❯ " : "  ";
-      const markerColor = line.role === "user" ? Color.panelAccent : Color.muted;
-      const textColor = line.role === "user" ? Color.text : Color.muted;
-      body.push(
-        renderTextWithStyles(marker, { color: markerColor }) +
-          renderTextWithStyles(clip(line.text.replace(/\s+/g, " "), LABEL_CLIP_CHARS), {
-            color: textColor,
-          }),
-      );
-    }
-    if (window.markerBelow !== undefined) {
-      body.push(renderTextWithStyles(window.markerBelow, { color: Color.muted }));
-    }
+    visiblePreviewRows = Math.max(1, windowed.to - windowed.from);
+    body.push(...windowed.lines);
   }
 
   spec.body = body;

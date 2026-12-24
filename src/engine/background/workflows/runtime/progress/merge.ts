@@ -4,6 +4,7 @@ import type {
   WorkflowProgressItem,
 } from "@/engine/background/workflows/runtime/store/types.ts";
 import type { WorkflowTaskStatus } from "@/kernel/channels/workflow-tasks.ts";
+import { tallyWorkflowProgress, workflowCountText } from "../store/progress.ts";
 
 const SYNTHETIC_PHASE_TITLE = "Agents";
 const MIDDOT = " · ";
@@ -19,6 +20,7 @@ export interface MergedPhase {
   status: "not-started" | "running" | "done" | "failed";
   agents: WorkflowAgentStatus[];
   doneCount: number;
+  skippedCount?: number;
   totalCount: number;
   tokens: number;
   durationMs: number;
@@ -108,15 +110,13 @@ function groupAgentsByPhase(input: {
 }
 
 function mergeProgressFromGroup(group: PhaseGroup): MergedPhase {
-  const doneCount = group.agents.filter((agent) => agent.state === "done").length;
-  const errorCount = group.agents.filter(
-    (agent) => agent.state === "error" && agent.stopped !== true,
-  ).length;
-  const stoppedCount = group.agents.filter(
-    (agent) => agent.state === "error" && agent.stopped === true,
-  ).length;
+  const {
+    done: doneCount,
+    failedCount: errorCount,
+    skippedCount,
+    complete,
+  } = tallyWorkflowProgress(group.agents);
   const totalCount = group.agents.length;
-  const complete = doneCount + errorCount + stoppedCount === totalCount && totalCount > 0;
   let tokens = 0;
   let earliestStart = Number.POSITIVE_INFINITY;
   let latestProgress = 0;
@@ -135,6 +135,7 @@ function mergeProgressFromGroup(group: PhaseGroup): MergedPhase {
     status: complete ? (errorCount > 0 ? "failed" : "done") : "running",
     agents: group.agents,
     doneCount,
+    ...(skippedCount > 0 ? { skippedCount } : {}),
     totalCount,
     tokens,
     durationMs,
@@ -158,7 +159,7 @@ function normalizeTitle(title: string): string {
 }
 
 function groupLookupKey(title: string): string {
-  return title.toLowerCase().trim();
+  return title;
 }
 
 function mergeDeclaredPhasesWithProgress(input: {
@@ -177,21 +178,8 @@ function mergeDeclaredPhasesWithProgress(input: {
 
   for (const phase of declared ?? []) {
     const want = groupLookupKey(phase.title);
-    let best: PhaseGroup | undefined;
-    let bestKey = "";
-    for (const [key, group] of candidates) {
-      if (claimed.has(group)) continue;
-      if (want === key || key.startsWith(want) || want.startsWith(key)) {
-        if (
-          !best ||
-          key.length < bestKey.length ||
-          (key.length === bestKey.length && key < bestKey)
-        ) {
-          best = group;
-          bestKey = key;
-        }
-      }
-    }
+    const candidate = candidates.get(want);
+    const best = candidate && !claimed.has(candidate) ? candidate : undefined;
     if (best) claimed.add(best);
     merged.push(best ? mergeProgressFromGroup(best) : mergeProgressFromDeclared(phase.title));
   }
@@ -226,16 +214,19 @@ export function buildMergedPhases(input: {
 export function tallyWorkflowAgentCounts(input: {
   phases: MergedPhase[];
   declaredAgentCount: number;
-}): { doneAgents: number; totalAgents: number } {
+}): { doneAgents: number; totalAgents: number; skippedAgents?: number } {
   const { phases, declaredAgentCount } = input;
   let doneAgents = 0;
   let totalAgents = 0;
+  let skippedAgents = 0;
   for (const phase of phases) {
+    skippedAgents += phase.skippedCount ?? 0;
     doneAgents += phase.doneCount;
     totalAgents += phase.totalCount;
   }
   return {
     doneAgents,
+    ...(skippedAgents > 0 ? { skippedAgents } : {}),
     totalAgents: Math.max(declaredAgentCount, totalAgents, doneAgents),
   };
 }
@@ -245,6 +236,7 @@ function statusSuffix(status: WorkflowTaskStatus): string {
   if (status === "killed") return `${MIDDOT}stopped`;
   if (status === "paused") return `${MIDDOT}paused`;
   if (status === "failed") return `${MIDDOT}failed`;
+  if (status === "interrupted") return `${MIDDOT}interrupted`;
   return "";
 }
 
@@ -266,11 +258,13 @@ export function renderWorkflowHeader(input: {
   name: string;
   description: string;
   status: WorkflowTaskStatus;
-  counts: { doneAgents: number; totalAgents: number };
+  counts: { doneAgents: number; totalAgents: number; skippedAgents?: number };
   elapsedMs: number;
 }): { name: string; subtext: string; stats: string } {
   const { name, description, status, counts, elapsedMs } = input;
   const suffix = statusSuffix(status);
-  const stats = `${counts.doneAgents}/${counts.totalAgents} ${pluralAgents(counts.totalAgents)}${MIDDOT}${formatCompactElapsed(elapsedMs)}${suffix}`;
+  const countsText = workflowCountText(counts.doneAgents, counts.totalAgents, counts.skippedAgents);
+  const unit = counts.skippedAgents ? "" : ` ${pluralAgents(counts.totalAgents)}`;
+  const stats = `${countsText}${unit}${MIDDOT}${formatCompactElapsed(elapsedMs)}${suffix}`;
   return { name, subtext: description, stats };
 }

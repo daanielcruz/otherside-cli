@@ -1,5 +1,6 @@
 import { currentSpawnedAgentScope } from "@/engine/agents/agent-context.ts";
 import { settleEffortForModel } from "@/engine/model/catalog.ts";
+import { decideLaunchOnFreshQuota } from "@/engine/model/facts/launch-quota.ts";
 import { resolveModelPin } from "@/engine/model/facts/model-pin.ts";
 import { ask as askPermission, FORK_ROUTE_PERMISSION_TOOL } from "@/kernel/channels/permission.ts";
 import { getRuntimeKind } from "@/kernel/std/proc/runtime-mode.ts";
@@ -46,8 +47,8 @@ export function sessionForkRoute(ctx: Pick<RequestContext, "provider" | "model">
   return { provider: ctx.provider, model: ctx.model };
 }
 
-export function multiModelForkEnabled(ctx: Pick<RequestContext, "multiModelForkEnabled">): boolean {
-  return ctx.multiModelForkEnabled === true;
+export function multiProviderEnabled(ctx: Pick<RequestContext, "multiProvider">): boolean {
+  return ctx.multiProvider === true;
 }
 
 export function sameForkRoute(
@@ -64,8 +65,8 @@ export function forkRouteCostWarning(
   return `fork will run ${formatForkRoute(requested)} while the session runs ${formatForkRoute(session)} — separate quota/cost`;
 }
 
-export function multiModelForkDisabledError(current: ForkRoute): string {
-  return `MultiModelForkDisabled: the "Multi-model fork" setting is off, so every agent runs ${formatForkRoute(current)}. Drop the provider/model pair and the agent keeps that route. Do not retry with a route: only the user can turn the setting on, in /config.`;
+export function multiProviderDisabledError(current: ForkRoute): string {
+  return `MultiProviderDisabled: the "Multi-provider" setting is off, so every agent runs ${formatForkRoute(current)}. Drop the provider/model pair and the agent keeps that route. Do not retry with a route: only the user can turn the setting on, in /config.`;
 }
 
 export function forkRouteDeniedError(requested: ForkRoute, current: ForkRoute): string {
@@ -108,14 +109,9 @@ export function forkRouteFromRoutingField(raw: unknown): ForkRouteRequestParse {
 // the request fails with that catalog error. Nothing is substituted.
 export function resolveForkRoutePin(
   requested: RequestedForkRoute,
-  ctx: Pick<RequestContext, "provider" | "orchestrationMode">,
+  ctx: RequestContext,
 ): { ok: true; route: ForkRoute } | { ok: false; error: string } {
-  const pin = resolveModelPin(
-    requested.provider,
-    requested.model,
-    ctx.provider,
-    ctx.orchestrationMode ?? "disabled",
-  );
+  const pin = resolveModelPin(requested.provider, requested.model, ctx.provider, ctx);
   if (!pin.ok) return { ok: false, error: pin.error };
   return { ok: true, route: { provider: pin.resolution.provider, model: pin.resolution.model } };
 }
@@ -175,10 +171,13 @@ export async function authorizeForkSpawnRoute(
   if (requested === undefined) return { ok: true, ctx };
   const session = sessionForkRoute(ctx);
   if (sameForkRoute(requested, session)) return { ok: true, ctx };
-  if (!multiModelForkEnabled(ctx)) {
-    return { ok: false, error: multiModelForkDisabledError(session) };
+  if (!multiProviderEnabled(ctx)) {
+    return { ok: false, error: multiProviderDisabledError(session) };
   }
-  const pinned = resolveForkRoutePin(requested, ctx);
+  const pinned = await decideLaunchOnFreshQuota(
+    () => resolveForkRoutePin(requested, ctx),
+    ctx.abortSignal,
+  );
   if (!pinned.ok) return pinned;
   if (sameForkRoute(pinned.route, session)) return { ok: true, ctx };
   const approval = await askForkRouteApproval({
@@ -198,15 +197,15 @@ export async function authorizeForkSpawnRoute(
 export function classifyForkRouteSwitch(
   requested: RequestedForkRoute | undefined,
   current: ForkRoute,
-  ctx: Pick<RequestContext, "provider" | "orchestrationMode" | "multiModelForkEnabled">,
+  ctx: RequestContext,
   subject?: string,
 ): ForkRouteSwitchDecision {
   if (requested === undefined) return { kind: "inherit" };
   if (sameForkRoute(requested, current)) {
     return { kind: "noop", warning: forkRouteNoopWarning(current, subject) };
   }
-  if (!multiModelForkEnabled(ctx)) {
-    return { kind: "rejected", error: multiModelForkDisabledError(current) };
+  if (!multiProviderEnabled(ctx)) {
+    return { kind: "rejected", error: multiProviderDisabledError(current) };
   }
   const pinned = resolveForkRoutePin(requested, ctx);
   if (!pinned.ok) return { kind: "rejected", error: pinned.error };

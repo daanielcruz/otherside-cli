@@ -1,5 +1,6 @@
 import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
+import type { SubagentResult } from "./types.ts";
 
 const REPORT_PATH_IN_BODY_RE = /`((?:\/|[A-Za-z]:[\\/])[^`\n]*[\\/]reports[\\/][^`\n]+\.md)`/;
 
@@ -20,4 +21,30 @@ export function withGuaranteedReport(body: string, output: string): string {
     }
   }
   return output.includes(reportPath) ? output : `${output}\n\nReport: ${reportPath}`;
+}
+
+/** An agent's answer as its caller reads it: with its setup warnings and the worktree it ran in. */
+export function formatAgentResultContent(result: SubagentResult): string {
+  let content = result.output;
+  for (const warning of result.setupWarnings ?? []) {
+    if (content.length > 0 && !content.endsWith("\n")) {
+      content += "\n";
+    }
+    content += `Warning: ${warning}\n`;
+  }
+  if (result.worktreePath) {
+    const statusSuffix = result.worktreeDeleted ? " removed (unchanged)" : "";
+    const trailer = `worktree: ${result.worktreePath} (branch ${result.worktreeBranch})${statusSuffix}`;
+    if (result.worktreeWarning) {
+      if (content.length > 0 && !content.endsWith("\n")) {
+        content += "\n";
+      }
+      content += `Warning: ${result.worktreeWarning}\n`;
+    }
+    if (content.length > 0 && !content.endsWith("\n")) {
+      content += "\n";
+    }
+    content += trailer;
+  }
+  return content;
 }

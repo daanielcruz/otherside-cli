@@ -7,15 +7,17 @@ interface HarnessBaseline {
 
 const PROVIDER_BASELINE: Record<ProviderId, HarnessBaseline> = {
   anthropic: { systemTokens: 4_500, toolDefTokens: 8_500 },
-  "anthropic-cloud": { systemTokens: 4_500, toolDefTokens: 8_500 },
   antigravity: { systemTokens: 4_500, toolDefTokens: 7_500 },
   codex: { systemTokens: 11_500, toolDefTokens: 4_500 },
   xai: { systemTokens: 4_500, toolDefTokens: 8_500 },
   kimi: { systemTokens: 4_500, toolDefTokens: 8_500 },
   minimax: { systemTokens: 4_500, toolDefTokens: 8_500 },
-  glm: { systemTokens: 4_500, toolDefTokens: 8_500 },
+  zai: { systemTokens: 4_500, toolDefTokens: 8_500 },
   deepseek: { systemTokens: 4_500, toolDefTokens: 8_500 },
   openai: { systemTokens: 1_500, toolDefTokens: 3_500 },
+  "aws-bedrock": { systemTokens: 500, toolDefTokens: 1_000 },
+  "google-cloud": { systemTokens: 500, toolDefTokens: 1_000 },
+  "opencode-go": { systemTokens: 1_500, toolDefTokens: 3_500 },
 };
 
 const MODEL_OVERRIDES: Record<string, Partial<HarnessBaseline>> = {

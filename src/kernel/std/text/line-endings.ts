@@ -1,5 +1,3 @@
-import { isWindows } from "../proc/platform.ts";
-
 export type LineEndingType = "CRLF" | "LF";
 
 export function detectLineEndings(content: string): LineEndingType {
@@ -18,8 +16,4 @@ export function applyLineEndings(content: string, endings: LineEndingType): stri
   const normalized = content.replaceAll("\r\n", "\n").replaceAll("\r", "\n");
   if (endings === "LF") return normalized;
   return normalized.split("\n").join("\r\n");
-}
-
-export function defaultLineEndings(): LineEndingType {
-  return isWindows() ? "CRLF" : "LF";
 }

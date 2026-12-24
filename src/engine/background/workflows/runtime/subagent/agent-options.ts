@@ -1,7 +1,5 @@
 import { cloneWorkflowBoundaryValue } from "@/engine/background/workflows/runtime/sandbox/clone.ts";
-import { TIER_NAMES } from "@/engine/model/tier/names.ts";
 import { EFFORT_LEVEL_VALUES, type EffortLevel } from "@/kernel/std/types/effort.ts";
-import type { OrchestrationMode } from "@/kernel/std/types/orchestration-mode.ts";
 import { trimmedStringOrUndefined } from "@/kernel/std/value-guards.ts";
 
 export interface ParsedAgentInput {
@@ -9,7 +7,6 @@ export interface ParsedAgentInput {
   description?: string;
   prompt: string | null;
   runInBackground: boolean;
-  tier?: string;
   name?: string;
   isolation?: "worktree";
 }
@@ -18,29 +15,29 @@ export interface WorkflowAgentOptions {
   label?: string;
   phase?: string;
   schema?: unknown;
+  throwOnError?: boolean;
   model?: string;
   effort?: EffortLevel;
   provider?: string;
-  tier?: string;
-  diversify?: boolean;
   agentType?: string;
   isolation?: "worktree";
+  key?: string;
+  routeIdentity?: boolean;
 }
 
 interface WorkflowAgentOptionDescriptor {
   name: keyof WorkflowAgentOptions;
   /** TypeScript value rendered in the agent() signature shown to the model. */
   signatureType: string;
-  /** Modes in which this option is exposed in the agent() signature. */
-  modes?: readonly OrchestrationMode[];
-  /** Participates in the workflow-resume agent cache key. */
+  /** Shown in the agent() signature only while Multi-provider is on. */
+  multiProviderOnly?: true;
+  /** Participates in the v5 compatibility digest. */
   cacheKeyParticipating?: boolean;
+  semanticIdentity?: boolean;
   parse: (raw: Record<string, unknown>, out: WorkflowAgentOptions) => void;
 }
 
-const TIER_SIGNATURE_TYPE = TIER_NAMES.map((tier) => `'${tier}'`).join(" | ");
-
-type WorkflowStringOptionName = "label" | "phase" | "model" | "provider" | "tier" | "agentType";
+type WorkflowStringOptionName = "label" | "phase" | "model" | "provider" | "agentType" | "key";
 
 function readNonEmptyString(
   name: WorkflowStringOptionName,
@@ -58,18 +55,34 @@ function readNonEmptyString(
 export const WORKFLOW_AGENT_OPTIONS: readonly WorkflowAgentOptionDescriptor[] = [
   { name: "label", signatureType: "string", parse: readNonEmptyString("label") },
   { name: "phase", signatureType: "string", parse: readNonEmptyString("phase") },
+  { name: "key", signatureType: "string", parse: readNonEmptyString("key") },
+  {
+    name: "routeIdentity",
+    signatureType: "boolean",
+    parse: (raw, out) => {
+      if (typeof raw.routeIdentity === "boolean") out.routeIdentity = raw.routeIdentity;
+    },
+  },
   {
     name: "schema",
     signatureType: "object",
     cacheKeyParticipating: true,
+    semanticIdentity: true,
     parse: (raw, out) => {
       if (raw.schema !== undefined) out.schema = cloneWorkflowBoundaryValue(raw.schema);
     },
   },
   {
+    name: "throwOnError",
+    signatureType: "boolean",
+    cacheKeyParticipating: true,
+    parse: (raw, out) => {
+      if (typeof raw.throwOnError === "boolean") out.throwOnError = raw.throwOnError;
+    },
+  },
+  {
     name: "model",
     signatureType: "string",
-    modes: ["disabled", "default"],
     cacheKeyParticipating: true,
     parse: readNonEmptyString("model"),
   },
@@ -86,30 +99,15 @@ export const WORKFLOW_AGENT_OPTIONS: readonly WorkflowAgentOptionDescriptor[] = 
   {
     name: "provider",
     signatureType: "string",
-    modes: ["default"],
+    multiProviderOnly: true,
     cacheKeyParticipating: true,
     parse: readNonEmptyString("provider"),
-  },
-  {
-    name: "tier",
-    signatureType: TIER_SIGNATURE_TYPE,
-    modes: ["feudalism"],
-    cacheKeyParticipating: true,
-    parse: readNonEmptyString("tier"),
-  },
-  {
-    name: "diversify",
-    signatureType: "boolean",
-    modes: ["feudalism"],
-    cacheKeyParticipating: true,
-    parse: (raw, out) => {
-      if (typeof raw.diversify === "boolean") out.diversify = raw.diversify;
-    },
   },
   {
     name: "isolation",
     signatureType: "'worktree'",
     cacheKeyParticipating: true,
+    semanticIdentity: true,
     parse: (raw, out) => {
       if (raw.isolation === "worktree") out.isolation = "worktree";
     },
@@ -118,6 +116,7 @@ export const WORKFLOW_AGENT_OPTIONS: readonly WorkflowAgentOptionDescriptor[] = 
     name: "agentType",
     signatureType: "string",
     cacheKeyParticipating: true,
+    semanticIdentity: true,
     parse: readNonEmptyString("agentType"),
   },
 ];
@@ -127,11 +126,13 @@ export const WORKFLOW_AGENT_CACHE_KEYS: readonly (keyof WorkflowAgentOptions)[] 
     (option) => option.name,
   );
 
-export function renderWorkflowAgentSignature(
-  orchestrationMode: OrchestrationMode = "disabled",
-): string {
+export const WORKFLOW_AGENT_IDENTITY_KEYS = WORKFLOW_AGENT_OPTIONS.filter(
+  (option) => option.semanticIdentity,
+).map((option) => option.name);
+
+export function renderWorkflowAgentSignature(multiProvider = false): string {
   const fields = WORKFLOW_AGENT_OPTIONS.filter(
-    (option) => option.modes === undefined || option.modes.includes(orchestrationMode),
+    (option) => multiProvider || option.multiProviderOnly !== true,
   )
     .map((option) => `${option.name}?: ${option.signatureType}`)
     .join(", ");

@@ -1,12 +1,19 @@
 import { Ajv } from "ajv";
 
-export const STRUCTURED_OUTPUT_TOOL_NAME = "StructuredOutput";
+import StructuredOutputSchema from "@/harness/tools/StructuredOutput/tool.json" with {
+  type: "json",
+};
 
-export const STRUCTURED_OUTPUT_TOOL_DESCRIPTION =
-  "Return structured output in the requested format";
+export const STRUCTURED_OUTPUT_TOOL_NAME = StructuredOutputSchema.name;
 
-export const STRUCTURED_OUTPUT_FORCING_INSTRUCTION =
-  "Use this tool to return your final response in the requested structured format. You MUST call this tool exactly once at the end of your response to provide the structured output.";
+/** What the declared tool says it does — the same words wherever it is declared. */
+export const STRUCTURED_OUTPUT_TOOL_DESCRIPTION = StructuredOutputSchema.description;
+
+/**
+ * Sent as a message of its own, so it names the tool: a bare "this tool" there has
+ * nothing to point at, and a model left guessing searches for a tool to return with.
+ */
+export const STRUCTURED_OUTPUT_FORCING_INSTRUCTION = `Return your final response by calling the ${STRUCTURED_OUTPUT_TOOL_NAME} tool, which is already declared for this request. Call it exactly once, at the end of your response; its input is your answer, in the requested structured format.`;
 
 export const STRUCTURED_OUTPUT_SUCCESS = "Structured output provided successfully";
 

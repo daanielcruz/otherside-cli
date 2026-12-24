@@ -3,26 +3,32 @@ import {
   STRUCTURED_OUTPUT_FORCING_INSTRUCTION,
   STRUCTURED_OUTPUT_TOOL_NAME,
 } from "@/engine/background/subagents/structured-output.ts";
-import {
-  list as listBackgroundTasks,
-  subscribe as subscribeBackgroundTasks,
-} from "@/engine/background/tasks/background.ts";
-import {
-  listWorkflowTasks,
-  subscribeWorkflowTasks,
-} from "@/engine/background/workflows/runtime/store/store.ts";
 import { listOutputStyles } from "@/engine/output-styles/loader.ts";
 import { emitQueue } from "@/engine/queue/emit.ts";
 import type { Agent } from "@/engine/queue/index.ts";
+import {
+  hasBlockingSessionTask,
+  waitForSessionTaskChange,
+} from "@/engine/queue/runtime/background-completion.ts";
 import { takeHeadlessDenials } from "@/engine/queue/runtime/headless-denials.ts";
 import type { TurnObserver } from "@/engine/queue/turn/observer.ts";
 import { runSessionTurn } from "@/engine/queue/turn/run-session.ts";
+import { CONVERSATION_ENDED_MESSAGE } from "@/engine/session/conversation-end.ts";
+import { markLastClient } from "@/engine/session/last-client.ts";
 import { costFor } from "@/engine/session/usage/pricing.ts";
 import { DEFAULT_OUTPUT_STYLE } from "@/harness/routines/output-styles/built-in.ts";
 import { resolveConfig } from "@/kernel/config/resolver.ts";
 import { getMcpServerStatuses } from "@/kernel/mcp/runtime/manager.ts";
 import { uuidv4 } from "@/kernel/std/id.ts";
-import { permissionModeToWire } from "@/modes/args.ts";
+import {
+  type AssistantTextRun,
+  appendAssistantTextRun,
+  applyAssistantTextPhase,
+  assistantTextBlocksFromRuns,
+  type ContentBlock,
+  persistedTextRuns,
+} from "@/kernel/std/types/message.ts";
+import { permissionModeToWire } from "@/kernel/std/types/permission-mode.ts";
 import {
   applyPrintSessionFlags,
   installSystemPromptProvider,
@@ -30,7 +36,14 @@ import {
   printProviderId,
   readJsonSchemaEnv,
 } from "./flags.ts";
-import { isProviderEvent, sdkToolName, shouldEmitProviderEvents } from "./sdk-compat.ts";
+import { openPrintPrompt } from "./goal-prompt.ts";
+import { screenPrintPrompt } from "./prompt-hooks.ts";
+import {
+  isProviderEvent,
+  printedProviderEvent,
+  sdkToolName,
+  shouldEmitProviderEvents,
+} from "./sdk-compat.ts";
 import { installPrintSessionResources } from "./session-resources.ts";
 import {
   acceptStructuredOutput,
@@ -60,45 +73,7 @@ function shouldRetryWithFallback(error: string | null, fallbackModel: string | u
   );
 }
 
-function hasBlockingPrintTask(): boolean {
-  if (
-    listBackgroundTasks().some(
-      (task) =>
-        task.ownerId === undefined &&
-        task.kind === "agent" &&
-        task.isBackgrounded &&
-        task.status === "running",
-    )
-  ) {
-    return true;
-  }
-  return listWorkflowTasks().some(
-    (task) => task.ownerId === undefined && task.status === "running",
-  );
-}
-
-function waitForPrintTaskChange(): Promise<void> {
-  if (emitQueue.hasPendingAutoTurn() || !hasBlockingPrintTask()) return Promise.resolve();
-  return new Promise<void>((resolve) => {
-    let settled = false;
-    let unsubscribeBackground = (): void => {};
-    let unsubscribeWorkflow = (): void => {};
-    let unsubscribeQueue = (): void => {};
-    const check = (): void => {
-      if (settled) return;
-      if (!emitQueue.hasPendingAutoTurn() && hasBlockingPrintTask()) return;
-      settled = true;
-      unsubscribeBackground();
-      unsubscribeWorkflow();
-      unsubscribeQueue();
-      resolve();
-    };
-    unsubscribeBackground = subscribeBackgroundTasks(check);
-    unsubscribeWorkflow = subscribeWorkflowTasks(check);
-    unsubscribeQueue = emitQueue.subscribe(check);
-    check();
-  });
-}
+export { hasBlockingSessionTask as hasBlockingPrintTask } from "@/engine/queue/runtime/background-completion.ts";
 
 export async function runPrintMode(
   agent: Agent,
@@ -208,10 +183,12 @@ export async function runPrintMode(
   let cacheReadSum = 0;
   let cacheCreationSum = 0;
   let httpTurns = 0;
+  let completedTurns = 0;
   let hitMaxTurns = false;
   let hitBudget = false;
   let hitStructuredOutputRetries = false;
   let lastError: string | null = null;
+  let blockedReason: string | null = null;
   let stopReason = "stop";
   let durationApiMs = 0;
 
@@ -224,6 +201,7 @@ export async function runPrintMode(
   let pendingThinkingText = "";
   let pendingThinkingSignature = "";
   let pendingTextChunk = "";
+  let pendingTextRuns: AssistantTextRun[] = [];
   let pendingToolResults: Array<Record<string, unknown>> = [];
 
   const flushPendingThinking = (): void => {
@@ -239,8 +217,14 @@ export async function runPrintMode(
   };
   const flushPendingText = (): void => {
     if (pendingTextChunk.length === 0) return;
-    turnContent.push({ type: "text", text: pendingTextChunk });
+    for (const block of assistantTextBlocksFromRuns(
+      persistedTextRuns(pendingTextRuns),
+      pendingTextChunk,
+    )) {
+      turnContent.push(block);
+    }
     pendingTextChunk = "";
+    pendingTextRuns = [];
   };
   const commitTurnUsage = (): void => {
     if (turnInput !== null) inputTokensSum += turnInput;
@@ -284,13 +268,19 @@ export async function runPrintMode(
       if (!emitProviderEvents || !isProviderEvent(event)) return;
       emit({
         type: "stream_event",
-        event,
+        event: printedProviderEvent(event),
         parent_tool_use_id: null,
         session_id: sessionId,
         uuid: uuidv4(),
       });
     },
     turn_start: () => {
+      // A final reply at the cap succeeds; only a requested continuation exceeds it.
+      if (runtime.maxTurns !== null && completedTurns >= runtime.maxTurns) {
+        hitMaxTurns = true;
+        agent.cancel();
+        return;
+      }
       flushUserToolResults();
       turnContent = [];
       turnApiStartMs = Date.now();
@@ -303,13 +293,18 @@ export async function runPrintMode(
       turnText = "";
       turnContent = [];
       pendingTextChunk = "";
+      pendingTextRuns = [];
       pendingThinkingText = "";
       pendingThinkingSignature = "";
     },
     text_delta: (event) => {
       flushPendingThinking();
       pendingTextChunk += event.text;
+      appendAssistantTextRun(pendingTextRuns, event);
       turnText += event.text;
+    },
+    text_phase: (event) => {
+      applyAssistantTextPhase(pendingTextRuns, event.itemId, event.phase);
     },
     thinking_delta: (event) => {
       flushPendingText();
@@ -347,9 +342,14 @@ export async function runPrintMode(
       lastAssistantText = turnText;
       turnText = "";
       durationApiMs += Date.now() - turnApiStartMs;
-      // --max-turns: once N assistant turns complete, stop the agent before the
-      // next one starts (enforced print-side; the loop returns on cancel).
-      if (runtime.maxTurns !== null && httpTurns >= runtime.maxTurns) {
+      // Output-limit recovery continues the same logical turn under the engine's own cap.
+      if (event.stop_reason !== "length") completedTurns += 1;
+      // A tool continuation at the cap must stop before local dispatch can run.
+      if (
+        runtime.maxTurns !== null &&
+        completedTurns >= runtime.maxTurns &&
+        (event.stop_reason === "tool_calls" || event.stop_reason === "tool_use")
+      ) {
         hitMaxTurns = true;
         agent.cancel();
       }
@@ -402,8 +402,19 @@ export async function runPrintMode(
         ...(event.isError ? { is_error: true } : {}),
       });
     },
+    tool_dispatch_skipped: (event) => {
+      pendingToolResults.push({
+        tool_use_id: event.id,
+        type: "tool_result",
+        content: event.content,
+        is_error: true,
+      });
+    },
     turn_end: () => {
       flushUserToolResults();
+    },
+    turn_notice: (event) => {
+      if (event.text === CONVERSATION_ENDED_MESSAGE) lastError = event.text;
     },
     error: (event) => {
       lastError = event.error;
@@ -421,69 +432,88 @@ export async function runPrintMode(
       !hitMaxTurns &&
       !hitBudget &&
       lastError === null &&
-      (hasBlockingPrintTask() || emitQueue.hasPendingAutoTurn())
+      (hasBlockingSessionTask() || emitQueue.hasPendingAutoTurn())
     ) {
       if (!emitQueue.hasPendingAutoTurn()) {
-        await waitForPrintTaskChange();
+        await waitForSessionTaskChange();
         continue;
       }
       await runSessionTurn(agent.runTurn(""), observer);
     }
   };
 
+  const runPromptTurns = async (input: ContentBlock[]): Promise<void> => {
+    if (structuredState !== null)
+      agent.pushInjectionInMemoryOnly?.(STRUCTURED_OUTPUT_FORCING_INSTRUCTION);
+    await runSessionTurn(agent.runTurn(input), observer);
+    await continueForAsyncTasks();
+    const maxStructuredRetries = maxStructuredOutputRetries();
+    while (
+      structuredState !== null &&
+      !structuredState.consumed &&
+      !hitMaxTurns &&
+      !hitBudget &&
+      lastError === null &&
+      structuredState.retries < maxStructuredRetries
+    ) {
+      structuredState.retries += 1;
+      if (agent.pushInjectionInMemoryOnly) {
+        agent.pushInjectionInMemoryOnly(STRUCTURED_OUTPUT_NUDGE_MESSAGE);
+        await runSessionTurn(agent.runTurn(""), observer);
+      } else {
+        await runSessionTurn(agent.runTurn(STRUCTURED_OUTPUT_NUDGE_MESSAGE), observer);
+      }
+      await continueForAsyncTasks();
+    }
+    if (
+      structuredState !== null &&
+      !structuredState.consumed &&
+      !hitMaxTurns &&
+      !hitBudget &&
+      lastError === null
+    ) {
+      hitStructuredOutputRetries = true;
+      lastError = structuredRetryMessage(structuredState, maxStructuredRetries);
+    }
+    if (fallbackRoute && shouldRetryWithFallback(lastError, fallbackRoute.model)) {
+      trace(`retrying with fallback model: ${fallbackRoute.provider}/${fallbackRoute.model}`);
+      lastError = null;
+      lastAssistantText = "";
+      turnText = "";
+      turnContent = [];
+      pendingTextChunk = "";
+      pendingTextRuns = [];
+      pendingThinkingText = "";
+      pendingThinkingSignature = "";
+      turnInput = null;
+      turnOutput = null;
+      turnCacheRead = null;
+      turnCacheCreation = null;
+      agent.cancelled = false;
+      agent.deps.broker.dispatch({ kind: "set_route", route: fallbackRoute });
+      await runSessionTurn(agent.runTurn(input), observer);
+      await continueForAsyncTasks();
+    }
+  };
+
+  // A command's directive is already in the conversation; only a typed prompt is screened.
+  const sendPrompt = async (input: string): Promise<void> => {
+    if (input.length === 0) return runPromptTurns([]);
+    const screened = await screenPrintPrompt(agent.deps.config, input);
+    if (screened.blocked) {
+      blockedReason = screened.reason;
+      return;
+    }
+    markLastClient(agent.deps.session);
+    await runPromptTurns(screened.input);
+  };
+
   trace("opening agent.runTurn");
   try {
     try {
-      if (structuredState !== null)
-        agent.pushInjectionInMemoryOnly?.(STRUCTURED_OUTPUT_FORCING_INSTRUCTION);
-      await runSessionTurn(agent.runTurn(prompt), observer);
-      await continueForAsyncTasks();
-      const maxStructuredRetries = maxStructuredOutputRetries();
-      while (
-        structuredState !== null &&
-        !structuredState.consumed &&
-        !hitMaxTurns &&
-        !hitBudget &&
-        lastError === null &&
-        structuredState.retries < maxStructuredRetries
-      ) {
-        structuredState.retries += 1;
-        if (agent.pushInjectionInMemoryOnly) {
-          agent.pushInjectionInMemoryOnly(STRUCTURED_OUTPUT_NUDGE_MESSAGE);
-          await runSessionTurn(agent.runTurn(""), observer);
-        } else {
-          await runSessionTurn(agent.runTurn(STRUCTURED_OUTPUT_NUDGE_MESSAGE), observer);
-        }
-        await continueForAsyncTasks();
-      }
-      if (
-        structuredState !== null &&
-        !structuredState.consumed &&
-        !hitMaxTurns &&
-        !hitBudget &&
-        lastError === null
-      ) {
-        hitStructuredOutputRetries = true;
-        lastError = structuredRetryMessage(structuredState, maxStructuredRetries);
-      }
-      if (fallbackRoute && shouldRetryWithFallback(lastError, fallbackRoute.model)) {
-        trace(`retrying with fallback model: ${fallbackRoute.provider}/${fallbackRoute.model}`);
-        lastError = null;
-        lastAssistantText = "";
-        turnText = "";
-        turnContent = [];
-        pendingTextChunk = "";
-        pendingThinkingText = "";
-        pendingThinkingSignature = "";
-        turnInput = null;
-        turnOutput = null;
-        turnCacheRead = null;
-        turnCacheCreation = null;
-        agent.cancelled = false;
-        agent.deps.broker.dispatch({ kind: "set_route", route: fallbackRoute });
-        await runSessionTurn(agent.runTurn(prompt), observer);
-        await continueForAsyncTasks();
-      }
+      const opening = await openPrintPrompt(agent, prompt);
+      if (opening.kind === "reply") lastAssistantText = opening.text;
+      else await sendPrompt(opening.input);
       flushUserToolResults();
       commitTurnUsage();
     } catch (err) {
@@ -503,14 +533,20 @@ export async function runPrintMode(
 
   const maxTurnsMessage = hitMaxTurns ? `Reached max turns (${runtime.maxTurns})` : null;
   const budgetMessage = hitBudget ? `Exceeded USD budget (${maxBudgetUsd})` : null;
-  const runError = maxTurnsMessage ?? budgetMessage ?? lastError;
+  const runError = maxTurnsMessage ?? budgetMessage ?? lastError ?? blockedReason;
   const isError = runError !== null;
-  const subtype = runSubtype({ hitMaxTurns, hitBudget, hitStructuredOutputRetries, lastError });
+  const ended = { hitMaxTurns, hitBudget, hitStructuredOutputRetries, lastError, blockedReason };
+  const subtype = runSubtype(ended);
 
   if (outputFormat === "text") {
     // Final-only: the buffered last-turn result is printed once after the run
     // (no live deltas). On failure, the fixed subtype string, with the concrete
     // reason on stderr for diagnostics.
+    if (blockedReason !== null) return 1;
+    if (lastError === CONVERSATION_ENDED_MESSAGE) {
+      process.stdout.write(`${CONVERSATION_ENDED_MESSAGE}\n`);
+      return 1;
+    }
     if (hitMaxTurns) {
       process.stdout.write(`Error: Reached max turns (${runtime.maxTurns})`);
       return 1;
@@ -567,13 +603,7 @@ export async function runPrintMode(
       },
     },
     permission_denials: takeHeadlessDenials(sessionId),
-    terminal_reason: hitMaxTurns
-      ? "max_turns"
-      : hitBudget
-        ? "max_budget_usd"
-        : isError
-          ? "error"
-          : "completed",
+    terminal_reason: terminalReason(ended),
     fast_mode_state: "off",
     uuid: uuidv4(),
     ...(structuredState?.consumed ? { structured_output: structuredState.value } : {}),
@@ -591,20 +621,33 @@ export async function runPrintMode(
   return isError ? 1 : 0;
 }
 
+interface RunEnding {
+  hitMaxTurns: boolean;
+  hitBudget: boolean;
+  hitStructuredOutputRetries: boolean;
+  lastError: string | null;
+  /** The reason a UserPromptSubmit hook gave for blocking the prompt; nothing ran after it. */
+  blockedReason: string | null;
+}
+
 /**
  * What the run is called when it ended. The order is the answer: a run that hit
  * its turn limit also has a last error, and the limit is the reason worth
  * reporting.
  */
-function runSubtype(ended: {
-  hitMaxTurns: boolean;
-  hitBudget: boolean;
-  hitStructuredOutputRetries: boolean;
-  lastError: string | null;
-}): string {
+function runSubtype(ended: RunEnding): string {
   if (ended.hitMaxTurns) return "error_max_turns";
   if (ended.hitBudget) return "error_max_budget_usd";
   if (ended.hitStructuredOutputRetries) return "error_max_structured_output_retries";
-  if (ended.lastError !== null) return "error_during_execution";
+  if (ended.lastError !== null || ended.blockedReason !== null) return "error_during_execution";
   return "success";
+}
+
+/** Why the run stopped, which tells a blocked prompt apart from a failure of the same subtype. */
+function terminalReason(ended: RunEnding): string {
+  if (ended.hitMaxTurns) return "max_turns";
+  if (ended.hitBudget) return "max_budget_usd";
+  if (ended.blockedReason !== null) return "hook_stopped";
+  if (ended.lastError !== null) return "error";
+  return "completed";
 }

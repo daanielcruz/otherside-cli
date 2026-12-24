@@ -1,9 +1,6 @@
 import { recordCodexRawReplayDiagnostic } from "@/devtools/codex-raw-stream.ts";
-import {
-  dispatchFork,
-  dispatchSubagent,
-  type SubagentResult,
-} from "@/engine/background/subagents/dispatcher.ts";
+import { dispatchFork, dispatchSubagent } from "@/engine/background/subagents/dispatcher.ts";
+import { formatAgentResultContent } from "@/engine/background/subagents/fork/report.ts";
 import { forkRouteFromSpawnInput } from "@/engine/background/subagents/fork/route-override.ts";
 import {
   isRootAgentRun,
@@ -16,40 +13,12 @@ import { isAgentAutoBackgroundEnabled } from "@/kernel/config/agent-auto-backgro
 import type { ToolCall, ToolResult } from "@/kernel/std/types/message.ts";
 import type { RequestContext } from "@/kernel/std/types/request.ts";
 
-const FORK_TIER_REJECTION =
-  "InputValidationError: `tier` is not allowed with a fork. A fork inherits the parent route, or pins an explicit `provider` + `model` pair — drop the override, or name a non-fork `subagent_type`.";
-
 function stripUnsupportedAgentCwd(input: unknown): unknown {
   if (input === null || typeof input !== "object" || Array.isArray(input) || !("cwd" in input)) {
     return input;
   }
   const { cwd: _cwd, ...rest } = input as Record<string, unknown>;
   return rest;
-}
-
-function formatAgentResultContent(result: SubagentResult): string {
-  let content = result.output;
-  for (const warning of result.setupWarnings ?? []) {
-    if (content.length > 0 && !content.endsWith("\n")) {
-      content += "\n";
-    }
-    content += `Warning: ${warning}\n`;
-  }
-  if (result.worktreePath) {
-    const statusSuffix = result.worktreeDeleted ? " removed (unchanged)" : "";
-    const trailer = `worktree: ${result.worktreePath} (branch ${result.worktreeBranch})${statusSuffix}`;
-    if (result.worktreeWarning) {
-      if (content.length > 0 && !content.endsWith("\n")) {
-        content += "\n";
-      }
-      content += `Warning: ${result.worktreeWarning}\n`;
-    }
-    if (content.length > 0 && !content.endsWith("\n")) {
-      content += "\n";
-    }
-    content += trailer;
-  }
-  return content;
 }
 
 export const Agent: ToolHandler = {
@@ -72,7 +41,6 @@ export const Agent: ToolHandler = {
       description,
       prompt,
       runInBackground,
-      tier,
       model,
       provider,
       effort,
@@ -89,20 +57,14 @@ export const Agent: ToolHandler = {
     if (!prompt) {
       return { tool_use_id: call.id, content: "missing `prompt`", is_error: true };
     }
-    const orchestrationMode = ctx.orchestrationMode ?? "disabled";
     const isFork = subagentType !== null && subagentType.toLowerCase() === "fork";
-    const orchestrationError =
-      orchestrationMode === "disabled" && (provider !== undefined || tier !== undefined)
-        ? "InputValidationError: `provider` and `tier` are unavailable when orchestration is disabled. Use `model` with the active provider."
-        : orchestrationMode === "default" && tier !== undefined
-          ? "InputValidationError: `tier` is unavailable in Default mode. Use concrete `provider` + `model` pins or omit overrides."
-          : orchestrationMode === "feudalism" &&
-              !isFork &&
-              (provider !== undefined || model !== undefined)
-            ? "InputValidationError: concrete `provider`/`model` pins are unavailable in feudalism mode. Use `tier` routing instead."
-            : undefined;
-    if (orchestrationError !== undefined) {
-      return { tool_use_id: call.id, content: orchestrationError, is_error: true };
+    if (ctx.multiProvider !== true && provider !== undefined) {
+      return {
+        tool_use_id: call.id,
+        content:
+          "InputValidationError: `provider` is unavailable when orchestration is disabled. Use `model` with the active provider.",
+        is_error: true,
+      };
     }
     // "remote" is accepted on the wire; this build has no cloud
     // runner, so it resolves to local worktree isolation.
@@ -114,9 +76,6 @@ export const Agent: ToolHandler = {
     if (isFork) {
       if (!isRootAgentRun(ctx)) {
         return { tool_use_id: call.id, content: nestedForkUnavailableMessage, is_error: true };
-      }
-      if (tier) {
-        return { tool_use_id: call.id, content: FORK_TIER_REJECTION, is_error: true };
       }
       // A fork route is a {provider, model} pair or nothing at all; the spawn
       // path owns the setting gate, the approval prompt, and the literal pin.
@@ -147,7 +106,6 @@ export const Agent: ToolHandler = {
       event: "agent_dispatch_start",
       toolCallId: call.id,
       subagentType: subagentType ?? "general-purpose",
-      tier,
       model,
       provider,
       sessionId: ctx.sessionId,
@@ -160,7 +118,6 @@ export const Agent: ToolHandler = {
         runInBackground: effectiveBackground,
         parentToolCallId: call.id,
         ...(forkId !== undefined ? { forkId } : {}),
-        ...(tier !== undefined ? { tierOverride: tier } : {}),
         ...(model !== undefined ? { modelOverride: model } : {}),
         ...(provider !== undefined ? { providerOverride: provider } : {}),
         ...(effort !== undefined ? { effortOverride: effort } : {}),

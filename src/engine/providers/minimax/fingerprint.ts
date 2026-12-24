@@ -9,6 +9,11 @@ export const API_MESSAGES_URL = providerEndpoint(
   "messages",
   "https://api.minimax.io/anthropic/v1/messages",
 );
+export const API_SEARCH_URL = providerEndpoint(
+  "minimax",
+  "search",
+  "https://api.minimax.io/v1/coding_plan/search",
+);
 export const CONSOLE_URL =
   "https://platform.minimax.io/user-center/basic-information/interface-key";
 

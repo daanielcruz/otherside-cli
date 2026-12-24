@@ -71,6 +71,8 @@ import { accountFingerprint } from "@/engine/providers/_shared/account-identity.
 import { buildCompatMessages } from "@/engine/providers/_shared/anthropic-compat-wire.ts";
 import { registerAllProviders } from "@/engine/providers/bootstrap.ts";
 import { translateRequestKimi, translateResponseKimi } from "@/engine/providers/kimi/translate.ts";
+import { sanitizeMessages } from "@/engine/translator/sanitize.ts";
+import { promptSubmitContextBlock } from "@/harness/reminders/prompt-submit-context.ts";
 import type { ProviderEvent } from "@/kernel/std/types/events.ts";
 import type { Message } from "@/kernel/std/types/message.ts";
 import type { RequestContext } from "@/kernel/std/types/request.ts";
@@ -101,7 +103,7 @@ beforeAll(() => {
   writeFileFn(
     join(scratchDir, "credentials.json"),
     JSON.stringify({
-      glm: { zcodeJwtToken: "key-A", user: { user_id: "user-A" } },
+      zai: { zcodeJwtToken: "key-A", user: { user_id: "user-A" } },
       kimi: { apiKey: "key-K" },
     }),
   );
@@ -122,7 +124,7 @@ function assistantWith(overrides: Partial<Message>): Message[] {
     { role: "user", content: [{ type: "text", text: "hi" }] },
     {
       role: "assistant",
-      producedBy: "glm",
+      producedBy: "zai",
       content: [
         { type: "thinking", text: "t", signature: "sig-bytes" },
         { type: "text", text: "ok" },
@@ -133,14 +135,42 @@ function assistantWith(overrides: Partial<Message>): Message[] {
 }
 
 function signedThinkingCount(messages: Message[]): number {
-  return buildCompatMessages(messages, "glm")
+  return buildCompatMessages(messages, { provider: "zai" })
     .out.flatMap((m) => m.content)
     .filter((b) => b.type === "thinking" && !!b.signature).length;
 }
 
+describe("compat-wire prompt hook context", () => {
+  it("keeps Z.AI hook context after its screened prompt, not in the system preamble", () => {
+    const messages = sanitizeMessages([
+      { role: "system", content: [{ type: "text", text: "system preamble" }] },
+      {
+        role: "user",
+        content: [
+          { type: "text", text: "screened prompt" },
+          promptSubmitContextBlock(["hook context"]),
+        ],
+      },
+    ]);
+    expect(buildCompatMessages(messages, { provider: "zai" })).toEqual({
+      system: [{ type: "text", text: "system preamble" }],
+      out: [
+        { role: "user", content: [{ type: "text", text: "screened prompt" }] },
+        {
+          role: "system",
+          content: [
+            { type: "text", text: "UserPromptSubmit hook additional context: hook context" },
+          ],
+        },
+      ],
+    });
+    expect(buildCompatMessages(messages, { provider: "kimi" }).out).toHaveLength(1);
+  });
+});
+
 describe("compat-wire signed thinking replay gate", () => {
   it("keeps signed thinking from the same provider+account", () => {
-    const account = accountFingerprint("glm");
+    const account = accountFingerprint("zai");
     expect(account.length).toBeGreaterThan(0);
     expect(signedThinkingCount(assistantWith({ producedAccount: account }))).toBe(1);
   });
@@ -154,7 +184,7 @@ describe("compat-wire signed thinking replay gate", () => {
   });
 
   it("drops signed thinking from another provider", () => {
-    const account = accountFingerprint("glm");
+    const account = accountFingerprint("zai");
     expect(
       signedThinkingCount(assistantWith({ producedBy: "anthropic", producedAccount: account })),
     ).toBe(0);
@@ -168,7 +198,7 @@ describe("compat-wire signed thinking replay gate", () => {
         { type: "thinking", text: "t" },
         { type: "text", text: "ok" },
       ];
-    const out = buildCompatMessages(messages, "glm").out.flatMap((m) => m.content);
+    const out = buildCompatMessages(messages, { provider: "zai" }).out.flatMap((m) => m.content);
     expect(out.filter((b) => b.type === "thinking").length).toBe(1);
   });
 
@@ -180,7 +210,7 @@ describe("compat-wire signed thinking replay gate", () => {
         { type: "thinking", text: "t" },
         { type: "text", text: "ok" },
       ];
-    const wireAssistant = buildCompatMessages(messages, "glm").out.find(
+    const wireAssistant = buildCompatMessages(messages, { provider: "zai" }).out.find(
       (m) => m.role === "assistant",
     );
     expect(wireAssistant?.content.some((b) => b.type === "thinking")).toBe(false);
@@ -191,7 +221,7 @@ describe("compat-wire signed thinking replay gate", () => {
     const messages = assistantWith({});
     const assistant = messages[1] as Message & { producedBy?: string };
     delete assistant.producedBy;
-    const out = buildCompatMessages(messages, "glm").out.flatMap((m) => m.content);
+    const out = buildCompatMessages(messages, { provider: "zai" }).out.flatMap((m) => m.content);
     expect(out.filter((b) => b.type === "thinking").length).toBe(0);
   });
 });
@@ -244,8 +274,10 @@ describe("Kimi K3 signed thinking continuity", () => {
     const body = translateRequestKimi(ctx, messages, []) as {
       messages: Array<{ role: string; content: Array<Record<string, unknown>> }>;
       thinking: Record<string, unknown>;
+      output_config: Record<string, unknown>;
     };
-    expect(body.thinking).toEqual({ type: "enabled", effort: "max" });
+    expect(body.thinking).toEqual({ type: "enabled" });
+    expect(body.output_config).toEqual({ effort: "max" });
     const assistant = body.messages.find((message) => message.role === "assistant");
     expect(assistant?.content).toContainEqual({
       type: "thinking",

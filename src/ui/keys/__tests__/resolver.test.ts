@@ -88,10 +88,10 @@ describe("chords", () => {
   test("a key that finishes nothing spends the prefix and still acts on its own", () => {
     resolveKey({ key: CTRL_X, contexts: ["prompt", "app"], now: 0 });
     expect(
-      resolveKey({ key: press({ ctrl: true, name: "t" }), contexts: ["prompt", "app"], now: 5 }),
+      resolveKey({ key: press({ ctrl: true, name: "o" }), contexts: ["prompt", "app"], now: 5 }),
     ).toEqual({
       kind: "action",
-      action: "app:toggleTaskList",
+      action: "app:toggleTranscript",
       context: "app",
     });
     expect(pendingChordPrefix(5)).toBeNull();

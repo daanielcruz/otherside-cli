@@ -4,6 +4,7 @@ export {
   appendRawLine,
   appendRecord,
   appendRecordRaw,
+  appendRecords,
   appendUsageRecord,
 } from "./append.ts";
 export {
@@ -17,6 +18,6 @@ export {
   readSessionLines,
   recordsFromLines,
 } from "./reader.ts";
-export { revokeLastUnansweredUserMessage, truncateRevokedRecord } from "./revoke.ts";
+export { revokeLastUnansweredUserMessage, unansweredUserSubmissionId } from "./revoke.ts";
 export { type RewindTruncateRequest, truncateRewoundTail } from "./rewind.ts";
 export { rewriteSession } from "./rewrite.ts";

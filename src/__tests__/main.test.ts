@@ -1,9 +1,10 @@
-import { afterEach, beforeAll, describe, expect, it } from "bun:test";
-import { resolveStartupBroker } from "@/boot/startup-broker.ts";
+import { afterEach, beforeAll, beforeEach, describe, expect, it } from "bun:test";
+import { hasLoadedCredential, resolveStartupBroker } from "@/boot/startup-broker.ts";
 import { formatDirectResumeError } from "@/boot/startup-resume.ts";
 import { modelsForProvider } from "@/engine/model/catalog.ts";
 import { registerAllProviders } from "@/engine/providers/bootstrap.ts";
 import type { UserConfig } from "@/kernel/config/config.ts";
+import type { PermissionMode } from "@/kernel/std/types/permission-mode.ts";
 import type { CredentialsBundle } from "@/kernel/storage/credentials.ts";
 import type { CliMode } from "@/modes/args.ts";
 import { applyBootPreludeMargin } from "@/modes/interactive/index.ts";
@@ -76,7 +77,6 @@ describe("resolveStartupBroker fresh-session default", () => {
       mode: printMode,
       cfg: baseCfg,
       allCreds: dummyAllCreds,
-      customCreds: null,
       resumeRecords: [],
       isResume: false,
     });
@@ -91,7 +91,6 @@ describe("resolveStartupBroker fresh-session default", () => {
       mode: { ...interactiveMode, effort: "xhigh" },
       cfg: baseCfg,
       allCreds: dummyAllCreds,
-      customCreds: null,
       resumeRecords: [],
       isResume: false,
     });
@@ -103,7 +102,6 @@ describe("resolveStartupBroker fresh-session default", () => {
       mode: { ...interactiveMode, effort: "ultra" },
       cfg: baseCfg,
       allCreds: dummyAllCreds,
-      customCreds: null,
       resumeRecords: [],
       isResume: false,
     });
@@ -115,7 +113,6 @@ describe("resolveStartupBroker fresh-session default", () => {
       mode: interactiveMode,
       cfg: baseCfg,
       allCreds: dummyAllCreds,
-      customCreds: null,
       resumeRecords: [],
       isResume: false,
     });
@@ -132,7 +129,6 @@ describe("resolveStartupBroker fresh-session default", () => {
       mode: interactiveMode,
       cfg: cfgWithEffort,
       allCreds: dummyAllCreds,
-      customCreds: null,
       resumeRecords: [],
       isResume: false,
     });
@@ -150,7 +146,6 @@ describe("resolveStartupBroker fresh-session default", () => {
       mode: interactiveMode,
       cfg: cfgWithoutEffort,
       allCreds: dummyAllCreds,
-      customCreds: null,
       resumeRecords: [],
       isResume: false,
     });
@@ -158,23 +153,89 @@ describe("resolveStartupBroker fresh-session default", () => {
     expect(result.broker.read().effort).toBe("high");
   });
 
-  it("treats legacy GLM apiKey as missing credentials", () => {
-    const cfgWithGlm = {
+  it("rejects a provider without credentials", () => {
+    expect(hasLoadedCredential("codex", null)).toBe(false);
+  });
+
+  describe("a signed-out default", () => {
+    const signedOutEnv = [
+      "OTHERSIDE_DEEPSEEK_API_KEY",
+      "DEEPSEEK_API_KEY",
+      "OTHERSIDE_KIMI_API_KEY",
+      "KIMI_API_KEY",
+      "OTHERSIDE_MINIMAX_API_KEY",
+      "MINIMAX_API_KEY",
+      "OTHERSIDE_OPENAI_API_KEY",
+      "OPENAI_API_KEY",
+      "OTHERSIDE_OPENAI_BASE_URL",
+      "OTHERSIDE_ANTHROPIC_API_KEY",
+      "ANTHROPIC_API_KEY",
+      "AWS_BEARER_TOKEN_BEDROCK",
+      "AWS_ACCESS_KEY_ID",
+      "AWS_SECRET_ACCESS_KEY",
+    ];
+    const saved = new Map<string, string | undefined>();
+    beforeEach(() => {
+      for (const name of signedOutEnv) {
+        saved.set(name, process.env[name]);
+        delete process.env[name];
+      }
+    });
+    afterEach(() => {
+      for (const [name, value] of saved) restoreEnv(name, value);
+      saved.clear();
+    });
+    const start = (allCreds: CredentialsBundle, provider: string | null = null) =>
+      resolveStartupBroker({
+        mode: { ...interactiveMode, provider },
+        cfg: baseCfg,
+        allCreds,
+        resumeRecords: [],
+        isResume: false,
+      });
+
+    it("starts on any signed-in provider, not only the first few", () => {
+      expect(start({ deepseek: { apiKey: "fixture-key" } }).initialProvider).toBe("deepseek");
+      expect(start({ minimax: { apiKey: "fixture-key" } }).initialProvider).toBe("minimax");
+    });
+
+    it("counts a key in the environment as signed in", () => {
+      process.env.OTHERSIDE_KIMI_API_KEY = "fixture-key";
+      expect(start({}).initialProvider).toBe("kimi");
+    });
+
+    it("takes the first signed-in provider in the order sign-in lists them", () => {
+      const tokens = dummyAllCreds.anthropic;
+      const signedIn = { deepseek: { apiKey: "fixture-key" }, codex: tokens, antigravity: tokens };
+      expect(start(signedIn as unknown as CredentialsBundle).initialProvider).toBe("antigravity");
+    });
+
+    it("stays on the saved default when nothing is signed in", () => {
+      expect(start({}).initialProvider).toBe("anthropic");
+    });
+
+    it("keeps a provider named at launch even when another is signed in", () => {
+      expect(start({ deepseek: { apiKey: "fixture-key" } }, "codex").initialProvider).toBe("codex");
+    });
+  });
+
+  it("opens Z.AI with API key credentials without requiring OAuth", () => {
+    const cfgWithZai = {
       ...baseCfg,
-      defaultProvider: "glm",
+      defaultProvider: "zai",
       defaultModel: "glm-5.2",
     } as unknown as UserConfig;
 
     const result = resolveStartupBroker({
-      mode: { ...interactiveMode, provider: "glm" },
-      cfg: cfgWithGlm,
-      allCreds: { glm: { apiKey: "legacy-key" } },
-      customCreds: null,
+      mode: { ...interactiveMode, provider: "zai" },
+      cfg: cfgWithZai,
+      allCreds: { zai: { apiKey: "fixture-key.fixture-secret" } },
       resumeRecords: [],
       isResume: false,
     });
 
-    expect(result.cliProviderMissingCreds).toBe(true);
+    expect(result.startsSignedOut).toBe(false);
+    expect(result.broker.read().provider).toBe("zai");
   });
 
   it("opens a saved default the catalog dropped on the provider default, unlisted", () => {
@@ -186,7 +247,6 @@ describe("resolveStartupBroker fresh-session default", () => {
         defaultModel: "deepseek-retired-1",
       } as unknown as UserConfig,
       allCreds: { deepseek: { apiKey: "dummy-key" } } as unknown as CredentialsBundle,
-      customCreds: null,
       resumeRecords: [],
       isResume: false,
     });
@@ -199,15 +259,14 @@ describe("resolveStartupBroker fresh-session default", () => {
 
   it("resolves a bare family shorthand passed via --model to its catalog id", () => {
     const result = resolveStartupBroker({
-      mode: { ...interactiveMode, model: "sonnet" },
+      mode: { ...interactiveMode, model: "haiku" },
       cfg: baseCfg,
       allCreds: dummyAllCreds,
-      customCreds: null,
       resumeRecords: [],
       isResume: false,
     });
     expect(result.initialProvider).toBe("anthropic");
-    expect(result.initialModel).toBe("claude-sonnet-5-5");
+    expect(result.initialModel).toBe("claude-haiku-5-5");
   });
 
   it("routes a provider-qualified --model to the provider named in the flag", () => {
@@ -215,7 +274,6 @@ describe("resolveStartupBroker fresh-session default", () => {
       mode: { ...interactiveMode, model: "xai/grok-4.6" },
       cfg: baseCfg,
       allCreds: dummyAllCreds,
-      customCreds: null,
       resumeRecords: [],
       isResume: false,
     });
@@ -228,7 +286,6 @@ describe("resolveStartupBroker fresh-session default", () => {
       mode: { ...interactiveMode, provider: "anthropic", model: "xai/claude-sonnet-5-5" },
       cfg: baseCfg,
       allCreds: dummyAllCreds,
-      customCreds: null,
       resumeRecords: [],
       isResume: false,
     });
@@ -236,50 +293,79 @@ describe("resolveStartupBroker fresh-session default", () => {
     expect(result.initialModel).toBe("claude-sonnet-5-5");
   });
 
-  it("applies resume provider overrides only when devtools explicitly enables them", () => {
+  const recordedOnOpus = [
+    {
+      type: "session_meta",
+      ts: "2026-07-14T00:00:00.000Z",
+      cwd: "/repo",
+      provider: "anthropic",
+      model: "claude-opus-5-5",
+      effort: "xhigh",
+      fastMode: false,
+    },
+  ] as Parameters<typeof resolveStartupBroker>[0]["resumeRecords"];
+
+  it("a resume that names no route keeps the recorded one, unless devtools overrides it", () => {
     delete process.env.OTHERSIDE_DEVTOOLS_RESUME_PROVIDER;
     delete process.env.OTHERSIDE_DEVTOOLS_RESUME_MODEL;
-    const resumeRecords = [
-      {
-        type: "session_meta",
-        ts: "2026-07-14T00:00:00.000Z",
-        cwd: "/repo",
-        provider: "anthropic",
-        model: "claude-opus-5-5",
-        effort: "xhigh",
-        fastMode: false,
-      },
-    ] as Parameters<typeof resolveStartupBroker>[0]["resumeRecords"];
-    const mode = {
-      ...interactiveMode,
-      provider: "codex",
-      model: "gpt-5.6-luna",
-    } as Extract<CliMode, { kind: "interactive" }>;
+    const resume = () =>
+      resolveStartupBroker({
+        mode: interactiveMode,
+        cfg: baseCfg,
+        allCreds: dummyAllCreds,
+        resumeRecords: recordedOnOpus,
+        isResume: true,
+      });
 
-    const persisted = resolveStartupBroker({
-      mode,
-      cfg: baseCfg,
-      allCreds: dummyAllCreds,
-      customCreds: null,
-      resumeRecords,
-      isResume: true,
-    });
+    const persisted = resume();
     expect(persisted.initialProvider).toBe("anthropic");
     expect(persisted.initialModel).toBe("claude-opus-5-5");
+    expect(persisted.broker.read().effort).toBe("xhigh");
+    expect(persisted.resumedOnNamedRoute).toBe(false);
 
     process.env.OTHERSIDE_DEVTOOLS_RESUME_PROVIDER = "codex";
-    process.env.OTHERSIDE_DEVTOOLS_RESUME_MODEL = "gpt-5.6-luna";
-    const forced = resolveStartupBroker({
-      mode,
+    process.env.OTHERSIDE_DEVTOOLS_RESUME_MODEL = "gpt-6-luna";
+    try {
+      const forced = resume();
+      expect(forced.initialProvider).toBe("codex");
+      expect(forced.initialModel).toBe("gpt-6-luna");
+      expect(forced.broker.read().provider).toBe("codex");
+    } finally {
+      delete process.env.OTHERSIDE_DEVTOOLS_RESUME_PROVIDER;
+      delete process.env.OTHERSIDE_DEVTOOLS_RESUME_MODEL;
+    }
+  });
+
+  it("a resume that names a provider and a model continues on them", () => {
+    const named = resolveStartupBroker({
+      mode: { ...interactiveMode, provider: "codex", model: "gpt-6-luna" } as Extract<
+        CliMode,
+        { kind: "interactive" }
+      >,
       cfg: baseCfg,
       allCreds: dummyAllCreds,
-      customCreds: null,
-      resumeRecords,
+      resumeRecords: recordedOnOpus,
       isResume: true,
     });
-    expect(forced.initialProvider).toBe("codex");
-    expect(forced.initialModel).toBe("gpt-5.6-luna");
-    expect(forced.broker.read().provider).toBe("codex");
+    expect(named.initialProvider).toBe("codex");
+    expect(named.initialModel).toBe("gpt-6-luna");
+    expect(named.broker.read().effort).not.toBe("xhigh");
+    expect(named.resumedOnNamedRoute).toBe(true);
+  });
+
+  it("a resume that names the recorded route keeps its recorded effort", () => {
+    const same = resolveStartupBroker({
+      mode: { ...interactiveMode, provider: "anthropic", model: "claude-opus-5-5" } as Extract<
+        CliMode,
+        { kind: "interactive" }
+      >,
+      cfg: baseCfg,
+      allCreds: dummyAllCreds,
+      resumeRecords: recordedOnOpus,
+      isResume: true,
+    });
+    expect(same.broker.read().effort).toBe("xhigh");
+    expect(same.resumedOnNamedRoute).toBe(false);
   });
 
   it("yolo wins over an explicit --permission-mode (bypass-first)", () => {
@@ -287,7 +373,6 @@ describe("resolveStartupBroker fresh-session default", () => {
       mode: { ...printMode, yolo: true, permissionMode: "accept-edits" },
       cfg: baseCfg,
       allCreds: dummyAllCreds,
-      customCreds: null,
       resumeRecords: [],
       isResume: false,
     });
@@ -299,30 +384,125 @@ describe("resolveStartupBroker fresh-session default", () => {
       mode: { ...printMode, yolo: false, permissionMode: "accept-edits" },
       cfg: baseCfg,
       allCreds: dummyAllCreds,
-      customCreds: null,
       resumeRecords: [],
       isResume: false,
     });
     expect(result.broker.read().permissionMode).toBe("accept-edits");
   });
 
-  it("accepts GLM zcodeJwtToken as credentials", () => {
-    const cfgWithGlm = {
+  describe("a resumed session's permission mode", () => {
+    const recorded = (permissionMode?: string) =>
+      [
+        {
+          type: "session_meta",
+          ts: "2026-07-14T00:00:00.000Z",
+          cwd: "/placeholder/project",
+          provider: "anthropic",
+          model: "claude-opus-5-5",
+          fastMode: false,
+          ...(permissionMode === undefined ? {} : { permissionMode }),
+        },
+      ] as Parameters<typeof resolveStartupBroker>[0]["resumeRecords"];
+    const resumed = (
+      resumeRecords: Parameters<typeof resolveStartupBroker>[0]["resumeRecords"],
+      mode: Partial<Extract<CliMode, { kind: "interactive" }>> = {},
+    ) =>
+      resolveStartupBroker({
+        mode: { ...interactiveMode, resumeLatest: true, ...mode },
+        cfg: { ...baseCfg, defaultMode: "default" },
+        allCreds: dummyAllCreds,
+        resumeRecords,
+        isResume: true,
+      }).broker.read().permissionMode;
+
+    it("reopens in the mode it recorded, not the saved default", () => {
+      expect(resumed(recorded("yolo"))).toBe("yolo");
+    });
+
+    it("still yields to a launch flag", () => {
+      expect(resumed(recorded("yolo"), { permissionMode: "accept-edits" })).toBe("accept-edits");
+      expect(resumed(recorded("default"), { yolo: true })).toBe("yolo");
+    });
+
+    it("starts in the saved default when it recorded no mode", () => {
+      expect(resumed(recorded())).toBe("default");
+    });
+  });
+
+  describe("full access on a run nobody is watching", () => {
+    const startsIn = (
+      launch: CliMode & { kind: "interactive" | "print" },
+      defaultMode: PermissionMode,
+      resumeRecords: Parameters<typeof resolveStartupBroker>[0]["resumeRecords"] = [],
+    ) => {
+      const { broker } = resolveStartupBroker({
+        mode: launch,
+        cfg: { ...baseCfg, defaultMode },
+        allCreds: dummyAllCreds,
+        resumeRecords,
+        isResume: resumeRecords.length > 0,
+      });
+      return broker.read().permissionMode;
+    };
+
+    it("starts print in accept-edits when the saved default is yolo", () => {
+      expect(startsIn(printMode, "yolo")).toBe("accept-edits");
+    });
+
+    it("starts print in the mode its launch names", () => {
+      expect(startsIn({ ...printMode, yolo: true }, "default")).toBe("yolo");
+      expect(startsIn({ ...printMode, permissionMode: "yolo" }, "default")).toBe("yolo");
+      expect(startsIn({ ...printMode, permissionMode: "default" }, "yolo")).toBe("default");
+    });
+
+    it.each([
+      "accept-edits",
+      "default",
+    ] as const)("starts print in a saved default of %s", (defaultMode) => {
+      expect(startsIn(printMode, defaultMode)).toBe(defaultMode);
+    });
+
+    it("still starts the terminal interface in a saved default of yolo", () => {
+      expect(startsIn(interactiveMode, "yolo")).toBe("yolo");
+    });
+
+    it("starts print resuming a session recorded in yolo in accept-edits", () => {
+      const recordedYolo = [
+        {
+          type: "session_meta",
+          ts: "2026-07-14T00:00:00.000Z",
+          cwd: "/placeholder/project",
+          provider: "anthropic",
+          model: "claude-opus-5-5",
+          fastMode: false,
+          permissionMode: "yolo",
+        },
+      ] as Parameters<typeof resolveStartupBroker>[0]["resumeRecords"];
+      expect(startsIn({ ...printMode, resumeLatest: true }, "default", recordedYolo)).toBe(
+        "accept-edits",
+      );
+      expect(startsIn({ ...interactiveMode, resumeLatest: true }, "default", recordedYolo)).toBe(
+        "yolo",
+      );
+    });
+  });
+
+  it("accepts Z.AI zcodeJwtToken as credentials", () => {
+    const cfgWithZai = {
       ...baseCfg,
-      defaultProvider: "glm",
+      defaultProvider: "zai",
       defaultModel: "glm-5.2",
     } as unknown as UserConfig;
 
     const result = resolveStartupBroker({
-      mode: { ...interactiveMode, provider: "glm" },
-      cfg: cfgWithGlm,
-      allCreds: { glm: { zcodeJwtToken: "jwt-token" } },
-      customCreds: null,
+      mode: { ...interactiveMode, provider: "zai" },
+      cfg: cfgWithZai,
+      allCreds: { zai: { zcodeJwtToken: "jwt-token" } },
       resumeRecords: [],
       isResume: false,
     });
 
-    expect(result.cliProviderMissingCreds).toBe(false);
+    expect(result.startsSignedOut).toBe(false);
   });
 });
 

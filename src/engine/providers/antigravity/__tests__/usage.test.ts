@@ -22,7 +22,7 @@ mock.module("@/engine/providers/antigravity/fingerprint.ts", () => ({
   ...realFingerprintModule,
   backendHost: () => "https://daily-cloudcode-pa.googleapis.com",
   userAgent: () =>
-    "antigravity/cli/1.3.4 (aidev_client; os_type=darwin; arch=arm64; cl=998275202; auth_method=consumer)",
+    "antigravity/cli/1.5.7 (aidev_client; os_type=darwin; arch=arm64; cl=1019769835; auth_method=consumer)",
 }));
 
 import { spyOn } from "bun:test";
@@ -34,6 +34,7 @@ import {
 } from "@/engine/session/usage/limits.ts";
 import { providerRouteability } from "@/engine/session/usage/provider-routeability.ts";
 import * as transport from "@/engine/transport/http1-socket.ts";
+import { updateConfig } from "@/kernel/config/config.ts";
 import {
   applyAntigravityQuotaWarning,
   fetchAntigravityUsage,
@@ -72,6 +73,12 @@ const ELIGIBILITY_PAYLOAD = {
   },
 };
 
+async function spendGoogleOneCredits(): Promise<void> {
+  await updateConfig((cfg) => {
+    cfg.antigravityGoogleOneAi = true;
+  });
+}
+
 describe("antigravity usage", () => {
   let sizedCalls: Array<{ input: transport.Http1RequestInput; contentLengthAt: number }> = [];
   let sendSpy: ReturnType<typeof mock> | undefined;
@@ -95,7 +102,10 @@ describe("antigravity usage", () => {
     );
   });
 
-  afterEach(() => {
+  afterEach(async () => {
+    await updateConfig((cfg) => {
+      cfg.antigravityGoogleOneAi = false;
+    });
     sendSpy?.mockRestore();
     clearRoutingUsage();
     clearUsageLimits();
@@ -109,7 +119,7 @@ describe("antigravity usage", () => {
   it("POST retrieveUserQuotaSummary with project, UA, and auth headers", async () => {
     const result = await fetchAntigravityUsage();
     expect(result).not.toBeNull();
-    expect(sizedCalls.length).toBe(2);
+    expect(sizedCalls.length).toBe(1);
 
     const call = sizedCalls.find((c) => c.input.url.pathname.includes("retrieveUserQuotaSummary"))!;
     expect(call.input.url.toString()).toBe(
@@ -122,14 +132,23 @@ describe("antigravity usage", () => {
     expect(body).toEqual({ project: "mock-project-id" });
 
     expect(call.input.headerLines).toEqual([
-      "User-Agent: antigravity/cli/1.3.4 (aidev_client; os_type=darwin; arch=arm64; cl=998275202; auth_method=consumer)",
+      "User-Agent: antigravity/cli/1.5.7 (aidev_client; os_type=darwin; arch=arm64; cl=1019769835; auth_method=consumer)",
       "Authorization: Bearer mock-access-token",
       "Content-Type: application/json",
       "Accept-Encoding: gzip",
     ]);
   });
 
-  it("POST loadCodeAssist the way the installed client asks and surfaces the credit balance", async () => {
+  it("reads no credit balance for an account that does not spend its credits", async () => {
+    const result = await fetchAntigravityUsage();
+    expect(sizedCalls.map((c) => c.input.url.pathname)).toEqual([
+      "/v1internal:retrieveUserQuotaSummary",
+    ]);
+    expect(result?.creditBalance).toBeNull();
+  });
+
+  it("loads the credit balance with IDE metadata", async () => {
+    await spendGoogleOneCredits();
     const result = await fetchAntigravityUsage();
     expect(result?.creditBalance).toBe(123);
 
@@ -142,10 +161,16 @@ describe("antigravity usage", () => {
     expect(JSON.parse(call.input.payload.toString("utf8"))).toEqual({
       metadata: { ideType: "ANTIGRAVITY" },
     });
-    expect(call.input.headerLines).toContain("Authorization: Bearer mock-access-token");
+    expect(call.input.headerLines).toEqual([
+      "User-Agent: antigravity/cli/1.5.7 (aidev_client; os_type=darwin; arch=arm64; cl=1019769835; auth_method=consumer)",
+      "Authorization: Bearer mock-access-token",
+      "Content-Type: application/json",
+      "Accept-Encoding: gzip",
+    ]);
   });
 
   it("keeps the quota summary when the credit fetch fails", async () => {
+    await spendGoogleOneCredits();
     sendSpy?.mockImplementation(
       async (input: transport.Http1RequestInput, contentLengthAt: number) => {
         sizedCalls.push({ input, contentLengthAt });
@@ -319,10 +344,8 @@ describe("antigravity usage", () => {
       ],
     });
 
-    it("atomically stores both family scopes from a single fetch; apply ignores the model argument", () => {
-      // A second positional model argument is accepted (compat) but must not
-      // change which families get stored — both are always represented.
-      applyAntigravityQuotaWarning(twoFamilyUsage(95, 80), "claude-3-5-sonnet");
+    it("atomically stores both family scopes from a single fetch", () => {
+      applyAntigravityQuotaWarning(twoFamilyUsage(95, 80));
       // Legacy provider-wide getter derives the WORST across every family scope.
       expect(getRoutingUsage("antigravity")?.utilizationPct).toBe(95);
 
@@ -332,6 +355,16 @@ describe("antigravity usage", () => {
       expect(claudeRoute.routing.state.utilizationPct).toBe(80);
       expect(gptRoute.routing.state.utilizationPct).toBe(80);
       expect(geminiRoute.routing.state.utilizationPct).toBe(95);
+    });
+
+    it("keeps small percentages distinct from ratios in both families", () => {
+      applyAntigravityQuotaWarning(twoFamilyUsage(1, 0.5));
+      const gemini = providerRouteability("antigravity", undefined, "gemini-4-carbon");
+      const claude = providerRouteability("antigravity", undefined, "claude-3-5-sonnet");
+      expect(gemini.routing.state.utilizationPct).toBe(1);
+      expect(claude.routing.state.utilizationPct).toBe(0.5);
+      expect(gemini.quotaBlocked).toBe(false);
+      expect(claude.quotaBlocked).toBe(false);
     });
 
     it("100% in one family blocks only its matching model; the other family stays usable", () => {

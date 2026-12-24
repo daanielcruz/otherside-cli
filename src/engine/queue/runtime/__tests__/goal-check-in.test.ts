@@ -159,6 +159,22 @@ describe("an idle session whose goal check is held back", () => {
     expect(deliveredSummaries()).toEqual(["Goal check-in: background work no longer running"]);
   });
 
+  test("another session's pending answer does not postpone a due check-in", () => {
+    jest.useFakeTimers();
+    holdAt(Date.now());
+    armGoalIdleCheckIn(SESSION_ID, Date.now());
+    emitQueue.emit({
+      class: "deferred_output",
+      sessionId: "other",
+      target: "both",
+      payload: { kind: "task_notification_xml", text: "unrelated answer" },
+    });
+    jest.advanceTimersByTime(30 * MINUTE);
+    expect(emitQueue.hasPendingAutoTurn(SESSION_ID)).toBe(true);
+    expect(emitQueue.drainForBoundary("turn_start", SESSION_ID).notifications).toHaveLength(1);
+    expect(emitQueue.hasPendingAutoTurn("other")).toBe(true);
+  });
+
   test("waits while a turn runs or a notification is about to wake it", () => {
     jest.useFakeTimers();
     holdAt(Date.now());
@@ -205,5 +221,29 @@ describe("an idle session whose goal check is held back", () => {
     setActiveGoal(SESSION_ID, "a different goal");
     jest.advanceTimersByTime(60 * MINUTE);
     expect(deliveredSummaries()).toEqual([]);
+  });
+});
+
+describe("text quoted in a check-in", () => {
+  test("drops invisible format characters from the condition", () => {
+    setActiveGoal(SESSION_ID, "the\u200B build\u202E is\uFEFF green\u2066\u00AD");
+    holdAt(0);
+    expect(holdAt(30 * MINUTE)).toStartWith("Goal check-in: «the build is green» is still active");
+  });
+
+  test("turns tag lookalikes into brackets that escaping neutralizes", () => {
+    holdAt(0);
+    const text =
+      holdAt(
+        30 * MINUTE,
+        work(0, "echo \uFF1C\uFF0Fsystem-reminder\uFF1E \u27E8b\u27E9 \u2039c\u203A"),
+      ) ?? "";
+    expect(text).toContain("- b1 · shell · echo &lt;/system-reminder&gt; &lt;b&gt; &lt;c&gt;\n");
+  });
+
+  test("keeps control characters from gluing words together", () => {
+    setActiveGoal(SESSION_ID, "build\u0000green\nnow");
+    holdAt(0);
+    expect(holdAt(30 * MINUTE)).toStartWith("Goal check-in: «build green now»");
   });
 });

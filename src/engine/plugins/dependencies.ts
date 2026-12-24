@@ -1,6 +1,18 @@
-import { createPluginId, parsePluginId } from "./identity.ts";
-import type { LoadedPlugin } from "./loader.ts";
+import { getTrackedCwd } from "@/kernel/std/state/cwd-state.ts";
+import {
+  canonicalProjectPath,
+  createPluginId,
+  type PluginInstallScope,
+  parsePluginId,
+} from "./identity.ts";
+import {
+  formatPluginLookupFailure,
+  listPluginInstallations,
+  lookupPluginInstallation,
+} from "./installations.ts";
+import { type LoadedPlugin, loadPluginFromDirectory } from "./loader.ts";
 import * as plugins from "./registry.ts";
+import { EDITABLE_PLUGIN_SCOPES, enabledPluginsAtScope, readEnabledPlugins } from "./settings.ts";
 
 export interface DependencyPlugin {
   pluginId: string;
@@ -92,11 +104,30 @@ export function dependencyClosure(
 
 /** Registry-backed view of every loaded plugin with its enabled setting. */
 export function registryDependencyPlugins(): DependencyPlugin[] {
-  return plugins.list().map(({ pluginId, plugin }) => ({
-    pluginId,
-    plugin,
-    enabled: plugins.isEnabledSetting(pluginId),
-  }));
+  const all = new Map(
+    plugins
+      .list()
+      .map(({ pluginId, plugin }) => [
+        String(pluginId),
+        { pluginId: String(pluginId), plugin, enabled: plugins.isEnabledSetting(pluginId) },
+      ]),
+  );
+  const settings = readEnabledPlugins();
+  const cwd = canonicalProjectPath(getTrackedCwd());
+  for (const installation of listPluginInstallations()) {
+    if (installation.scope !== "user" && installation.projectPath !== cwd) continue;
+    if (all.has(installation.identity)) continue;
+    const plugin = loadPluginFromDirectory(installation.installPath, installation.identity, {
+      requireManifest: true,
+    });
+    if (plugin)
+      all.set(installation.identity, {
+        pluginId: installation.identity,
+        plugin,
+        enabled: settings[installation.identity] !== false,
+      });
+  }
+  return [...all.values()];
 }
 
 export function requiredByWarning(dependents: readonly string[]): string {
@@ -108,6 +139,20 @@ export interface EnabledChangeResult {
   success: boolean;
   message: string;
   reverseDependents?: string[];
+  pluginId?: string;
+  scope?: PluginInstallScope;
+  failureCode?: string;
+  alreadyInGoalState?: boolean;
+  installedScope?: PluginInstallScope;
+  /** Names of the installed dependencies an enable turned on alongside its target. */
+  enabledDependencies?: string[];
+}
+
+/** ` (also enabled 2 dependencies: a, b)`, or nothing when the enable turned on only its target. */
+export function alsoEnabledText(names: readonly string[]): string {
+  if (names.length === 0) return "";
+  const noun = names.length === 1 ? "dependency" : "dependencies";
+  return ` (also enabled ${names.length} ${noun}: ${names.join(", ")})`;
 }
 
 /**
@@ -118,9 +163,22 @@ export interface EnabledChangeResult {
 export async function changeEnabledWithDependencies(
   target: string,
   enabled: boolean,
+  scope?: PluginInstallScope,
 ): Promise<EnabledChangeResult> {
   const resolved = plugins.resolvePlugin(target);
-  const pluginId = resolved.ok ? resolved.pluginId : target;
+  const installed = lookupPluginInstallation(target);
+  if (!resolved.ok && !installed.ok)
+    return {
+      success: false,
+      message: formatPluginLookupFailure(installed),
+      failureCode: installed.code === "PLUGIN_AMBIGUOUS" ? "ambiguous_plugin" : "plugin_not_found",
+    };
+  const pluginId = resolved.ok ? resolved.pluginId : installed.ok ? installed.pluginId : target;
+  scope ??=
+    [...EDITABLE_PLUGIN_SCOPES]
+      .reverse()
+      .find((candidate) => enabledPluginsAtScope(candidate)[pluginId] !== undefined) ??
+    (installed.ok ? installed.installation.scope : "user");
   const name = parsePluginId(pluginId)?.name ?? pluginId;
   const all = registryDependencyPlugins();
 
@@ -135,28 +193,30 @@ export async function changeEnabledWithDependencies(
         reverseDependents: dependents,
       };
     }
-    const changed = await plugins.setEnabled(pluginId, false);
+    const changed = await plugins.setEnabled(pluginId, false, scope);
     return changed
       ? { success: true, message: `Disabled plugin ${pluginId}. Run /reload to activate.` }
       : { success: false, message: `Plugin not found: ${target}` };
   }
 
-  const { closure } = dependencyClosure(pluginId, all);
+  const { closure, missing } = dependencyClosure(pluginId, all);
+  if (missing.length)
+    return {
+      success: false,
+      failureCode: "dependency_missing",
+      message: `${name} depends on ${missing.join(", ")}, which ${missing.length === 1 ? "is" : "are"} not installed. Install ${missing.length === 1 ? "it" : "them"} first.`,
+    };
   const toEnable = closure.filter((id) => {
     const entry = all.find((candidate) => candidate.pluginId === id);
     return entry !== undefined && !entry.enabled;
   });
-  const changed = await plugins.setEnabled(pluginId, true);
+  const changed = await plugins.setEnabled(pluginId, true, scope);
   if (!changed) return { success: false, message: `Plugin not found: ${target}` };
-  for (const id of toEnable) await plugins.setEnabled(id, true);
-  const suffix =
-    toEnable.length > 0
-      ? ` (also enabled ${toEnable.length} ${toEnable.length === 1 ? "dependency" : "dependencies"}: ${toEnable
-          .map((id) => parsePluginId(id)?.name ?? id)
-          .join(", ")})`
-      : "";
+  for (const id of toEnable) await plugins.setEnabled(id, true, scope);
+  const enabledDependencies = toEnable.map((id) => parsePluginId(id)?.name ?? id);
   return {
     success: true,
-    message: `Enabled plugin ${pluginId}${suffix}. Run /reload to activate.`,
+    message: `Enabled plugin ${pluginId}${alsoEnabledText(enabledDependencies)}. Run /reload to activate.`,
+    enabledDependencies,
   };
 }

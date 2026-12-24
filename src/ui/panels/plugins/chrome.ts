@@ -7,8 +7,8 @@ import { type MarketplaceView, TABS, type Tab } from "./types.ts";
 
 /** Columns the panel body is inset from each edge. */
 export const CONTENT_PAD = 2;
-/** Label column of a `label · value` row in a drill-down. */
-export const DETAIL_ROW_WIDTH = 18;
+/** A finished action's line sits in from the rows, under their status glyphs. */
+const RESULT_INDENT = "  ";
 /** Label column of a selectable action row. */
 export const MENU_ROW_WIDTH = 24;
 
@@ -41,7 +41,10 @@ export function pluginFooterSpec(input: PluginFooterInput): FooterPanelSpec {
   const prefix: string[] = [];
   if (state.data.commandResult) {
     prefix.push(
-      renderTextWithStyles(`${Glyph.check} ${state.data.commandResult}`, { color: Color.success }),
+      RESULT_INDENT +
+        renderTextWithStyles(`${Glyph.check} ${state.data.commandResult}`, {
+          color: Color.success,
+        }),
       "",
     );
   }
@@ -167,9 +170,15 @@ function styledGuideLines(
   );
 }
 
+/** The installed list's guide sits one column further in than the rows it explains. */
+const INSTALLED_GUIDE_INDENT = " ";
+
 /** Muted guide lines under the installed list, wrapped to the content width. */
 export function installedInputGuideLines(contentWidth: number): string[] {
-  return styledGuideLines(INSTALLED_GUIDE_HINTS, contentWidth);
+  const width = Math.max(1, contentWidth - INSTALLED_GUIDE_INDENT.length);
+  return styledGuideLines(INSTALLED_GUIDE_HINTS, width).map(
+    (line) => INSTALLED_GUIDE_INDENT + line,
+  );
 }
 
 /**
@@ -189,20 +198,12 @@ export function discoverInputGuideLines(
   );
 }
 
-export const MCP_DETAILS_HINTS: [string, string][] = [
-  ["↑/↓", "to navigate"],
-  ["Enter", "to select"],
-  ["Esc", "to back"],
-];
-
 export const SKILL_DETAILS_HINTS: [string, string][] = [
   ["Enter", "to set state"],
   ["Esc", "to go back"],
 ];
 
 export const FAILED_DETAILS_HINTS: [string, string][] = [["Esc", "to go back"]];
-
-export const MCP_TOOL_HINTS: [string, string][] = [["Esc", "to go back"]];
 
 export const TAB_LABELS: Record<Tab, string> = {
   discover: "Discover",
@@ -229,12 +230,7 @@ export const INSTALLED_DETAILS_HINTS: [string, string][] = [
  */
 export function footerHintsFor(tab: Tab, marketplaceView: MarketplaceView): [string, string][] {
   if (tab === "marketplaces") {
-    if (marketplaceView === "confirm-remove") {
-      return [
-        ["y", "remove"],
-        ["n/Esc", "cancel"],
-      ];
-    }
+    if (marketplaceView === "confirm-remove") return [];
     if (marketplaceView === "details") {
       return [
         ["Enter", "to select"],

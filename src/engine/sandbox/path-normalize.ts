@@ -98,17 +98,15 @@ export function isSymlinkOutsideBoundary(originalPath: string, resolvedPath: str
   return false;
 }
 
-export function normalizePathForSandbox(pathPattern: string): string {
-  const cwd = process.cwd();
+/** A settings path pattern as an absolute path; relative patterns resolve from the session's project folder. */
+export function normalizePathForSandbox(pathPattern: string, projectDir: string): string {
   let normalizedPath = pathPattern;
   if (pathPattern === "~") {
     normalizedPath = homedir();
   } else if (pathPattern.startsWith("~/")) {
     normalizedPath = homedir() + pathPattern.slice(1);
-  } else if (pathPattern.startsWith("./") || pathPattern.startsWith("../")) {
-    normalizedPath = resolve(cwd, pathPattern);
   } else if (!isAbsolute(pathPattern)) {
-    normalizedPath = resolve(cwd, pathPattern);
+    normalizedPath = resolve(projectDir, pathPattern);
   }
   if (containsGlobChars(normalizedPath)) {
     const staticPrefix = normalizedPath.split(/[*?[\]]/)[0] ?? "";

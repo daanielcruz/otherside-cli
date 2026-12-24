@@ -17,6 +17,7 @@ import {
   LOOP_FILE_SENTINEL,
 } from "@/harness/skills/loop/prompts.ts";
 import { configRoot } from "@/kernel/std/fs/paths.ts";
+import { removeScratch } from "@/kernel/std/testing/remove-scratch.ts";
 
 let project: string;
 
@@ -34,7 +35,7 @@ beforeEach(() => {
 
 afterEach(() => {
   forgetDeliveredLoopInstructions();
-  rmSync(project, { recursive: true, force: true });
+  removeScratch(project);
   rmSync(join(configRoot(), "loop.md"), { force: true });
 });
 

@@ -109,6 +109,15 @@ export function cursorPosition(row: number, col: number): string {
 
 export const CURSOR_HOME = csi("H");
 
+export const REQUEST_TERMINAL_VERSION = csi(">q");
+
+export function repeatPreviousCell(count: number): string {
+  return count > 0 ? csi(count, "b") : "";
+}
+
+/** NEL advances to column zero of the following row in a single terminal action. */
+export const NEXT_LINE = `${ESC}E`;
+
 export function cursorMove(x: number, y: number): string {
   let result = "";
 

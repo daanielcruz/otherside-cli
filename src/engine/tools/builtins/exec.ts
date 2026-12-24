@@ -1,4 +1,5 @@
 import { appendFileSync, mkdirSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import type { Subprocess } from "bun";
 import { taskArtifactDirectory } from "@/engine/background/tasks/output-files.ts";
 import {
@@ -6,16 +7,19 @@ import {
   shouldUseSandbox,
   wrapWithSandbox,
 } from "@/engine/sandbox/manager.ts";
+import { getSandboxTmpdir } from "@/engine/sandbox/tmpdir.ts";
 import type { OutputProgress, SpillBuffer } from "@/engine/tools/_infra/spill-buffer.ts";
 import { isEnvTruthy } from "@/kernel/std/proc/env.ts";
 import { isWindows } from "@/kernel/std/proc/platform.ts";
+import { type GroupOwnership, stopProcessGroup } from "@/kernel/std/proc/process-groups/index.ts";
+import { spawnOwnedShell } from "@/kernel/std/proc/process-groups/spawn.ts";
+import { processShutdownStarted } from "@/kernel/std/proc/process-shutdown.ts";
 import { extglobDisableCommand, findShell, shellCommand } from "@/kernel/std/proc/shell.ts";
 import { getShellSnapshotPath } from "@/kernel/storage/shell-snapshot.ts";
+import { newCwdFilePath } from "./cwd.ts";
 import { bashOutputCap, truncationMarker } from "./output.ts";
 
-export const GRACE_PERIOD_MS = 1_500;
 export const POST_EXIT_DRAIN_MS = 100;
-export const BASH_PROGRESS_THRESHOLD_MS = 2_000;
 export const BASH_PROGRESS_INTERVAL_MS = 1_000;
 export const BASH_PROGRESS_TAIL_LINES = 5;
 export const BG_OUTPUT_FLUSH_MS = 250;
@@ -64,13 +68,31 @@ const NON_INTERACTIVE_ENV = nonInteractiveEnv();
 interface PrepareExecInput {
   command: string;
   dangerouslyDisableSandbox: boolean;
+  /** Whether the shell reports the folder it ends in, so the next command starts there. */
+  trackCwd: boolean;
+  /** The session's project folder, which a sandboxed command may write in. */
+  projectDir: string;
+  /**
+   * How the command's stderr reaches the reader: merged into stdout so one
+   * stream reads in order, or apart when only stdout is read as it comes.
+   */
+  stderr?: "merged" | "apart";
+}
+
+interface PreparedExec {
+  execCommand: string;
+  sandboxed: boolean;
+  logTag: string | null;
+  login: boolean;
+  /** Where the shell reports the folder it ends in; null when the folder is not tracked. */
   cwdFilePath: string | null;
 }
 
-export async function prepareExecCommand(
-  input: PrepareExecInput,
-): Promise<{ execCommand: string; sandboxed: boolean; logTag: string | null; login: boolean }> {
-  const { command, dangerouslyDisableSandbox, cwdFilePath } = input;
+export async function prepareExecCommand(input: PrepareExecInput): Promise<PreparedExec> {
+  const { command, dangerouslyDisableSandbox, trackCwd, projectDir, stderr = "merged" } = input;
+  const sandboxed = shouldUseSandbox({ command, dangerouslyDisableSandbox });
+  // A sandboxed shell may write only inside its own temporary folder, not the system one.
+  const cwdFilePath = trackCwd ? newCwdFilePath(sandboxed ? getSandboxTmpdir() : tmpdir()) : null;
   const snapshotPath = await getShellSnapshotPath();
   const shellPath = findShell() ?? "/bin/sh";
   const disableExtglob = extglobDisableCommand(shellPath);
@@ -82,20 +104,21 @@ export async function prepareExecCommand(
   // Merge the command's stderr into stdout at the fd level (`2>&1` on the group)
   // so the model reads one chronologically-interleaved stream. Capture the real
   // exit BEFORE the cwd probe: a trailing `pwd` resets `$?`, masking every
-  // non-`exit` failure (false/grep/tsc) to 0. The probe's own noise is dropped.
+  // non-`exit` failure (false/grep/tsc) to 0. Only successful commands publish a
+  // cwd for the next call; failed or interrupted commands keep the prior cwd.
+  const redirect = stderr === "merged" ? " 2>&1" : "";
   const innerCommand =
     cwdFilePath !== null
-      ? `{ ${core}\n} 2>&1\n__otherside_exit=$?\npwd -P >| ${shellQuote(cwdFilePath)} 2>/dev/null\nexit $__otherside_exit`
-      : `{ ${core}\n} 2>&1`;
+      ? `{ ${core}\n}${redirect}\n__otherside_exit=$?\nif [ "$__otherside_exit" -eq 0 ]; then pwd -P >| ${shellQuote(cwdFilePath)} 2>/dev/null; fi\nexit $__otherside_exit`
+      : `{ ${core}\n}${redirect}`;
   // No snapshot to source → run a login shell so the user's profile loads. Windows
   // snapshots are not supported yet, and Git Bash logout scripts can write terminal
   // control sequences into otherwise exact command output.
   const login = snapshotPath === null && !isWindows();
-  const sandboxed = shouldUseSandbox({ command, dangerouslyDisableSandbox });
-  if (!sandboxed) return { execCommand: innerCommand, sandboxed: false, logTag: null, login };
+  if (!sandboxed) return { execCommand: innerCommand, sandboxed, logTag: null, login, cwdFilePath };
   ensureSandboxMonitor();
-  const wrap = wrapWithSandbox(innerCommand, shellPath);
-  return { execCommand: wrap.wrapped, sandboxed: true, logTag: wrap.logTag, login };
+  const wrap = wrapWithSandbox({ command: innerCommand, binShell: shellPath, projectDir });
+  return { execCommand: wrap.wrapped, sandboxed, logTag: wrap.logTag, login, cwdFilePath };
 }
 
 export function shellSpawnEnvironment(
@@ -110,36 +133,29 @@ export function shellSpawnEnvironment(
 
 export function spawnShell(
   execCommand: string,
-  opts: { cwd: string; login?: boolean | undefined },
+  opts: { cwd: string; login?: boolean | undefined } & GroupOwnership,
 ): Subprocess<"ignore", "pipe", "pipe"> {
-  return Bun.spawn(shellCommand(execCommand, { login: !!opts.login }), {
-    stdin: "ignore",
-    stdout: "pipe",
-    stderr: "pipe",
-    env: shellSpawnEnvironment(),
-    cwd: opts.cwd,
-    detached: !isWindows(),
-    windowsHide: true,
-  });
+  if (processShutdownStarted()) throw new Error("Cannot start a shell during shutdown");
+  return spawnOwnedShell(
+    execCommand,
+    (script) => shellCommand(script, { login: !!opts.login }),
+    {
+      stdin: "ignore",
+      stdout: "pipe",
+      stderr: "pipe",
+      env: shellSpawnEnvironment(),
+      cwd: opts.cwd,
+    },
+    {
+      ownerId: opts.ownerId,
+      sessionId: opts.sessionId,
+      command: opts.command ?? execCommand,
+    },
+  );
 }
 
-export function killProcessTree(child: Subprocess, signal: "SIGTERM" | "SIGKILL"): void {
-  const pid = child.pid;
-  if (!isWindows() && typeof pid === "number") {
-    try {
-      process.kill(-pid, signal);
-      return;
-    } catch {}
-  }
-  try {
-    child.kill(signal);
-  } catch {}
-}
-
-export function scheduleKillEscalation(child: Subprocess): ReturnType<typeof setTimeout> {
-  const timer = setTimeout(() => killProcessTree(child, "SIGKILL"), GRACE_PERIOD_MS);
-  void child.exited.then(() => clearTimeout(timer));
-  return timer;
+export function terminateShell(child: Subprocess): Promise<void> {
+  return stopProcessGroup(child.pid);
 }
 
 interface StreamSink {

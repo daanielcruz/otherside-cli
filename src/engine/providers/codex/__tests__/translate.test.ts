@@ -3,6 +3,8 @@ import { PNG } from "pngjs";
 import { buildProvider } from "@/engine/contract/build.ts";
 import { accountFingerprint } from "@/engine/providers/_shared/account-identity.ts";
 import { streamErrorToHttpError } from "@/engine/providers/_shared/retry.ts";
+import { classifyProviderError } from "@/engine/transport/_infra/classify/classify.ts";
+import { classifyError } from "@/engine/transport/_infra/classify/error-classifier.ts";
 import type { ProviderEvent } from "@/kernel/std/types/events.ts";
 import type { Message } from "@/kernel/std/types/message.ts";
 import type { RequestContext } from "@/kernel/std/types/request.ts";
@@ -18,7 +20,7 @@ const CLASSIC_MODEL = "gpt-classic-fixture";
 function codexCtx(overrides: Partial<RequestContext>): RequestContext {
   return {
     provider: "codex",
-    model: "gpt-5.6-terra",
+    model: "gpt-6.1-terra",
     sessionId: "session-1",
     cwd: "/workspace/fixture",
     effort: "high",
@@ -28,6 +30,45 @@ function codexCtx(overrides: Partial<RequestContext>): RequestContext {
     ...overrides,
   } as unknown as RequestContext;
 }
+
+describe("ordered hook context", () => {
+  for (const model of [CLASSIC_MODEL, "gpt-6.1-terra"]) {
+    it(`keeps late system context in developer input without changing instructions for ${model}`, () => {
+      const messages: Message[] = [
+        { role: "system", content: [{ type: "text", text: "FIXED_ROOT" }] },
+        { role: "user", content: [{ type: "text", text: "queued prompt" }] },
+        {
+          role: "system",
+          content: [
+            { type: "text", text: "HOOK_ONE", reminder_type: "prompt_submit_context" },
+            { type: "text", text: "HOOK_TWO", reminder_type: "prompt_submit_context" },
+          ],
+        },
+      ];
+      const before = JSON.stringify(
+        translateRequestCodex(codexCtx({ model }), messages.slice(0, 2), []),
+      );
+      const body = translateRequestCodex(codexCtx({ model }), messages, []) as {
+        input: { role?: string; content?: { type: string; text?: string }[] }[];
+        instructions?: string;
+      };
+      const late = body.input.filter(
+        (item) =>
+          item.role === "developer" && item.content?.some((part) => part.text === "HOOK_ONE"),
+      );
+      expect(late).toHaveLength(1);
+      expect(late[0]?.content).toEqual([
+        { type: "input_text", text: "HOOK_ONE" },
+        { type: "input_text", text: "HOOK_TWO" },
+      ]);
+      expect(body.input.indexOf(late[0]!)).toBeGreaterThan(
+        body.input.findIndex((item) => item.role === "user"),
+      );
+      expect(body.instructions ?? "").not.toContain("HOOK_ONE");
+      expect(before).not.toContain("HOOK_ONE");
+    });
+  }
+});
 
 function opaquePng(width: number, height: number): Buffer {
   const png = new PNG({ width, height });
@@ -115,6 +156,86 @@ describe("translateRequestCodex reasoning transcript", () => {
     expect(body.store).toBe(false);
     expect(body.previous_response_id).toBeUndefined();
     expect((body.input as unknown[]).length).toBeGreaterThan(1);
+  });
+
+  it("does not infer assistant phase from tool calls or terminal position", () => {
+    const body = translateRequestCodex(
+      codexCtx({}),
+      [
+        { role: "user", content: [{ type: "text", text: "check status" }] },
+        {
+          role: "assistant",
+          content: [
+            { type: "text", text: "Running git status now." },
+            { type: "tool_use", id: "call_1", name: "Bash", input: { command: "git status" } },
+          ],
+        },
+        {
+          role: "user",
+          content: [{ type: "tool_result", tool_use_id: "call_1", content: "clean" }],
+        },
+        {
+          role: "assistant",
+          content: [{ type: "text", text: "The working tree is clean." }],
+        },
+      ],
+      [],
+    ) as { input: Array<Record<string, unknown>> };
+
+    const assistantMessages = body.input.filter(
+      (item) => item.type === "message" && item.role === "assistant",
+    );
+    expect(assistantMessages).toEqual([
+      {
+        type: "message",
+        id: expect.stringMatching(/^msg_/),
+        role: "assistant",
+        content: [{ type: "output_text", text: "Running git status now." }],
+      },
+      {
+        type: "message",
+        id: expect.stringMatching(/^msg_/),
+        role: "assistant",
+        content: [{ type: "output_text", text: "The working tree is clean." }],
+      },
+    ]);
+  });
+
+  it("preserves explicit block-level message phases as distinct message items", () => {
+    const body = translateRequestCodex(
+      codexCtx({}),
+      [
+        { role: "user", content: [{ type: "text", text: "explain" }] },
+        {
+          role: "assistant",
+          content: [
+            { type: "text", text: "First step.", phase: "commentary" },
+            { type: "text", text: "Final answer.", phase: "final_answer" },
+          ],
+        },
+      ],
+      [],
+    ) as { input: Array<Record<string, unknown>> };
+
+    const assistantMessages = body.input.filter(
+      (item) => item.type === "message" && item.role === "assistant",
+    );
+    expect(assistantMessages).toEqual([
+      {
+        type: "message",
+        id: expect.stringMatching(/^msg_/),
+        role: "assistant",
+        content: [{ type: "output_text", text: "First step." }],
+        phase: "commentary",
+      },
+      {
+        type: "message",
+        id: expect.stringMatching(/^msg_/),
+        role: "assistant",
+        content: [{ type: "output_text", text: "Final answer." }],
+        phase: "final_answer",
+      },
+    ]);
   });
 });
 
@@ -238,7 +359,7 @@ describe("codex encrypted_content rejection recovery", () => {
       { role: "user", content: [{ type: "text", text: "hi" }] },
       {
         role: "assistant",
-        producedModel: "gpt-5.6-terra",
+        producedModel: "gpt-6.1-terra",
         producedAccount: accountFingerprint("codex"),
         content: [
           { type: "thinking", text: "prior reasoning", signature: "Ep8I-STALE-BLOB-AQ==" },
@@ -341,7 +462,7 @@ describe("translateResponseCodex stream edge scenarios", () => {
     expect((thrown as { status: number }).status).toBe(400);
   });
 
-  it("response.incomplete yields usage then throws retryable 500 error", async () => {
+  it("response.incomplete yields usage then throws non-auto-retried 500 error for the manual retry panel", async () => {
     const events = [
       { type: "response.created", response: { id: "r1" } },
       {
@@ -378,6 +499,24 @@ describe("translateResponseCodex stream edge scenarios", () => {
     expect((thrown as { status: number }).status).toBe(500);
     expect((thrown as Error).message).toContain("incomplete response");
     expect((thrown as Error).message).toContain("max_output_tokens");
+    const decision = classifyProviderError(thrown, {
+      attempt: 1,
+      provider: "codex",
+      model: "gpt-6.1-terra",
+    });
+    expect(decision.kind).toBe("fail");
+    expect(config.recoverableError!(thrown, codexCtx({}), 1).kind).toBe("fail");
+    const meta = classifyError({
+      err: thrown,
+      decision,
+      provider: "codex",
+      model: "gpt-6.1-terra",
+      attempt: 1,
+      source: "stream-retry",
+    });
+    expect(meta.modal).toBe(true);
+    expect(meta.retryable).toBe(true);
+    expect(meta.actions?.map((a) => a.id)).toEqual(["retry", "switch-model", "cancel"]);
   });
 
   it("recovers a terminal function call missing only its final closer", async () => {
@@ -540,7 +679,7 @@ describe("translateResponseCodex stream edge scenarios", () => {
 });
 
 describe("translateRequestCodex images", () => {
-  it("marks direct user images with high detail", () => {
+  it("omits detail for Lite user images", () => {
     const messages: Message[] = [
       {
         role: "user",
@@ -560,7 +699,6 @@ describe("translateRequestCodex images", () => {
       {
         type: "input_image",
         image_url: "data:image/png;base64,aGVsbG8=",
-        detail: "high",
       },
     ]);
   });
@@ -601,11 +739,10 @@ describe("translateRequestCodex images", () => {
     expect(items[1]).toEqual({
       type: "input_image",
       image_url: "data:image/png;base64,aGVsbG8=",
-      detail: "high",
     });
   });
 
-  it("forces high detail on serialized input_image tool output", () => {
+  it("omits detail for serialized Lite image outputs", () => {
     const messages: Message[] = [
       {
         role: "user",
@@ -632,7 +769,6 @@ describe("translateRequestCodex images", () => {
       {
         type: "input_image",
         image_url: "data:image/png;base64,aGVsbG8=",
-        detail: "high",
       },
     ]);
   });
@@ -671,7 +807,7 @@ describe("translateRequestCodex images", () => {
     expect(Math.max(prepared.width, prepared.height)).toBeLessThanOrEqual(2048);
     expect(prepared.width * prepared.height).toBeLessThanOrEqual(2_560_000);
     expect(Buffer.from(encoded, "base64").length).toBeLessThanOrEqual(786_432);
-    expect(output[0]?.detail).toBe("high");
+    expect(output[0]).not.toHaveProperty("detail");
     expect(JSON.stringify(messages)).toContain(original);
   });
 
@@ -715,7 +851,7 @@ describe("translateRequestCodex images", () => {
 
 describe("translateRequestCodex Lite model formatting & enhancements", () => {
   it("Lite model request has developer-item instructions+tools, no top-level tools, parallel_tool_calls=false, reasoning.context='all_turns'", () => {
-    const ctx = codexCtx({ model: "gpt-5.6-terra" });
+    const ctx = codexCtx({ model: "gpt-6.1-terra" });
     const msgs: Message[] = [
       { role: "system", content: [{ type: "text", text: "sys instructions" }] },
       { role: "user", content: [{ type: "text", text: "user message" }] },
@@ -745,18 +881,25 @@ describe("translateRequestCodex Lite model formatting & enhancements", () => {
     expect(toolItem?.role).toBe("developer");
     expect(toolItem?.tools).toEqual([
       {
-        type: "function",
-        name: "test_tool",
-        description: "a test tool",
-        strict: false,
-        parameters: { type: "object", properties: { x: { type: "number" } } },
-      },
-      {
-        type: "function",
-        name: "WebSearch",
-        description: "search the web",
-        strict: false,
-        parameters: { type: "object", properties: { query: { type: "string" } } },
+        type: "namespace",
+        name: "functions",
+        description: "",
+        tools: [
+          {
+            type: "function",
+            name: "test_tool",
+            description: "a test tool",
+            strict: false,
+            parameters: { type: "object", properties: { x: { type: "number" } } },
+          },
+          {
+            type: "function",
+            name: "WebSearch",
+            description: "search the web",
+            strict: false,
+            parameters: { type: "object", properties: { query: { type: "string" } } },
+          },
+        ],
       },
     ]);
 
@@ -775,8 +918,52 @@ describe("translateRequestCodex Lite model formatting & enhancements", () => {
     expect(reasoning?.context).toBe("all_turns");
   });
 
+  it.each([
+    "gpt-6.2-astra",
+    CLASSIC_MODEL,
+  ])("%s sends each function tool as type, name, description, strict, parameters, with no schema dialect", (model) => {
+    const tools = [
+      {
+        name: "described",
+        description: "a described tool",
+        input_schema: {
+          $schema: "https://json-schema.org/draft/2020-12/schema",
+          type: "object",
+          properties: { x: { type: "number" } },
+        },
+      },
+      { name: "bare" },
+    ];
+
+    const request = translateRequestCodex(codexCtx({ model }), [], tools) as Record<
+      string,
+      unknown
+    >;
+    const additionalTools = (request.input as Array<Record<string, unknown>>).find(
+      (item) => item.type === "additional_tools",
+    );
+    const wireTools = (
+      additionalTools
+        ? (additionalTools.tools as Array<{ tools: unknown[] }>)[0]?.tools
+        : (request.tools as unknown[])
+    ) as Array<Record<string, unknown>>;
+    const functions = wireTools.filter((tool) => tool.type === "function");
+
+    for (const tool of functions) {
+      expect(Object.keys(tool)).toEqual(["type", "name", "description", "strict", "parameters"]);
+    }
+    expect(functions[0]?.parameters).toEqual({
+      type: "object",
+      properties: { x: { type: "number" } },
+    });
+    expect(functions[1]).toMatchObject({
+      description: "",
+      parameters: { type: "object", properties: {} },
+    });
+  });
+
   it("Lite models replay WebSearch calls and results instead of dropping them", () => {
-    const ctx = codexCtx({ model: "gpt-5.6-terra" });
+    const ctx = codexCtx({ model: "gpt-6.1-terra" });
     const msgs: Message[] = [
       { role: "user", content: [{ type: "text", text: "find docs" }] },
       {
@@ -883,8 +1070,8 @@ describe("translateRequestCodex Lite model formatting & enhancements", () => {
     const reqNoPriority = translateRequestCodex(ctxNoPriority, [], []) as Record<string, unknown>;
     expect(reqNoPriority.service_tier).toBeUndefined();
 
-    // Model "gpt-5.6-terra" has priority service tier (serviceTiers: ["priority"])
-    const ctxWithPriority = codexCtx({ model: "gpt-5.6-terra", fastMode: true });
+    // Model "gpt-6.1-terra" has priority service tier (serviceTiers: ["priority"])
+    const ctxWithPriority = codexCtx({ model: "gpt-6.1-terra", fastMode: true });
     const reqWithPriority = translateRequestCodex(ctxWithPriority, [], []) as Record<
       string,
       unknown
@@ -893,12 +1080,12 @@ describe("translateRequestCodex Lite model formatting & enhancements", () => {
   });
 
   it("reasoning item replayed across codex model switch, still dropped on account mismatch", () => {
-    // Replayed across model switch: e.g. producedModel = "gpt-5.6-terra", currentModel = "gpt-5.6-terra"
+    // Replayed across model switch: e.g. producedModel = "gpt-6.1-terra", currentModel = "gpt-6.1-terra"
     const currentAccount = accountFingerprint("codex");
     const msgs: Message[] = [
       {
         role: "assistant",
-        producedModel: "gpt-5.6-terra",
+        producedModel: "gpt-6.1-terra",
         producedBy: "codex",
         producedAccount: currentAccount,
         content: [{ type: "thinking", text: "prior reasoning", signature: "signature-123" }],
@@ -906,7 +1093,7 @@ describe("translateRequestCodex Lite model formatting & enhancements", () => {
     ];
 
     // Case 1: same account, different model -> should be replayed (since both are codex)
-    const ctx = codexCtx({ model: "gpt-5.6-terra" });
+    const ctx = codexCtx({ model: "gpt-6.1-terra" });
     const request1 = translateRequestCodex(ctx, msgs, []) as Record<string, unknown>;
     const input1 = request1.input as Array<Record<string, unknown>>;
     const reasoning1 = input1.find((item) => item.type === "reasoning");
@@ -929,7 +1116,7 @@ describe("translateRequestCodex Lite model formatting & enhancements", () => {
     const msgsAccountMismatch: Message[] = [
       {
         role: "assistant",
-        producedModel: "gpt-5.6-terra",
+        producedModel: "gpt-6.1-terra",
         producedBy: "codex",
         producedAccount: "other-account",
         content: [{ type: "thinking", text: "prior reasoning", signature: "signature-123" }],

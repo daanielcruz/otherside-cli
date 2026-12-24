@@ -1,10 +1,13 @@
 import { readFileSync } from "node:fs";
-import { basename, extname } from "node:path";
+import { extname } from "node:path";
 import { listRunning as bgListRunning } from "@/engine/background/tasks/background.ts";
 import { estimateFileTokens } from "@/engine/session/compact/token-count.ts";
 import { formatNumberedLines } from "@/engine/tools/builtins/read/read.ts";
 import { MAIN_SCOPE, readSetEntries } from "@/engine/tools/builtins/read/state.ts";
+import { getTrackedCwd } from "@/kernel/std/state/cwd-state.ts";
 import type { ContentBlock } from "@/kernel/std/types/message.ts";
+import { collectMemoryFiles } from "@/kernel/storage/memory/loader.ts";
+import { canonicalize } from "@/kernel/storage/memory/walker.ts";
 import { isPreservedImageBlock, type PreservedImageEntry } from "./preserved-image-ledger.ts";
 
 const POST_COMPACT_MAX_FILES = 5;
@@ -16,10 +19,21 @@ const POST_COMPACT_TOKEN_BUDGET = 50_000;
 // breaker, and disables auto-compaction for the rest of the session.
 export const POST_COMPACT_MAX_IMAGES = 5;
 
-const MEMORY_FILE_BASENAMES = new Set(["OTHERSIDE.md"]);
+/** Instruction files the session loads on its own come back with the prompt, not as reads. */
+function sessionInstructionPaths(cwd?: string): Set<string> {
+  try {
+    return new Set(
+      collectMemoryFiles(cwd ?? getTrackedCwd()).map((file) => canonicalize(file.path)),
+    );
+  } catch {
+    return new Set();
+  }
+}
 
-function isExcludedFromCompactRestore(path: string): boolean {
-  return MEMORY_FILE_BASENAMES.has(basename(path));
+export interface PostCompactRehydrationOptions {
+  readScope?: string | null | undefined;
+  taskOwnerId?: string | null | undefined;
+  cwd?: string | undefined;
 }
 
 export interface RestoredFile {
@@ -29,6 +43,8 @@ export interface RestoredFile {
 
 export interface PostCompactRehydration {
   blocks: ContentBlock[];
+  /** The blocks that are read from live state, as text; the preserved images follow them. */
+  liveTexts: string[];
   restoredFiles: RestoredFile[];
 }
 
@@ -44,12 +60,16 @@ export function collectImageBlocks(messages: { content: ContentBlock[] }[]): Con
 
 export function buildPostCompactRehydration(
   preservedImages: PreservedImageEntry[] = [],
+  options?: PostCompactRehydrationOptions,
 ): PostCompactRehydration {
-  const blocks: ContentBlock[] = [];
-  const recent = recentFilesRehydration();
-  if (recent) blocks.push(recent.block);
-  const bgInventory = buildBgAgentInventoryBlock();
-  if (bgInventory) blocks.push({ type: "text", text: bgInventory });
+  const liveTexts: string[] = [];
+  const readScope = options?.readScope === undefined ? MAIN_SCOPE : options.readScope;
+  const recent = readScope === null ? null : recentFilesRehydration(readScope, options?.cwd);
+  if (recent) liveTexts.push(recent.text);
+  const taskOwnerId = options?.taskOwnerId;
+  const bgInventory = taskOwnerId === null ? null : buildBgAgentInventoryBlock(taskOwnerId);
+  if (bgInventory) liveTexts.push(bgInventory);
+  const blocks: ContentBlock[] = liveTexts.map((text) => ({ type: "text", text }));
   // Unresolved references never reach the model: only full image blocks pass.
   const fullImages = preservedImages.filter(isPreservedImageBlock);
   const keptImages =
@@ -63,19 +83,23 @@ export function buildPostCompactRehydration(
     });
     for (const img of keptImages) blocks.push(img);
   }
-  return { blocks, restoredFiles: recent?.restoredFiles ?? [] };
+  return { blocks, liveTexts, restoredFiles: recent?.restoredFiles ?? [] };
 }
 
-function recentFilesRehydration(): { block: ContentBlock; restoredFiles: RestoredFile[] } | null {
+function recentFilesRehydration(
+  readScope: string,
+  cwd?: string,
+): { text: string; restoredFiles: RestoredFile[] } | null {
   let entries: { path: string; mtime: number }[];
   try {
-    entries = readSetEntries(MAIN_SCOPE);
+    entries = readSetEntries(readScope);
   } catch {
     return null;
   }
   if (entries.length === 0) return null;
+  const instructionPaths = sessionInstructionPaths(cwd);
   const sorted = entries
-    .filter((entry) => !isExcludedFromCompactRestore(entry.path))
+    .filter((entry) => !instructionPaths.has(canonicalize(entry.path)))
     .sort((a, b) => b.mtime - a.mtime)
     .slice(0, POST_COMPACT_MAX_FILES);
   if (sorted.length === 0) return null;
@@ -91,10 +115,7 @@ function recentFilesRehydration(): { block: ContentBlock; restoredFiles: Restore
     if (tokenBudget <= 0) break;
   }
   return {
-    block: {
-      type: "text",
-      text: `<post-compact-rehydration>\n<files-recently-read>\n${sections.join("\n")}\n</files-recently-read>\n</post-compact-rehydration>`,
-    },
+    text: `<post-compact-rehydration>\n<files-recently-read>\n${sections.join("\n")}\n</files-recently-read>\n</post-compact-rehydration>`,
     restoredFiles,
   };
 }
@@ -122,9 +143,13 @@ function readEntryBody(path: string, tokenBudget: number): string {
   }
 }
 
-function buildBgAgentInventoryBlock(): string | null {
+function buildBgAgentInventoryBlock(taskOwnerId?: string): string | null {
   try {
-    const running = bgListRunning();
+    const allRunning = bgListRunning();
+    const running =
+      taskOwnerId === undefined
+        ? allRunning
+        : allRunning.filter((t) => t.ownerId === taskOwnerId && t.id !== taskOwnerId);
     if (running.length === 0) return null;
     const lines = running.map(
       (t) => `- ${t.kind} ${t.id}: ${t.agentName}${t.description ? ` — ${t.description}` : ""}`,

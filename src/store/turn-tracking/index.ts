@@ -1,5 +1,5 @@
 import type { ForkEvent } from "@/kernel/std/types/events.ts";
-import type { ProviderModelRoute } from "@/kernel/std/types/provider-ids.ts";
+import type { AgentRunRoute } from "@/kernel/std/types/provider-ids.ts";
 import type { MutableRef } from "@/kernel/std/types/state.ts";
 
 // Per-turn transcript + agent-call bookkeeping. These handles track the live
@@ -9,7 +9,7 @@ import type { MutableRef } from "@/kernel/std/types/state.ts";
 export const transcriptSeqRef: MutableRef<number> = { current: 0 };
 export const currentAgentCallIdRef: MutableRef<string | null> = { current: null };
 export const forkToCallIdRef: MutableRef<Map<string, string>> = { current: new Map() };
-export const agentModelByCallIdRef: MutableRef<Map<string, ProviderModelRoute>> = {
+export const agentModelByCallIdRef: MutableRef<Map<string, AgentRunRoute>> = {
   current: new Map(),
 };
 export const activeToolsRef: MutableRef<number> = { current: 0 };

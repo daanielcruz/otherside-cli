@@ -1,14 +1,16 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { clear as clearPlugins, register } from "@/engine/plugins/registry.ts";
+import { type IsolatedTestEnv, isolateTestEnv } from "@/kernel/std/testing/isolate-env.ts";
+import { removeScratch } from "@/kernel/std/testing/remove-scratch.ts";
 import { findAvailableTheme, listAvailableThemes } from "@/ui/theme/custom/catalog.ts";
 
 // Owned by this file: the suite shares one process, so the registry and the
 // config dir another file set are that file's to restore.
 let base: string;
-let priorConfigDir: string | undefined;
+let isolatedEnv: IsolatedTestEnv | undefined;
 
 function writeTheme(dir: string, slug: string, name: string): void {
   mkdirSync(dir, { recursive: true });
@@ -33,16 +35,21 @@ function registerPlugin(name: string): string {
 
 beforeEach(() => {
   base = mkdtempSync(join(tmpdir(), "otherside-theme-catalog-"));
-  priorConfigDir = process.env.OTHERSIDE_CONFIG_DIR;
-  process.env.OTHERSIDE_CONFIG_DIR = join(base, "config");
+  const configDir = join(base, "config");
+  isolatedEnv = isolateTestEnv({
+    root: base,
+    homeDir: join(base, "home"),
+    configDir,
+    remoteHomeDir: configDir,
+  });
   clearPlugins();
 });
 
 afterEach(() => {
   clearPlugins();
-  if (priorConfigDir === undefined) delete process.env.OTHERSIDE_CONFIG_DIR;
-  else process.env.OTHERSIDE_CONFIG_DIR = priorConfigDir;
-  rmSync(base, { recursive: true, force: true });
+  isolatedEnv?.restore();
+  isolatedEnv = undefined;
+  removeScratch(base);
 });
 
 describe("what the picker can offer", () => {

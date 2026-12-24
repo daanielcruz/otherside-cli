@@ -3,7 +3,9 @@ import {
   normalizeEnabledPlugins,
   normalizeFastModeByProvider,
   normalizeHooksConfig,
+  normalizeImageGenerator,
   normalizeOptionalProviderId,
+  normalizeSearchFallback,
   normalizeStatuslineConfig,
   normalizeWorkflowSizeClass,
   type SettingsPermissions,
@@ -11,6 +13,9 @@ import {
   type UserConfig,
 } from "@/kernel/config/config.ts";
 import { normalizeEditorMode } from "@/kernel/config/editor-mode.ts";
+import { normalizeJobLists } from "@/kernel/config/job-lists.ts";
+import { isNotificationChannel } from "@/kernel/config/notification-channels.ts";
+import { parseHostedSearchSettings } from "@/kernel/config/search.ts";
 import type {
   AnySettingDescriptor,
   SettingDescriptor,
@@ -18,14 +23,38 @@ import type {
 import type { ThemeSetting } from "@/kernel/config/theme-names.ts";
 import type { McpServerPolicyEntry } from "@/kernel/mcp/protocol/types.ts";
 import { EFFORT_LEVEL_VALUES } from "@/kernel/std/types/effort.ts";
-import { isOrchestrationMode } from "@/kernel/std/types/orchestration-mode.ts";
-import {
-  isImageGeneratorSelection,
-  isVoiceProviderSelection,
-} from "@/kernel/std/types/provider-ids.ts";
+import { isVoiceProviderSelection } from "@/kernel/std/types/provider-ids.ts";
+
+import { isDuplexMode } from "@/kernel/std/types/voice-duplex.ts";
+import { spokenLanguageTag } from "@/kernel/std/types/voice-language.ts";
+import { isRecord } from "@/kernel/std/value-guards.ts";
 
 function setting<K extends keyof UserConfig>(d: SettingDescriptor<K>): SettingDescriptor<K> {
   return d;
+}
+
+const heldUntilTrusted = (): undefined => undefined;
+
+/** Only switching a plugin off applies before trust; switching one on waits. */
+function disabledPluginsOnly(value: unknown): Record<string, boolean> | undefined {
+  const disabled = Object.entries(normalizeEnabledPlugins(value) ?? {}).filter(
+    ([, enabled]) => !enabled,
+  );
+  return disabled.length > 0 ? Object.fromEntries(disabled) : undefined;
+}
+
+/** Deny and ask rules apply before trust; allow rules and extra folders wait. */
+export function restrictingRulesOnly(value: unknown): SettingsPermissions | undefined {
+  if (!isRecord(value)) return undefined;
+  const restricting: SettingsPermissions = {};
+  for (const behavior of ["deny", "ask"] as const) {
+    const patterns = value[behavior];
+    if (!Array.isArray(patterns)) continue;
+    restricting[behavior] = patterns.filter(
+      (pattern): pattern is string => typeof pattern === "string",
+    );
+  }
+  return Object.keys(restricting).length > 0 ? restricting : undefined;
 }
 
 const isBool = (v: unknown): boolean | undefined => (typeof v === "boolean" ? v : undefined);
@@ -65,6 +94,19 @@ export const SETTING_REGISTRY: readonly AnySettingDescriptor[] = [
   setting({ key: "autoCompact", scopes: ["user"], merge: "override", validate: isBool }),
   setting({ key: "showTips", scopes: ["user"], merge: "override", validate: isBool }),
   setting({
+    key: "preferredNotifChannel",
+    scopes: ["user", "project", "local", "session", "policy"],
+    merge: "override",
+    validate: (value) => (isNotificationChannel(value) ? value : undefined),
+  }),
+  setting({
+    key: "messageIdleNotifThresholdMs",
+    scopes: ["user"],
+    merge: "override",
+    validate: (value) =>
+      typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : undefined,
+  }),
+  setting({
     key: "showThinkingSummaries",
     scopes: ["user", "session"],
     merge: "override",
@@ -82,7 +124,7 @@ export const SETTING_REGISTRY: readonly AnySettingDescriptor[] = [
     key: "imageGenProvider",
     scopes: ["user"],
     merge: "override",
-    validate: (v) => (isImageGeneratorSelection(v) ? v : undefined),
+    validate: normalizeImageGenerator,
   }),
   setting({
     key: "voiceProvider",
@@ -90,16 +132,54 @@ export const SETTING_REGISTRY: readonly AnySettingDescriptor[] = [
     merge: "override",
     validate: (v) => (isVoiceProviderSelection(v) ? v : undefined),
   }),
+  setting({ key: "voiceInputDevice", scopes: ["user"], merge: "override", validate: isString }),
+  setting({ key: "voiceOutputDevice", scopes: ["user"], merge: "override", validate: isString }),
+  setting({
+    key: "voiceDuplex",
+    scopes: ["user"],
+    merge: "override",
+    validate: (v) => (isDuplexMode(v) ? v : undefined),
+  }),
+  setting({
+    key: "voiceSpeed",
+    scopes: ["user"],
+    merge: "override",
+    validate: (value) =>
+      typeof value === "number" && Number.isFinite(value) && value > 0 ? value : undefined,
+  }),
+  setting({
+    key: "voiceLanguage",
+    scopes: ["user"],
+    merge: "override",
+    validate: spokenLanguageTag,
+  }),
+  setting({ key: "voiceStyle", scopes: ["user"], merge: "override", validate: isString }),
+  setting({ key: "antigravityVoice", scopes: ["user"], merge: "override", validate: isString }),
+  setting({
+    key: "webSearchFallbackProvider",
+    scopes: ["user"],
+    merge: "override",
+    validate: normalizeSearchFallback,
+  }),
+  setting({
+    key: "xaiSearch",
+    scopes: ["user", "project", "local", "session", "policy"],
+    merge: "override",
+    validate: parseHostedSearchSettings,
+  }),
   setting({ key: "memoryRecall", scopes: ["user"], merge: "override", validate: isBool }),
   setting({ key: "autoMemoryEnabled", scopes: ["user"], merge: "override", validate: isBool }),
-  setting({ key: "ultracode", scopes: ["user"], merge: "override", validate: isBool }),
   setting({
-    key: "workflowKeywordTrigger",
+    key: "instructionFileExcludes",
     scopes: ["user", "project", "local", "policy"],
-    merge: "override",
-    validate: isBool,
+    merge: "union",
+    validate: (v) =>
+      Array.isArray(v) ? v.filter((s): s is string => typeof s === "string") : undefined,
   }),
+  setting({ key: "ultracode", scopes: ["user"], merge: "override", validate: isBool }),
+  setting({ key: "goalTools", scopes: ["user"], merge: "override", validate: isBool }),
   setting({ key: "enableWorkflows", scopes: ["user"], merge: "override", validate: isBool }),
+  setting({ key: "parallelTasks", scopes: ["user"], merge: "override", validate: isBool }),
   setting({
     key: "workflowSizeGuideline",
     scopes: ["user"],
@@ -126,15 +206,11 @@ export const SETTING_REGISTRY: readonly AnySettingDescriptor[] = [
     key: "cleanupPeriodDays",
     scopes: ["user"],
     merge: "override",
+    // 0 turns retention off: nothing expires.
     validate: (v) =>
-      typeof v === "number" && Number.isFinite(v) && v > 0 ? Math.floor(v) : undefined,
+      typeof v === "number" && Number.isFinite(v) && v >= 0 ? Math.floor(v) : undefined,
   }),
-  setting({
-    key: "orchestrationMode",
-    scopes: ["user"],
-    merge: "override",
-    validate: (v) => (isOrchestrationMode(v) ? v : undefined),
-  }),
+  setting({ key: "multiProvider", scopes: ["user"], merge: "override", validate: isBool }),
   setting({
     key: "statusline",
     scopes: ["user"],
@@ -158,7 +234,9 @@ export const SETTING_REGISTRY: readonly AnySettingDescriptor[] = [
     scopes: ["user", "project", "local", "session", "policy"],
     merge: "map-override",
     validate: normalizeEnabledPlugins,
+    beforeTrust: disabledPluginsOnly,
   }),
+  setting({ key: "jobs", scopes: ["user"], merge: "override", validate: normalizeJobLists }),
   setting({
     key: "imageParserModel",
     scopes: ["user"],
@@ -188,6 +266,12 @@ export const SETTING_REGISTRY: readonly AnySettingDescriptor[] = [
     scopes: ["user", "session"],
     merge: "override",
     validate: (v) => (typeof v === "string" && v.length > 0 ? v : undefined),
+  }),
+  setting({
+    key: "conversationFallbackProvider",
+    scopes: ["user"],
+    merge: "override",
+    validate: normalizeOptionalProviderId,
   }),
   setting({
     key: "imageParserProvider",
@@ -256,9 +340,10 @@ export const SETTING_REGISTRY: readonly AnySettingDescriptor[] = [
   // event run after the user's, and policy hooks after both.
   setting({
     key: "hooks",
-    scopes: ["user", "project", "local", "policy"],
+    scopes: ["user", "project", "local", "session", "policy"],
     merge: "map-append",
     validate: normalizeHooksConfig,
+    beforeTrust: heldUntilTrusted,
   }),
 
   // Set-union across user + project + local.
@@ -327,6 +412,7 @@ export const SETTING_REGISTRY: readonly AnySettingDescriptor[] = [
     scopes: ["user", "project", "local", "policy"],
     merge: "override",
     validate: (v) => (isPlainObject(v) ? (v as SettingsPermissions) : undefined),
+    beforeTrust: restrictingRulesOnly,
   }),
 ];
 

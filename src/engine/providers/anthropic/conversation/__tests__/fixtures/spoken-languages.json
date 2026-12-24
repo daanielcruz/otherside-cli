@@ -1,0 +1,954 @@
+[
+  {
+    "code": "en",
+    "name": "English",
+    "voices": [
+      {
+        "id": "buttery",
+        "name": "Buttery",
+        "gender": "male"
+      },
+      {
+        "id": "airy",
+        "name": "Airy",
+        "gender": "female"
+      },
+      {
+        "id": "mellow",
+        "name": "Mellow",
+        "gender": "male"
+      },
+      {
+        "id": "glassy",
+        "name": "Glassy",
+        "gender": "female"
+      },
+      {
+        "id": "rounded",
+        "name": "Rounded",
+        "gender": "female"
+      }
+    ]
+  },
+  {
+    "code": "en-IN",
+    "name": "English (India)",
+    "voices": [
+      {
+        "id": "buttery",
+        "name": "Buttery",
+        "gender": "male"
+      },
+      {
+        "id": "airy",
+        "name": "Airy",
+        "gender": "female"
+      },
+      {
+        "id": "mellow",
+        "name": "Mellow",
+        "gender": "male"
+      },
+      {
+        "id": "glassy",
+        "name": "Glassy",
+        "gender": "female"
+      },
+      {
+        "id": "rounded",
+        "name": "Rounded",
+        "gender": "female"
+      }
+    ]
+  },
+  {
+    "code": "en-GB",
+    "name": "English (United Kingdom)",
+    "voices": [
+      {
+        "id": "buttery",
+        "name": "Buttery",
+        "gender": "male"
+      },
+      {
+        "id": "airy",
+        "name": "Airy",
+        "gender": "female"
+      },
+      {
+        "id": "mellow",
+        "name": "Mellow",
+        "gender": "male"
+      },
+      {
+        "id": "glassy",
+        "name": "Glassy",
+        "gender": "female"
+      },
+      {
+        "id": "rounded",
+        "name": "Rounded",
+        "gender": "female"
+      }
+    ]
+  },
+  {
+    "code": "am",
+    "name": "Amharic",
+    "voices": [
+      {
+        "id": "am-c",
+        "name": "ለስላሳ",
+        "gender": "female"
+      },
+      {
+        "id": "am-b",
+        "name": "ግልጽ",
+        "gender": "male"
+      }
+    ]
+  },
+  {
+    "code": "ar",
+    "name": "Arabic",
+    "voices": [
+      {
+        "id": "ar-a",
+        "name": "صافٍ",
+        "gender": "male"
+      }
+    ]
+  },
+  {
+    "code": "be",
+    "name": "Belarusian",
+    "voices": [
+      {
+        "id": "be-c",
+        "name": "Мяккі",
+        "gender": "female"
+      },
+      {
+        "id": "be-b",
+        "name": "Ясны",
+        "gender": "male"
+      }
+    ]
+  },
+  {
+    "code": "bs",
+    "name": "Bosnian",
+    "voices": [
+      {
+        "id": "bs-b",
+        "name": "Jasan",
+        "gender": "male"
+      },
+      {
+        "id": "bs-a",
+        "name": "Blag",
+        "gender": "female"
+      }
+    ]
+  },
+  {
+    "code": "bg",
+    "name": "Bulgarian",
+    "voices": [
+      {
+        "id": "bg-b",
+        "name": "Мек",
+        "gender": "female"
+      },
+      {
+        "id": "bg-d",
+        "name": "Ясен",
+        "gender": "male"
+      }
+    ]
+  },
+  {
+    "code": "yue",
+    "name": "Cantonese",
+    "voices": [
+      {
+        "id": "yue-seonhau",
+        "name": "醇厚",
+        "gender": "female"
+      },
+      {
+        "id": "yue-mingloeng",
+        "name": "明亮",
+        "gender": "female"
+      }
+    ]
+  },
+  {
+    "code": "ca",
+    "name": "Catalan",
+    "voices": [
+      {
+        "id": "ca-b",
+        "name": "Suau",
+        "gender": "female"
+      },
+      {
+        "id": "ca-c",
+        "name": "Clara",
+        "gender": "male"
+      }
+    ]
+  },
+  {
+    "code": "zh-CN",
+    "name": "Chinese (Mandarin)",
+    "voices": [
+      {
+        "id": "zh-CN-rouhe",
+        "name": "柔和",
+        "gender": "male"
+      },
+      {
+        "id": "zh-CN-mingkuai",
+        "name": "明快",
+        "gender": "female"
+      }
+    ]
+  },
+  {
+    "code": "hr",
+    "name": "Croatian",
+    "voices": [
+      {
+        "id": "hr-a",
+        "name": "Blag",
+        "gender": "female"
+      },
+      {
+        "id": "hr-d",
+        "name": "Jasan",
+        "gender": "male"
+      }
+    ]
+  },
+  {
+    "code": "cs",
+    "name": "Czech",
+    "voices": [
+      {
+        "id": "cs-c",
+        "name": "Jemný",
+        "gender": "female"
+      },
+      {
+        "id": "cs-a",
+        "name": "Jasný",
+        "gender": "male"
+      }
+    ]
+  },
+  {
+    "code": "da",
+    "name": "Danish",
+    "voices": [
+      {
+        "id": "da-a",
+        "name": "Blid",
+        "gender": "female"
+      },
+      {
+        "id": "da-d",
+        "name": "Klar",
+        "gender": "male"
+      }
+    ]
+  },
+  {
+    "code": "nl",
+    "name": "Dutch",
+    "voices": [
+      {
+        "id": "nl-d",
+        "name": "Helder",
+        "gender": "male"
+      },
+      {
+        "id": "nl-b",
+        "name": "Zacht",
+        "gender": "female"
+      }
+    ]
+  },
+  {
+    "code": "arz",
+    "name": "Egyptian Arabic",
+    "voices": [
+      {
+        "id": "arz-b",
+        "name": "صافي",
+        "gender": "male"
+      },
+      {
+        "id": "arz-d",
+        "name": "ناعم",
+        "gender": "female"
+      }
+    ]
+  },
+  {
+    "code": "et",
+    "name": "Estonian",
+    "voices": [
+      {
+        "id": "et-b",
+        "name": "Selge",
+        "gender": "male"
+      },
+      {
+        "id": "et-a",
+        "name": "Mahe",
+        "gender": "female"
+      }
+    ]
+  },
+  {
+    "code": "fi",
+    "name": "Finnish",
+    "voices": [
+      {
+        "id": "fi-a",
+        "name": "Kirkas",
+        "gender": "male"
+      },
+      {
+        "id": "fi-d",
+        "name": "Pehmeä",
+        "gender": "female"
+      }
+    ]
+  },
+  {
+    "code": "fr",
+    "name": "French",
+    "voices": [
+      {
+        "id": "fr-douce",
+        "name": "Douce",
+        "gender": "female"
+      },
+      {
+        "id": "fr-claire",
+        "name": "Claire",
+        "gender": "male"
+      }
+    ]
+  },
+  {
+    "code": "fr-CA",
+    "name": "French (Canada)",
+    "voices": [
+      {
+        "id": "fr-CA-douce",
+        "name": "Douce",
+        "gender": "female"
+      },
+      {
+        "id": "fr-CA-claire",
+        "name": "Claire",
+        "gender": "male"
+      }
+    ]
+  },
+  {
+    "code": "de",
+    "name": "German",
+    "voices": [
+      {
+        "id": "de-hell",
+        "name": "Hell",
+        "gender": "male"
+      },
+      {
+        "id": "de-sanft",
+        "name": "Sanft",
+        "gender": "female"
+      }
+    ]
+  },
+  {
+    "code": "de-AT",
+    "name": "German (Austria)",
+    "voices": [
+      {
+        "id": "de-AT-hell",
+        "name": "Hell",
+        "gender": "male"
+      },
+      {
+        "id": "de-AT-sanft",
+        "name": "Sanft",
+        "gender": "female"
+      }
+    ]
+  },
+  {
+    "code": "el",
+    "name": "Greek",
+    "voices": [
+      {
+        "id": "el-a",
+        "name": "Απαλή",
+        "gender": "female"
+      },
+      {
+        "id": "el-d",
+        "name": "Καθαρή",
+        "gender": "male"
+      }
+    ]
+  },
+  {
+    "code": "he",
+    "name": "Hebrew",
+    "voices": [
+      {
+        "id": "he-b",
+        "name": "צלול",
+        "gender": "male"
+      },
+      {
+        "id": "he-a",
+        "name": "רך",
+        "gender": "female"
+      }
+    ]
+  },
+  {
+    "code": "hi",
+    "name": "Hindi",
+    "voices": [
+      {
+        "id": "hi-shant",
+        "name": "शांत",
+        "gender": "male"
+      },
+      {
+        "id": "hi-ujjwal",
+        "name": "उज्ज्वल",
+        "gender": "female"
+      }
+    ]
+  },
+  {
+    "code": "hu",
+    "name": "Hungarian",
+    "voices": [
+      {
+        "id": "hu-b",
+        "name": "Lágy",
+        "gender": "female"
+      },
+      {
+        "id": "hu-a",
+        "name": "Tiszta",
+        "gender": "male"
+      }
+    ]
+  },
+  {
+    "code": "id",
+    "name": "Indonesian",
+    "voices": [
+      {
+        "id": "id-lembut",
+        "name": "Lembut",
+        "gender": "female"
+      },
+      {
+        "id": "id-ringan",
+        "name": "Ringan",
+        "gender": "male"
+      }
+    ]
+  },
+  {
+    "code": "it",
+    "name": "Italian",
+    "voices": [
+      {
+        "id": "it-dolce",
+        "name": "Dolce",
+        "gender": "male"
+      },
+      {
+        "id": "it-chiara",
+        "name": "Chiara",
+        "gender": "female"
+      }
+    ]
+  },
+  {
+    "code": "ja",
+    "name": "Japanese",
+    "voices": [
+      {
+        "id": "ja-maroyaka",
+        "name": "まろやか",
+        "gender": "male"
+      },
+      {
+        "id": "ja-akarui",
+        "name": "明るい",
+        "gender": "female"
+      }
+    ]
+  },
+  {
+    "code": "kn",
+    "name": "Kannada",
+    "voices": [
+      {
+        "id": "kn-d",
+        "name": "ಮೃದು",
+        "gender": "female"
+      },
+      {
+        "id": "kn-b",
+        "name": "ಸ್ಪಷ್ಟ",
+        "gender": "male"
+      }
+    ]
+  },
+  {
+    "code": "ko",
+    "name": "Korean",
+    "voices": [
+      {
+        "id": "ko-balgeun",
+        "name": "밝은",
+        "gender": "male"
+      },
+      {
+        "id": "ko-chabunhan",
+        "name": "차분한",
+        "gender": "female"
+      }
+    ]
+  },
+  {
+    "code": "lv",
+    "name": "Latvian",
+    "voices": [
+      {
+        "id": "lv-c",
+        "name": "Maiga",
+        "gender": "female"
+      },
+      {
+        "id": "lv-d",
+        "name": "Skaidra",
+        "gender": "male"
+      }
+    ]
+  },
+  {
+    "code": "mk",
+    "name": "Macedonian",
+    "voices": [
+      {
+        "id": "mk-a",
+        "name": "Мек",
+        "gender": "female"
+      },
+      {
+        "id": "mk-d",
+        "name": "Јасен",
+        "gender": "male"
+      }
+    ]
+  },
+  {
+    "code": "ms",
+    "name": "Malay",
+    "voices": [
+      {
+        "id": "ms-a",
+        "name": "Lembut",
+        "gender": "female"
+      },
+      {
+        "id": "ms-c",
+        "name": "Jernih",
+        "gender": "male"
+      }
+    ]
+  },
+  {
+    "code": "mr",
+    "name": "Marathi",
+    "voices": [
+      {
+        "id": "mr-d",
+        "name": "मृदू",
+        "gender": "female"
+      },
+      {
+        "id": "mr-b",
+        "name": "स्पष्ट",
+        "gender": "male"
+      }
+    ]
+  },
+  {
+    "code": "no",
+    "name": "Norwegian",
+    "voices": [
+      {
+        "id": "no-c",
+        "name": "Klar",
+        "gender": "male"
+      },
+      {
+        "id": "no-a",
+        "name": "Myk",
+        "gender": "female"
+      }
+    ]
+  },
+  {
+    "code": "fa",
+    "name": "Persian",
+    "voices": [
+      {
+        "id": "fa-d",
+        "name": "ملایم",
+        "gender": "female"
+      },
+      {
+        "id": "fa-c",
+        "name": "روشن",
+        "gender": "male"
+      }
+    ]
+  },
+  {
+    "code": "pl",
+    "name": "Polish",
+    "voices": [
+      {
+        "id": "pl-b",
+        "name": "Łagodny",
+        "gender": "female"
+      },
+      {
+        "id": "pl-d",
+        "name": "Jasny",
+        "gender": "male"
+      }
+    ]
+  },
+  {
+    "code": "pt",
+    "name": "Portuguese",
+    "voices": [
+      {
+        "id": "pt-BR-clara",
+        "name": "Clara",
+        "gender": "male"
+      },
+      {
+        "id": "pt-BR-suave",
+        "name": "Suave",
+        "gender": "female"
+      }
+    ]
+  },
+  {
+    "code": "pt-BR",
+    "name": "Portuguese (Brazil)",
+    "voices": [
+      {
+        "id": "pt-BR-clara",
+        "name": "Clara",
+        "gender": "male"
+      },
+      {
+        "id": "pt-BR-suave",
+        "name": "Suave",
+        "gender": "female"
+      }
+    ]
+  },
+  {
+    "code": "pt-PT",
+    "name": "Portuguese (Portugal)",
+    "voices": [
+      {
+        "id": "pt-PT-clara",
+        "name": "Clara",
+        "gender": "female"
+      },
+      {
+        "id": "pt-PT-suave",
+        "name": "Suave",
+        "gender": "male"
+      }
+    ]
+  },
+  {
+    "code": "ro",
+    "name": "Romanian",
+    "voices": [
+      {
+        "id": "ro-a",
+        "name": "Clară",
+        "gender": "male"
+      },
+      {
+        "id": "ro-d",
+        "name": "Blândă",
+        "gender": "female"
+      }
+    ]
+  },
+  {
+    "code": "ru",
+    "name": "Russian",
+    "voices": [
+      {
+        "id": "ru-zvonkiy",
+        "name": "Звонкий",
+        "gender": "female"
+      },
+      {
+        "id": "ru-myagkiy",
+        "name": "Мягкий",
+        "gender": "male"
+      }
+    ]
+  },
+  {
+    "code": "sr",
+    "name": "Serbian",
+    "voices": [
+      {
+        "id": "sr-a",
+        "name": "Благ",
+        "gender": "female"
+      },
+      {
+        "id": "sr-d",
+        "name": "Јасан",
+        "gender": "male"
+      }
+    ]
+  },
+  {
+    "code": "sk",
+    "name": "Slovak",
+    "voices": [
+      {
+        "id": "sk-b",
+        "name": "Jemný",
+        "gender": "female"
+      },
+      {
+        "id": "sk-d",
+        "name": "Jasný",
+        "gender": "male"
+      }
+    ]
+  },
+  {
+    "code": "sl",
+    "name": "Slovenian",
+    "voices": [
+      {
+        "id": "sl-b",
+        "name": "Nežen",
+        "gender": "female"
+      },
+      {
+        "id": "sl-d",
+        "name": "Jasen",
+        "gender": "male"
+      }
+    ]
+  },
+  {
+    "code": "es",
+    "name": "Spanish",
+    "voices": [
+      {
+        "id": "es-suave",
+        "name": "Suave",
+        "gender": "male"
+      },
+      {
+        "id": "es-clara",
+        "name": "Clara",
+        "gender": "female"
+      }
+    ]
+  },
+  {
+    "code": "es-419",
+    "name": "Spanish (Latin America)",
+    "voices": [
+      {
+        "id": "es-419-clara",
+        "name": "Clara",
+        "gender": "male"
+      },
+      {
+        "id": "es-419-suave",
+        "name": "Suave",
+        "gender": "female"
+      }
+    ]
+  },
+  {
+    "code": "sw",
+    "name": "Swahili",
+    "voices": [
+      {
+        "id": "sw-b",
+        "name": "Laini",
+        "gender": "female"
+      },
+      {
+        "id": "sw-a",
+        "name": "Angavu",
+        "gender": "male"
+      }
+    ]
+  },
+  {
+    "code": "sv",
+    "name": "Swedish",
+    "voices": [
+      {
+        "id": "sv-c",
+        "name": "Mjuk",
+        "gender": "female"
+      },
+      {
+        "id": "sv-b",
+        "name": "Klar",
+        "gender": "male"
+      }
+    ]
+  },
+  {
+    "code": "tl",
+    "name": "Tagalog",
+    "voices": [
+      {
+        "id": "tl-c",
+        "name": "Malumanay",
+        "gender": "female"
+      },
+      {
+        "id": "tl-d",
+        "name": "Malinaw",
+        "gender": "male"
+      }
+    ]
+  },
+  {
+    "code": "ta",
+    "name": "Tamil",
+    "voices": [
+      {
+        "id": "ta-a",
+        "name": "மென்மையான",
+        "gender": "female"
+      },
+      {
+        "id": "ta-b",
+        "name": "தெளிவான",
+        "gender": "male"
+      }
+    ]
+  },
+  {
+    "code": "te",
+    "name": "Telugu",
+    "voices": [
+      {
+        "id": "te-b",
+        "name": "స్పష్టమైన",
+        "gender": "male"
+      },
+      {
+        "id": "te-d",
+        "name": "మృదువైన",
+        "gender": "female"
+      }
+    ]
+  },
+  {
+    "code": "th",
+    "name": "Thai",
+    "voices": [
+      {
+        "id": "th-a",
+        "name": "สดใส",
+        "gender": "male"
+      },
+      {
+        "id": "th-c",
+        "name": "นุ่มนวล",
+        "gender": "female"
+      }
+    ]
+  },
+  {
+    "code": "tr",
+    "name": "Turkish",
+    "voices": [
+      {
+        "id": "tr-yumusak",
+        "name": "Yumuşak",
+        "gender": "female"
+      },
+      {
+        "id": "tr-parlak",
+        "name": "Parlak",
+        "gender": "male"
+      }
+    ]
+  },
+  {
+    "code": "uk",
+    "name": "Ukrainian",
+    "voices": [
+      {
+        "id": "uk-yaskravyi",
+        "name": "Яскравий",
+        "gender": "male"
+      },
+      {
+        "id": "uk-lahidnyi",
+        "name": "Лагідний",
+        "gender": "female"
+      }
+    ]
+  },
+  {
+    "code": "ur",
+    "name": "Urdu",
+    "voices": [
+      {
+        "id": "ur-b",
+        "name": "صاف",
+        "gender": "male"
+      },
+      {
+        "id": "ur-c",
+        "name": "نرم",
+        "gender": "female"
+      }
+    ]
+  }
+]

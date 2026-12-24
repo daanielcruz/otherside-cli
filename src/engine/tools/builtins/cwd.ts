@@ -1,14 +1,14 @@
 import { randomBytes } from "node:crypto";
 import { existsSync, unlinkSync } from "node:fs";
-import { homedir, tmpdir } from "node:os";
+import { homedir } from "node:os";
 import { join } from "node:path/posix";
 import { canonicalizeCwd, startsWithDir } from "@/kernel/std/fs/paths.ts";
 import { getTrackedCwd, setTrackedCwd } from "@/kernel/std/state/cwd-state.ts";
 
 const MAINTAIN_PROJECT_WORKING_DIR_TRUTHY = ["1", "true", "yes", "on"];
 
-export function newCwdFilePath(): string {
-  return join(tmpdir(), "otherside-cwd-" + randomBytes(4).toString("hex"));
+export function newCwdFilePath(directory: string): string {
+  return join(directory, "otherside-cwd-" + randomBytes(4).toString("hex"));
 }
 
 export function cleanupCwdFile(cwdFilePath: string | null): void {

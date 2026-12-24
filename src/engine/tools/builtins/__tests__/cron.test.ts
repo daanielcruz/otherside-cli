@@ -1,10 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
-import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import * as cron from "@/engine/background/cron/index.ts";
 import { CronCreate, CronDelete, CronList } from "@/engine/tools/builtins/cron.ts";
 import { deferredToolNames } from "@/engine/tools/index.ts";
+import { removeScratch } from "@/kernel/std/testing/remove-scratch.ts";
 import type { ToolCall } from "@/kernel/std/types/message.ts";
 import type { RequestContext } from "@/kernel/std/types/request.ts";
 
@@ -23,7 +24,7 @@ beforeEach(() => {
 afterEach(() => {
   cron.useProjectRootForTests(null);
   delete process.env.OTHERSIDE_DISABLE_CRON;
-  rmSync(project, { recursive: true, force: true });
+  removeScratch(project);
 });
 
 describe("CronCreate", () => {

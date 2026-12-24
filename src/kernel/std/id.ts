@@ -25,7 +25,7 @@ export function shortId(prefix = ""): string {
 
 const TASK_ID_ALPHABET = "0123456789abcdefghijklmnopqrstuvwxyz";
 
-export type TaskIdPrefix = "a" | "b" | "r" | "t" | "w" | "m" | "d";
+export type TaskIdPrefix = "a" | "b" | "r" | "t" | "w" | "m" | "d" | "s";
 
 export function generateTaskId(prefix: TaskIdPrefix): string {
   const bytes = new Uint8Array(8);

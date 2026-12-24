@@ -5,6 +5,7 @@ import {
   list as listBackgroundTasks,
   subscribe as subscribeBackgroundTasks,
 } from "@/engine/background/tasks/background.ts";
+import { isSessionBackgroundWork } from "@/engine/background/tasks/session-work.ts";
 import { computeListWindow } from "@/kernel/std/list-window.ts";
 import type { KeyEventData } from "@/terminal-runtime/input/key-decoder.js";
 import type { StringViewContext } from "@/terminal-runtime/string-view/component.js";
@@ -19,6 +20,8 @@ import {
   footerPanelBodyBudget,
   listOverflowLine,
   renderFooterPanel,
+  scrollBodyLines,
+  scrollKeyAction,
 } from "@/ui/chrome/string-view-panel.ts";
 import {
   armCtrlXChord,
@@ -28,8 +31,14 @@ import {
 } from "@/ui/input/ctrl-x-chord.ts";
 import {
   agentDetailLines,
+  agentListLabel,
   detailFooterHints,
+  formatTaskSummary,
+  mcpDetailLines,
   shellDetailLines,
+  singleRowText,
+  startedByText,
+  windowDetailLines,
 } from "@/ui/panels/background-tasks/detail-lines.ts";
 import { killAllRunningAgents, killTask } from "@/ui/panels/background-tasks/task-actions.ts";
 import type { StringViewPanel } from "@/ui/panels/string-view-types.ts";
@@ -38,10 +47,13 @@ import { Color, Glyph } from "@/ui/theme/theme.ts";
 const POLL_MS = 1000;
 const PANEL_PAD_X = 2;
 const WINDOW_MIN_TASK_ROWS = 3;
+const PANEL_COMMAND = "/tasks";
 
 type PanelProps = {
   tasks?: BackgroundTask[];
   onForeground?: (task: BackgroundTask) => void;
+  /** Opened from the status-row pill: no command was typed, so the panel echoes none. */
+  fromPill?: boolean;
 };
 
 /**
@@ -60,6 +72,7 @@ class BackgroundTasksPanel implements StringViewPanel {
   private detailId: string | null = null;
   private readonly onForeground: ((task: BackgroundTask) => void) | undefined;
   private readonly tasksOverride: BackgroundTask[] | undefined;
+  private readonly command: string | undefined;
 
   constructor(
     private readonly close: () => void,
@@ -68,6 +81,7 @@ class BackgroundTasksPanel implements StringViewPanel {
     const p = narrowProps(props);
     this.tasksOverride = p.tasks;
     this.onForeground = p.onForeground;
+    this.command = p.fromPill === true ? undefined : PANEL_COMMAND;
   }
 
   mount(ctx: StringViewContext): void {
@@ -161,7 +175,21 @@ class BackgroundTasksPanel implements StringViewPanel {
     }
   }
 
+  private detailScrollOffset = 0;
+  private detailMaxScrollOffset = 0;
+  private detailPageRows = 1;
+
   private handleDetailKey(key: KeyEventData, task: BackgroundTask, single: boolean): void {
+    const nextScroll = scrollKeyAction(key, {
+      offset: this.detailScrollOffset,
+      maxOffset: this.detailMaxScrollOffset,
+      pageSize: this.detailPageRows,
+    });
+    if (nextScroll !== undefined) {
+      this.detailScrollOffset = nextScroll;
+      this.ctx?.requestRender();
+      return;
+    }
     if (key.name === "left") {
       if (single) this.close();
       else this.setDetail(null);
@@ -187,24 +215,22 @@ class BackgroundTasksPanel implements StringViewPanel {
   private renderList(tasks: BackgroundTask[], width: number): string[] {
     const focused = tasks[this.cursor];
 
-    const footerHints: [string, string][] =
-      tasks.length === 0
-        ? [["Esc", "to close"]]
-        : [
-            ["↑/↓", "to select"],
-            ["Enter", "to view"],
-            ["x", "to stop"],
-            ...(focused?.kind === "agent"
-              ? ([["ctrl+x ctrl+k", "to stop all agents"]] as [string, string][])
-              : []),
-            ["Esc", "to close"],
-          ];
+    const footerHints: [string, string][] = [];
+    if (focused) {
+      footerHints.push(["↑/↓", "to select"], ["Enter", "to view"]);
+      if (focused.kind !== "computer-use" || focused.status === "running") {
+        footerHints.push(["x", "to stop"]);
+      }
+      if (focused.kind === "agent") footerHints.push(["ctrl+x ctrl+k", "to stop all agents"]);
+    }
+    footerHints.push(["Esc", "to close"]);
 
     const spec: FooterPanelSpec = {
-      command: "/tasks",
+      command: this.command,
       title: "Background",
       footerHints,
       flushTop: true,
+      maxRows: this.terminalRows(),
       body: [],
     };
     const contentWidth = Math.max(1, width - PANEL_PAD_X * 2);
@@ -226,11 +252,17 @@ class BackgroundTasksPanel implements StringViewPanel {
    * and section names never scroll away.
    */
   private listBodyLines(tasks: BackgroundTask[], contentWidth: number, budget: number): string[] {
-    const shells = tasks.filter((task) => task.kind === "shell");
+    const shells = tasks.filter(isPlainShell);
+    const monitors = tasks.filter(isMonitor);
     const agents = tasks.filter((task) => task.kind === "agent");
+    const mcpCalls = tasks.filter((task) => task.kind === "mcp");
+    const windows = tasks.filter((task) => task.kind === "computer-use");
     const sections = [
       { header: `Shells (${shells.length})`, tasks: shells },
+      { header: `Monitors (${monitors.length})`, tasks: monitors },
       { header: `Local agents (${agents.length})`, tasks: agents },
+      { header: `MCP tools (${mcpCalls.length})`, tasks: mcpCalls },
+      { header: `Computer Use (${windows.length})`, tasks: windows },
     ].filter((section) => section.tasks.length > 0);
     const showHeaders = sections.length > 1;
 
@@ -247,7 +279,16 @@ class BackgroundTasksPanel implements StringViewPanel {
       anchor: "bottom",
     });
 
-    const lines: string[] = [countLine(shells.length, agents.length), ""];
+    const lines: string[] = [
+      countLine({
+        shells: shells.length,
+        monitors: monitors.length,
+        agents: agents.length,
+        mcpCalls: mcpCalls.length,
+        windows: windows.length,
+      }),
+      "",
+    ];
     if (overflow && window.above > 0) lines.push(listOverflowLine("up", window.above, "above"));
     let flatIndex = 0;
     let renderedSections = 0;
@@ -256,7 +297,7 @@ class BackgroundTasksPanel implements StringViewPanel {
       for (const task of section.tasks) {
         const index = flatIndex++;
         if (index < window.from || index >= window.to) continue;
-        rows.push(this.taskRowLine(task, index === this.cursor, contentWidth));
+        rows.push(this.taskRowLine(task, tasks, index === this.cursor, contentWidth));
       }
       if (rows.length === 0) continue;
       if (renderedSections > 0) lines.push("");
@@ -270,20 +311,33 @@ class BackgroundTasksPanel implements StringViewPanel {
     return lines;
   }
 
-  private taskRowLine(task: BackgroundTask, selected: boolean, contentWidth: number): string {
-    const label =
-      task.kind === "shell"
-        ? (task.command ?? task.description ?? task.id)
-        : (task.description ?? task.agentName);
-    const status = ` (${task.status})`;
+  private taskRowLine(
+    task: BackgroundTask,
+    tasks: readonly BackgroundTask[],
+    selected: boolean,
+    contentWidth: number,
+  ): string {
+    const label = taskListLabel(task);
+    const status = task.kind === "computer-use" ? "" : ` (${task.status})`;
     const marker = selected ? Glyph.chevron : "  ";
-    const labelWidth = Math.max(1, contentWidth - stringWidth(marker) - stringWidth(status));
+    const roomWidth = Math.max(1, contentWidth - stringWidth(marker) - stringWidth(status));
+    const owner = startedByText(task, tasks);
+    // The agent's name may take what the label leaves, and never less than half the row.
+    const ownerSuffix =
+      owner === undefined
+        ? ""
+        : cellClip(
+            ` · ${owner}`,
+            Math.max(Math.floor(roomWidth / 2), roomWidth - stringWidth(label)),
+          );
+    const labelWidth = Math.max(1, roomWidth - stringWidth(ownerSuffix));
     return (
       renderTextWithStyles(marker, { color: selected ? Color.panelAccent : Color.muted }) +
       renderTextWithStyles(cellClip(label, labelWidth), {
         color: selected ? Color.panelAccent : Color.text,
         bold: selected,
       }) +
+      renderTextWithStyles(ownerSuffix, { color: Color.muted }) +
       renderTextWithStyles(status, { color: Color.muted })
     );
   }
@@ -294,17 +348,25 @@ class BackgroundTasksPanel implements StringViewPanel {
 
   private renderDetail(task: BackgroundTask, width: number): string[] {
     const contentWidth = Math.max(1, width - 4);
-    const body =
-      task.kind === "shell"
-        ? shellDetailLines(task, contentWidth)
-        : agentDetailLines(task, contentWidth);
-
+    const allLines = detailLinesFor(task, contentWidth);
+    const terminalRows = this.terminalRows();
     const spec: FooterPanelSpec = {
-      command: "/tasks",
+      command: this.command,
       footerHints: detailFooterHints(task, this.onForeground),
       flushTop: true,
-      body,
+      maxRows: terminalRows,
+      body: [],
     };
+    const budget = footerPanelBodyBudget(spec, terminalRows, width);
+    const scrolled = scrollBodyLines({
+      lines: allLines,
+      offset: this.detailScrollOffset,
+      budgetRows: budget,
+    });
+    this.detailScrollOffset = scrolled.offset;
+    this.detailMaxScrollOffset = scrolled.maxOffset;
+    this.detailPageRows = scrolled.pageSize;
+    spec.body = scrolled.lines;
     return renderFooterPanel(spec, width);
   }
 
@@ -316,7 +378,7 @@ class BackgroundTasksPanel implements StringViewPanel {
       return backgroundPanelTasksInDisplayOrder(merged);
     }
     return backgroundPanelTasksInDisplayOrder(
-      listBackgroundTasks().filter((task) => task.isBackgrounded && task.status === "running"),
+      listBackgroundTasks().filter(isSessionBackgroundWork),
     );
   }
 
@@ -328,6 +390,8 @@ class BackgroundTasksPanel implements StringViewPanel {
   }
 
   private setDetail(id: string | null): void {
+    this.detailScrollOffset = 0;
+    this.detailMaxScrollOffset = 0;
     this.releaseHold?.();
     this.releaseHold = undefined;
     this.detailId = id;
@@ -353,18 +417,54 @@ class BackgroundTasksPanel implements StringViewPanel {
   }
 }
 
+function taskListLabel(task: BackgroundTask): string {
+  if (task.kind === "computer-use") return formatTaskSummary(task);
+  if (task.kind !== "shell") return agentListLabel(task);
+  const shellName = task.monitor !== undefined ? task.description : task.command;
+  return singleRowText(shellName ?? task.description ?? task.id);
+}
+
+function detailLinesFor(task: BackgroundTask, contentWidth: number): string[] {
+  if (task.kind === "computer-use") return windowDetailLines(task, contentWidth);
+  if (task.kind === "shell") return shellDetailLines(task, contentWidth);
+  if (task.kind === "mcp") return mcpDetailLines(task, contentWidth);
+  return agentDetailLines(task, contentWidth);
+}
+
+function isMonitor(task: BackgroundTask): boolean {
+  return task.monitor !== undefined;
+}
+
+function isPlainShell(task: BackgroundTask): boolean {
+  return task.kind === "shell" && !isMonitor(task);
+}
+
 function backgroundPanelTasksInDisplayOrder(tasks: BackgroundTask[]): BackgroundTask[] {
   return [
-    ...tasks.filter((task) => task.kind === "shell"),
+    ...tasks.filter(isPlainShell),
+    ...tasks.filter(isMonitor),
     ...tasks.filter((task) => task.kind === "agent").sort((a, b) => b.startedAt - a.startedAt),
+    ...tasks.filter((task) => task.kind === "mcp"),
+    ...tasks.filter((task) => task.kind === "computer-use"),
   ];
 }
 
-/** Per-type population line, shells before agents. */
-function countLine(shells: number, agents: number): string {
+/** Per-type population line, shells before monitors before agents before MCP tools. */
+interface PanelCounts {
+  shells: number;
+  monitors: number;
+  agents: number;
+  mcpCalls: number;
+  windows: number;
+}
+
+function countLine({ shells, monitors, agents, mcpCalls, windows }: PanelCounts): string {
   const parts: string[] = [];
   if (shells > 0) parts.push(`${shells} active shell${shells === 1 ? "" : "s"}`);
+  if (monitors > 0) parts.push(`${monitors} active monitor${monitors === 1 ? "" : "s"}`);
   if (agents > 0) parts.push(`${agents} active agent${agents === 1 ? "" : "s"}`);
+  if (mcpCalls > 0) parts.push(`${mcpCalls} active MCP tool${mcpCalls === 1 ? "" : "s"}`);
+  if (windows > 0) parts.push(`${windows} Computer Use`);
   return renderTextWithStyles(parts.join(" · "), { color: Color.text });
 }
 
@@ -376,6 +476,7 @@ function narrowProps(props: unknown): PanelProps {
   if (typeof record.onForeground === "function") {
     out.onForeground = record.onForeground as (task: BackgroundTask) => void;
   }
+  if (record.fromPill === true) out.fromPill = true;
   return out;
 }
 

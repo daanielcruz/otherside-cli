@@ -1,3 +1,4 @@
+import type { ProviderRequest } from "@/engine/contract/types.ts";
 import { streamErrorToHttpError } from "@/engine/providers/_shared/retry.ts";
 import { toolArgumentsObject } from "@/engine/providers/_shared/streaming-json-repair.ts";
 import { usageFromOpenAi } from "@/engine/providers/_shared/usage.ts";
@@ -38,7 +39,9 @@ interface ToolBuf {
 
 export async function* translateResponse(
   raw: AsyncIterable<Uint8Array>,
+  request?: ProviderRequest,
 ): AsyncIterable<ProviderEvent> {
+  const provider = request?.ctx.provider ?? "openai";
   const tools = new Map<number, ToolBuf>();
   const harmony = new HarmonyDecoder();
   let started = false;
@@ -50,7 +53,7 @@ export async function* translateResponse(
     if (!d) continue;
     if (d === "[DONE]") break;
     if (ev.event === "error") {
-      throw streamErrorToHttpError({ provider: "openai", rawBody: d });
+      throw streamErrorToHttpError({ provider, rawBody: d });
     }
     let chunk: ChatChunk;
     try {
@@ -59,7 +62,7 @@ export async function* translateResponse(
       continue;
     }
     if (chunk.error) {
-      throw streamErrorToHttpError({ provider: "openai", rawBody: d });
+      throw streamErrorToHttpError({ provider, rawBody: d });
     }
     if (!started) {
       started = true;

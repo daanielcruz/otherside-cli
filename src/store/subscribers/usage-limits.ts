@@ -1,7 +1,13 @@
 import {
+  type SessionSignInRef,
+  sessionSignInIds,
+  subscribeSessionSignIns,
+} from "@/engine/accounts/session-sign-in.ts";
+import {
   listRunning,
   subscribe as subscribeBackgroundTasks,
 } from "@/engine/background/tasks/background.ts";
+import { getActiveSessionId } from "@/engine/background/tasks/output-files.ts";
 import {
   listActiveWorkflowAgentAllocations,
   subscribeWorkflowTasks,
@@ -19,12 +25,31 @@ import type { ProviderId } from "@/kernel/std/types/provider-ids.ts";
 import { dispatch } from "@/store/app-store/index.ts";
 import { clearQuotaWarning, submitQuotaWarning } from "@/store/app-store/right-region-notices.ts";
 
+function activeSession(): SessionSignInRef | undefined {
+  const sessionId = getActiveSessionId();
+  return sessionId ? { sessionId } : undefined;
+}
+
+function signInKeyForActiveSession(): string {
+  const sessionId = getActiveSessionId();
+  if (!sessionId) return "";
+  const signIns = sessionSignInIds({ sessionId });
+  return `${sessionId}\u0000${Object.entries(signIns)
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([provider, id]) => `${provider}=${id}`)
+    .join(",")}`;
+}
+
 function showWarning(warning: UsageWarning): void {
   submitQuotaWarning(warning.message, warning.severity);
 }
 
 function publishSnapshot(): void {
-  dispatch({ type: "engine/setSlice", key: "usageLimitSnapshot", value: getUsageLimitSnapshot() });
+  dispatch({
+    type: "engine/setSlice",
+    key: "usageLimitSnapshot",
+    value: getUsageLimitSnapshot(activeSession()),
+  });
 }
 
 /**
@@ -36,6 +61,7 @@ function allocationsNow(broker: UsageLimitsBroker): ProviderAllocation[] {
   const state = broker.read();
   const allocations: ProviderAllocation[] = [{ provider: state.provider, model: state.model }];
   for (const task of listRunning()) {
+    if (task.windowChecker) allocations.push(task.windowChecker);
     if (task.provider === undefined) continue;
     allocations.push(
       task.model === undefined
@@ -76,7 +102,7 @@ export function startUsageLimitsSubscriber(broker?: UsageLimitsBroker): () => vo
   // even after the flash expires or the warning clears and returns.
   let lastShownMessage: string | null = null;
   const reevaluateWarning = (): void => {
-    const warning = worstProviderWarning();
+    const warning = worstProviderWarning(activeSession());
     if (warning === null) {
       clearQuotaWarning();
       return;
@@ -86,6 +112,15 @@ export function startUsageLimitsSubscriber(broker?: UsageLimitsBroker): () => vo
     showWarning(warning);
   };
   const unsub = subscribeUsageLimits(() => {
+    publishSnapshot();
+    reevaluateWarning();
+  });
+  let lastSignInKey = signInKeyForActiveSession();
+  const unsubSignIns = subscribeSessionSignIns(() => {
+    const nextKey = signInKeyForActiveSession();
+    if (nextKey === lastSignInKey) return;
+    lastSignInKey = nextKey;
+    lastShownMessage = null;
     publishSnapshot();
     reevaluateWarning();
   });
@@ -117,6 +152,7 @@ export function startUsageLimitsSubscriber(broker?: UsageLimitsBroker): () => vo
   onAllocationsChanged?.();
   return () => {
     unsub();
+    unsubSignIns();
     if (unsubWorkflows) unsubWorkflows();
     if (unsubTasks) unsubTasks();
     unsubBroker?.();

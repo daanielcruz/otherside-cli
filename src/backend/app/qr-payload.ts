@@ -1,47 +1,37 @@
 import { QR_ALPHANUMERIC_CHARSET } from "@/backend/app/qr.ts";
-import { type Bytes, uuidBytes } from "@/backend/shared/e2ee.ts";
+import { type Bytes, concat, hexToBytes, KEY_LEN, uuidBytes } from "@/backend/shared/e2ee.ts";
 
-const QR_V2_PREFIX = "OS2:";
-const QR_V3_PREFIX = "OS3:";
-const QR_V2_VERSION = 2;
-const QR_V3_VERSION = 3;
+const QR_V4_PREFIX = "OS4:";
+const QR_V4_VERSION = 4;
 const UUID_LEN = 16;
-const KEY_LEN = 32;
 const FINGERPRINT_LEN = 32;
-const USER_CODE_LEN = 9;
 const CORE_PACKED_LEN = 1 + UUID_LEN + KEY_LEN + KEY_LEN + FINGERPRINT_LEN;
 const BASE = QR_ALPHANUMERIC_CHARSET.length;
 const BASE_SQ = BASE * BASE;
 const USER_CODE_PATTERN = /^[A-Z2-9]{4}-[A-Z2-9]{4}$/;
 const TEXT_ENCODER = new TextEncoder();
 
-export interface QrV2Fields {
+export interface QrV4Fields {
   deviceId: string;
   pub: Bytes;
   nonce: Bytes;
   fingerprintHex: string;
-}
-
-export interface QrV3Fields extends QrV2Fields {
   userCode: string;
+  /** Seals the account key to this device; the scanning device never transmits it. */
+  linkSecret: Bytes;
 }
 
-export function encodeQrV2(fields: QrV2Fields): string {
-  return `${QR_V2_PREFIX}${base45Encode(packCore(fields, QR_V2_VERSION))}`;
+export function encodeQrV4(fields: QrV4Fields): string {
+  if (fields.linkSecret.length !== KEY_LEN) throw new Error("qr: link secret must be 32 bytes");
+  const packed = concat(
+    packCore(fields, QR_V4_VERSION),
+    packUserCode(fields.userCode),
+    fields.linkSecret,
+  );
+  return `${QR_V4_PREFIX}${base45Encode(packed)}`;
 }
 
-export function encodeQrV3(fields: QrV3Fields): string {
-  const userCode = fields.userCode.toUpperCase();
-  if (!USER_CODE_PATTERN.test(userCode)) {
-    throw new Error("qr v3: user code must use XXXX-XXXX format");
-  }
-  const packed = new Uint8Array(CORE_PACKED_LEN + USER_CODE_LEN);
-  packed.set(packCore(fields, QR_V3_VERSION));
-  packed.set(TEXT_ENCODER.encode(userCode), CORE_PACKED_LEN);
-  return `${QR_V3_PREFIX}${base45Encode(packed)}`;
-}
-
-function packCore(fields: QrV2Fields, version: number): Uint8Array {
+function packCore(fields: QrV4Fields, version: number): Uint8Array {
   if (fields.pub.length !== KEY_LEN) throw new Error("qr: pub must be 32 bytes");
   if (fields.nonce.length !== KEY_LEN) throw new Error("qr: nonce must be 32 bytes");
   const fingerprint = hexToBytes(fields.fingerprintHex);
@@ -57,15 +47,12 @@ function packCore(fields: QrV2Fields, version: number): Uint8Array {
   return packed;
 }
 
-function hexToBytes(hex: string): Bytes {
-  if (hex.length % 2 !== 0) throw new Error("invalid hex");
-  const out = new Uint8Array(hex.length / 2);
-  for (let i = 0; i < out.length; i += 1) {
-    const byte = Number.parseInt(hex.slice(i * 2, i * 2 + 2), 16);
-    if (Number.isNaN(byte)) throw new Error("invalid hex");
-    out[i] = byte;
+function packUserCode(code: string): Uint8Array {
+  const userCode = code.toUpperCase();
+  if (!USER_CODE_PATTERN.test(userCode)) {
+    throw new Error("qr: user code must use XXXX-XXXX format");
   }
-  return out;
+  return TEXT_ENCODER.encode(userCode);
 }
 
 function base45Encode(bytes: Bytes): string {

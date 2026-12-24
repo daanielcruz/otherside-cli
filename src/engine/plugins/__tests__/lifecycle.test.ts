@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
-import { cpSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { loadFromMarkdown as loadAgentFromMarkdown } from "@/engine/agents/loader.ts";
@@ -20,6 +20,7 @@ import {
 } from "@/engine/plugins/loader.ts";
 import { gatherPluginLspServerSpecs } from "@/engine/plugins/lsp.ts";
 import { gatherPluginMcpServers } from "@/engine/plugins/mcp.ts";
+import { pluginPartName, replacePartNames, resolvePartNames } from "@/engine/plugins/part-names.ts";
 import * as pluginRegistry from "@/engine/plugins/registry.ts";
 import {
   getSnapshot,
@@ -31,12 +32,14 @@ import { loadSkillFromMarkdown } from "@/engine/skills/loader.ts";
 import * as skillRegistry from "@/engine/skills/registry.ts";
 import { configRoot } from "@/kernel/std/fs/paths.ts";
 import { getTrackedCwd, setTrackedCwd } from "@/kernel/std/state/cwd-state.ts";
+import { type IsolatedTestEnv, isolateTestEnv } from "@/kernel/std/testing/isolate-env.ts";
+import { removeScratch } from "@/kernel/std/testing/remove-scratch.ts";
 
 const PLUGIN_ID = "demo@local";
 
 let root = "";
 let project = "";
-let previousConfigRoot: string | undefined;
+let isolatedEnv: IsolatedTestEnv | undefined;
 let previousTrackedCwd = "";
 
 function writePlugin(dir: string, version: string, marker: string): void {
@@ -95,18 +98,24 @@ function activate(plugin: LoadedPlugin): void {
   pluginRegistry.register(plugin);
   const components = resolvePluginComponents(plugin);
   const id = pluginRegistry.pluginIdForPlugin(plugin);
+  replacePartNames(
+    resolvePartNames({
+      entries: [{ pluginId: id, plugin }],
+      installations: listPluginInstallations(),
+      sessionPluginDirs: [],
+    }),
+  );
   for (const agent of components.agents) {
-    agentRegistry.register(
-      loadAgentFromMarkdown(`${id}:${agent.id}`, agent.content, "user", agent.path),
-    );
+    const agentId = pluginPartName(id, agent.id).name;
+    agentRegistry.register(loadAgentFromMarkdown(agentId, agent.content, "user", agent.path));
   }
   for (const skill of components.skills) {
-    const skillId = `${id}:${skill.name}`;
+    const skillId = pluginPartName(id, skill.name).name;
     const loaded = loadSkillFromMarkdown(skillId, skill.content, false);
     skillRegistry.register({ ...loaded, name: skillId });
   }
   for (const command of components.commands) {
-    const commandId = `${id}:${command.name}`;
+    const commandId = pluginPartName(id, command.name).name;
     const loaded = loadSkillFromMarkdown(
       commandId,
       `---\ndescription: command\n---\n${command.content}`,
@@ -141,12 +150,17 @@ function writeProjectConfig(enabled: boolean): void {
 }
 
 beforeEach(() => {
-  previousConfigRoot = process.env.OTHERSIDE_CONFIG_DIR;
   previousTrackedCwd = getTrackedCwd();
   root = mkdtempSync(join(tmpdir(), "otherside-plugin-lifecycle-"));
   project = join(root, "project");
+  const configDir = join(root, "config");
   mkdirSync(project, { recursive: true });
-  process.env.OTHERSIDE_CONFIG_DIR = join(root, "config");
+  isolatedEnv = isolateTestEnv({
+    root,
+    homeDir: join(root, "home"),
+    configDir,
+    remoteHomeDir: configDir,
+  });
   setTrackedCwd(project);
   pluginRegistry.clear();
   agentRegistry.clear();
@@ -167,10 +181,10 @@ afterEach(() => {
   pluginRegistry.clear();
   agentRegistry.clear();
   skillRegistry.clear();
-  if (previousConfigRoot === undefined) delete process.env.OTHERSIDE_CONFIG_DIR;
-  else process.env.OTHERSIDE_CONFIG_DIR = previousConfigRoot;
+  isolatedEnv?.restore();
+  isolatedEnv = undefined;
   setTrackedCwd(previousTrackedCwd);
-  rmSync(root, { recursive: true, force: true });
+  removeScratch(root);
 });
 
 describe("staged plugin lifecycle", () => {
@@ -234,7 +248,7 @@ describe("staged plugin lifecycle", () => {
 
     expect(reloaded.ok).toBe(true);
     expect(pluginRegistry.get(PLUGIN_ID)).toBeUndefined();
-    expect(skillRegistry.get(`${PLUGIN_ID}:run`)).toBeUndefined();
+    expect(skillRegistry.get("demo:run")).toBeUndefined();
     expect(existsSync(activePath)).toBe(false);
     expect(getSnapshot().needsRefresh).toBe(false);
   });
@@ -256,7 +270,7 @@ describe("staged plugin lifecycle", () => {
     expect(calls).toEqual([project]);
     expect(pluginRegistry.get(PLUGIN_ID)?.path).toBe(plugin.path);
     expect(pluginRegistry.isRuntimeEnabled(PLUGIN_ID)).toBe(true);
-    expect(skillRegistry.get(`${PLUGIN_ID}:run`)).toBeDefined();
+    expect(skillRegistry.get("demo:run")).toBeDefined();
     expect(getSnapshot().desired.enabled).toEqual([PLUGIN_ID]);
     expect(getSnapshot().needsRefresh).toBe(false);
   });
@@ -272,12 +286,12 @@ describe("staged plugin lifecycle", () => {
     const lsp = gatherPluginLspServerSpecs();
 
     expect(result.ok).toBe(true);
-    expect(skillRegistry.get(`${PLUGIN_ID}:run`)).toBeDefined();
-    expect(agentRegistry.get(`${PLUGIN_ID}:reviewer`)).toBeDefined();
+    expect(skillRegistry.get("demo:run")).toBeDefined();
+    expect(agentRegistry.get("demo:reviewer")).toBeDefined();
     expect(hooks).toHaveLength(1);
-    expect(Object.keys(mcp)).toEqual([`plugin:${PLUGIN_ID}:api`]);
+    expect(Object.keys(mcp)).toEqual(["plugin:demo:api"]);
     expect((lsp[0] as { pluginId?: string } | undefined)?.pluginId).toBe(PLUGIN_ID);
-    expect(workflows.map((workflow) => workflow.name)).toEqual([`${PLUGIN_ID}:review`]);
+    expect(workflows.map((workflow) => workflow.name)).toEqual(["demo:review"]);
     expect(getSnapshot().enabled.map((plugin) => plugin.name)).toEqual(["demo"]);
     expect(getSnapshot().needsRefresh).toBe(false);
   });

@@ -2,6 +2,7 @@ export type BackgroundFocusAction =
   | "none"
   | "focus-shell-pill"
   | "blur-shell-pill"
+  | "open-tasks"
   | "focus-panel-first"
   | "next-panel-row"
   | "previous-panel-row"
@@ -17,10 +18,8 @@ export interface BackgroundFocusState {
 }
 
 export function nextBackgroundFocusDown(state: BackgroundFocusState): BackgroundFocusAction {
-  if (state.bgPillFocused) {
-    if (state.panelHasRows) return "focus-panel-first";
-    return "none";
-  }
+  // Past the pill there is either a row to move to or the list the pill stands for.
+  if (state.bgPillFocused) return state.panelHasRows ? "focus-panel-first" : "open-tasks";
   if (!state.panelFocused) {
     if (state.hasShellPill) return "focus-shell-pill";
     if (state.panelHasRows) return "focus-panel-first";

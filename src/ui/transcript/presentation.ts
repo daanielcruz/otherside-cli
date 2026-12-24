@@ -1,11 +1,18 @@
 import type { TranscriptScreen } from "@/store/app-store/slices/view.ts";
-import { wrapAnsi } from "@/terminal-runtime/text/ansi-wrap.js";
+import { wrapBoxRows } from "@/terminal-runtime/text/line-fold.js";
 
 export const COMPACT_OUTPUT_LINES = 3;
 export const DETAILED_TRANSCRIPT_MESSAGES = 30;
 export const EXPAND_OUTPUT_HINT = "(ctrl+o to expand)";
 
 export type TranscriptPresentation = "compact" | "verbose" | "detailed";
+
+/** The compact reading, or an expanded one: the verbose transcript or the detailed view. */
+export type TranscriptReading = "compact" | "expanded";
+
+export function readingOf(presentation: TranscriptPresentation): TranscriptReading {
+  return presentation === "compact" ? "compact" : "expanded";
+}
 
 export function transcriptPresentationFor(
   screen: TranscriptScreen,
@@ -50,13 +57,7 @@ export function wrapOutputRows(text: string, width: number): string[] {
       rows.push("");
       continue;
     }
-    rows.push(
-      ...wrapAnsi(prepared, wrapWidth, {
-        hard: true,
-        trim: false,
-        wordWrap: false,
-      }).split("\n"),
-    );
+    rows.push(...wrapBoxRows(prepared, wrapWidth));
   }
   return rows;
 }

@@ -1,23 +1,34 @@
 import type { BackgroundTask } from "@/engine/background/tasks/background.ts";
 import * as bgTasks from "@/engine/background/tasks/background.ts";
-import { renderTaskResultForMessage } from "@/engine/background/tasks/output-files.ts";
 import { persistWorkflowRun } from "@/engine/background/workflows/runtime/history/snapshot.ts";
-import { formatWorkflowTaskOutput } from "@/engine/background/workflows/runtime/store/output.ts";
 import {
   getWorkflowTask,
   killWorkflowTask,
 } from "@/engine/background/workflows/runtime/store/store.ts";
-import { killBackground } from "@/engine/tools/builtins/background.ts";
+import { localWindowTurn } from "@/engine/computer-use/access.ts";
+import { computerUseSignal } from "@/engine/computer-use/session.ts";
+import { emitQueue } from "@/engine/queue/emit.ts";
+import { stopBackgroundShell } from "@/engine/tools/builtins/background.ts";
 import type { ToolHandler } from "@/engine/tools/contract.ts";
-import TaskOutputSchema from "@/harness/tools/TaskOutput/tool.json" with { type: "json" };
 import TaskStopSchema from "@/harness/tools/TaskStop/tool.json" with { type: "json" };
 import type { ToolCall, ToolResult } from "@/kernel/std/types/message.ts";
 import type { RequestContext } from "@/kernel/std/types/request.ts";
-import { coerceTaskOutputInput, coerceTaskStopInput } from "./task-input.ts";
+import { isRecord } from "@/kernel/std/value-guards.ts";
 
 interface TaskWireIdInput {
   task_id?: unknown;
   shell_id?: unknown;
+}
+
+export function coerceTaskStopInput(raw: unknown): unknown {
+  if (!isRecord(raw)) return raw;
+  const obj: Record<string, unknown> = { ...raw };
+  for (const variant of ["taskId", "id"] as const) {
+    if (!(variant in obj)) continue;
+    if (obj.task_id === undefined) obj.task_id = obj[variant];
+    delete obj[variant];
+  }
+  return obj;
 }
 
 function err(toolUseId: string, msg: string): ToolResult {
@@ -79,6 +90,17 @@ export const TaskStop: ToolHandler = {
     if (bgLookup.error) return err(call.id, bgLookup.error);
     const bgTask = bgLookup.task;
     if (bgTask) {
+      if (
+        bgTask.kind === "computer-use" &&
+        (ctx.sessionId !== bgTask.sessionId ||
+          localWindowTurn.getStore()?.sessionId !== ctx.sessionId ||
+          !computerUseSignal(ctx.sessionId) ||
+          ctx.agentId !== undefined ||
+          ctx.agentOwnerId !== undefined ||
+          ctx.workflowAgent ||
+          ctx.isForkChild)
+      )
+        return err(call.id, "Window task unavailable.");
       const resolvedTaskId = bgTask.id;
       const parkedAgent =
         bgTask.kind === "agent" &&
@@ -96,17 +118,24 @@ export const TaskStop: ToolHandler = {
         );
       }
       if (bgTask.kind === "shell") {
-        const killed = killBackground(resolvedTaskId);
-        if ("error" in killed) return err(call.id, killed.error);
-        bgTasks.completeTask(resolvedTaskId, {
-          content: "Killed by parent agent",
-          isError: false,
-          killed: true,
+        // Only the caller sees the tool result. A different owner needs the stop to wake up.
+        const notifyOwner =
+          bgTask.ownerId !== undefined &&
+          bgTask.ownerId !== ctx.agentOwnerId &&
+          emitQueue.isOwnerRegistered(bgTask.ownerId);
+        const stopped = stopBackgroundShell(resolvedTaskId, {
+          reason: "Killed by parent agent",
+          ...(notifyOwner ? { stopCause: "main_session" } : { suppressRootNotification: true }),
         });
+        if ("error" in stopped) return err(call.id, stopped.error);
+        await stopped.stopped;
       } else {
+        // A stopped MCP call is reported by this result alone, like a shell.
+        const reportedHere = parkedAgent || bgTask.kind === "mcp";
         bgTasks.cancelTaskTree(bgTasks.taskRunRef(bgTask), {
           reason: "Killed by parent agent",
-          ...(parkedAgent ? { includeDetached: true, suppressRootNotification: true } : {}),
+          ...(parkedAgent ? { includeDetached: true } : {}),
+          ...(reportedHere ? { suppressRootNotification: true } : {}),
         });
       }
       return okText(
@@ -159,194 +188,9 @@ export const TaskStop: ToolHandler = {
   },
 };
 
-interface TaskOutputInput {
-  task_id?: unknown;
-  shell_id?: unknown;
-  block?: unknown;
-  timeout?: unknown;
-}
-
-const POLL_INTERVAL_MS = 100;
-const DEFAULT_BLOCK_TIMEOUT_MS = 30_000;
-const MAX_BLOCK_TIMEOUT_MS = 600_000;
-
-function escapeXmlInline(s: string): string {
-  return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
-}
-
-function buildTaskOutputXml(input: {
-  retrievalStatus: "success" | "timeout" | "not_ready" | "not_found";
-  taskId: string;
-  taskType?: string;
-  status?: string;
-  output?: string;
-  error?: string;
-  exitCode?: number;
-}): string {
-  const lines: string[] = [`<retrieval_status>${input.retrievalStatus}</retrieval_status>`];
-  lines.push("");
-  lines.push(`<task_id>${input.taskId}</task_id>`);
-  if (input.taskType !== undefined) lines.push(`<task_type>${input.taskType}</task_type>`);
-  if (input.status !== undefined) lines.push(`<status>${input.status}</status>`);
-  if (input.exitCode !== undefined) lines.push(`<exit_code>${input.exitCode}</exit_code>`);
-  if (input.output !== undefined) {
-    const combined = renderTaskResultForMessage(input.output, input.taskId).textForModel;
-    lines.push("");
-    lines.push("<output>");
-    lines.push(escapeXmlInline(combined.trimEnd()));
-    lines.push("</output>");
-  }
-  if (input.error !== undefined) {
-    lines.push("");
-    lines.push(`<error>${escapeXmlInline(input.error)}</error>`);
-  }
-  return lines.join("\n");
-}
-
-function bgTaskStatusLabel(task: ReturnType<typeof bgTasks.get>): string {
-  if (!task) return "unknown";
-  if (task.status === "running") return "running";
-  if (task.status === "error") return "failed";
-  return task.status;
-}
-
 function bgTaskTypeLabel(task: ReturnType<typeof bgTasks.get>): string {
   if (!task) return "unknown";
-  return task.kind === "shell" ? "local_bash" : "local_agent";
+  if (task.kind === "computer-use") return "computer_use";
+  if (task.kind === "shell") return "local_bash";
+  return task.kind === "mcp" ? "mcp_task" : "local_agent";
 }
-
-function bgTaskOutput(task: ReturnType<typeof bgTasks.get>): string {
-  if (!task) return "";
-  if (task.kind === "shell") {
-    if (task.status === "running") return task.shellOutput;
-    return task.result?.content ?? task.shellOutput;
-  }
-  if (task.result?.content) return task.result.content;
-  return task.assistantText;
-}
-
-function taskOutputAbortError(signal: AbortSignal): Error {
-  if (signal.reason instanceof Error) return signal.reason;
-  const error = new Error("TaskOutput aborted");
-  error.name = "AbortError";
-  return error;
-}
-
-function waitForPoll(signal?: AbortSignal): Promise<void> {
-  return new Promise<void>((resolve, reject) => {
-    let timer: ReturnType<typeof setTimeout> | null = null;
-    let settled = false;
-    const finish = (error?: Error): void => {
-      if (settled) return;
-      settled = true;
-      if (timer !== null) {
-        clearTimeout(timer);
-        timer = null;
-      }
-      signal?.removeEventListener("abort", onAbort);
-      if (error) reject(error);
-      else resolve();
-    };
-    const onAbort = (): void => finish(taskOutputAbortError(signal!));
-
-    if (signal?.aborted) {
-      onAbort();
-      return;
-    }
-    signal?.addEventListener("abort", onAbort, { once: true });
-    timer = setTimeout(() => finish(), POLL_INTERVAL_MS);
-  });
-}
-
-async function waitForBgCompletion(
-  taskId: string,
-  timeoutMs: number,
-  signal?: AbortSignal,
-): Promise<void> {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    const t = bgTasks.get(taskId);
-    if (!t) return;
-    if (t.status !== "running") return;
-    await waitForPoll(signal);
-  }
-}
-
-async function waitForWorkflowCompletion(
-  taskId: string,
-  timeoutMs: number,
-  signal?: AbortSignal,
-): Promise<void> {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    const task = getWorkflowTask(taskId);
-    if (!task) return;
-    if (task.status !== "running" && task.status !== "paused") return;
-    await waitForPoll(signal);
-  }
-}
-
-export const TaskOutput: ToolHandler = {
-  schema: {
-    name: TaskOutputSchema.name,
-    description: TaskOutputSchema.description,
-    inputSchema: TaskOutputSchema.inputSchema,
-  },
-  isConcurrencySafe: true,
-  coerceInput: coerceTaskOutputInput,
-  async run(call: ToolCall, ctx: RequestContext): Promise<ToolResult> {
-    const args = (call.input ?? {}) as TaskOutputInput;
-    const taskId =
-      typeof args.task_id === "string"
-        ? args.task_id
-        : typeof args.shell_id === "string"
-          ? args.shell_id
-          : null;
-    if (!taskId) return err(call.id, "`task_id` is required");
-    const block = typeof args.block === "boolean" ? args.block : true;
-    const rawTimeout = typeof args.timeout === "number" ? args.timeout : DEFAULT_BLOCK_TIMEOUT_MS;
-    const timeoutMs = Math.max(0, Math.min(rawTimeout, MAX_BLOCK_TIMEOUT_MS));
-
-    const bgInitial = bgTasks.get(taskId);
-    if (bgInitial !== undefined) {
-      if (block && bgInitial.status === "running") {
-        await waitForBgCompletion(taskId, timeoutMs, ctx.abortSignal);
-      }
-      const t = bgTasks.get(taskId);
-      const stillRunning = t?.status === "running";
-      const exitCode = t?.kind === "shell" ? t.exitCode : undefined;
-      return {
-        tool_use_id: call.id,
-        content: buildTaskOutputXml({
-          retrievalStatus: stillRunning ? (block ? "timeout" : "not_ready") : "success",
-          taskId,
-          taskType: bgTaskTypeLabel(t),
-          status: bgTaskStatusLabel(t),
-          output: bgTaskOutput(t),
-          ...(exitCode !== undefined ? { exitCode } : {}),
-        }),
-      };
-    }
-
-    const workflowInitial = getWorkflowTask(taskId);
-    if (workflowInitial !== undefined) {
-      if (block && (workflowInitial.status === "running" || workflowInitial.status === "paused")) {
-        await waitForWorkflowCompletion(taskId, timeoutMs, ctx.abortSignal);
-      }
-      const workflowTask = getWorkflowTask(taskId);
-      const stillRunning = workflowTask?.status === "running" || workflowTask?.status === "paused";
-      return {
-        tool_use_id: call.id,
-        content: buildTaskOutputXml({
-          retrievalStatus: stillRunning ? (block ? "timeout" : "not_ready") : "success",
-          taskId,
-          taskType: "local_workflow",
-          status: workflowTask?.status ?? "unknown",
-          output: workflowTask ? formatWorkflowTaskOutput(workflowTask) : "",
-        }),
-      };
-    }
-
-    return err(call.id, `No task found with ID: ${taskId}`);
-  },
-};

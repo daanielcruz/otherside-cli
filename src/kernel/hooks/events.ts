@@ -10,8 +10,8 @@ export const HOOK_EVENT_VALUES = [
   "subagentStop",
   "preCompact",
   "postCompact",
-  "taskCreated",
-  "taskCompleted",
+  "preModelSwitch",
+  "postModelSwitch",
   "sessionStart",
   "sessionEnd",
   "subagentStart",
@@ -45,35 +45,40 @@ export const SESSION_END_REASON_VALUES = [
 
 export type SessionEndReason = (typeof SESSION_END_REASON_VALUES)[number];
 
-// sessionId/cwd ride along for the stdin JSON payload only — the env surface is
-// unchanged. Present whenever the firing call site knows them.
-export interface PreToolUseCtx {
-  toolName: string;
-  toolInput: string;
-  sessionId?: string;
-  cwd?: string;
+/** The fields a hook's JSON input opens with; `permissionMode` is the mode's wire value. */
+export interface HookInputBase {
+  sessionId: string;
+  transcriptPath: string;
+  cwd: string;
+  permissionMode?: string;
+  agentId?: string;
+  agentType?: string;
 }
 
-export interface PostToolUseCtx {
+// The base fields ride along for the stdin JSON payload only — the env surface is
+// unchanged. Present whenever the firing call site knows them.
+export interface PreToolUseCtx extends Partial<HookInputBase> {
+  toolName: string;
+  toolInput: string;
+  toolUseId?: string;
+}
+
+export interface PostToolUseCtx extends Partial<HookInputBase> {
   toolName: string;
   toolInput: string;
   toolExit: number;
   toolResponse?: unknown;
   toolUseId?: string;
   durationMs?: number;
-  sessionId?: string;
-  cwd?: string;
 }
 
-export interface PostToolUseFailureCtx {
+export interface PostToolUseFailureCtx extends Partial<HookInputBase> {
   toolName: string;
   toolInput: unknown;
   toolUseId: string;
   error: string;
   isInterrupt?: boolean;
   durationMs?: number;
-  sessionId?: string;
-  cwd?: string;
 }
 
 export interface PostToolBatchCall {
@@ -103,11 +108,37 @@ export interface UserPromptExpansionCtx {
   cwd: string;
 }
 
-export interface StopCtx {
-  sessionId: string;
+/** One piece of background work still running when a turn or an agent stops. */
+export interface HookBackgroundTask {
+  id: string;
+  type: string;
+  status: string;
+  description: string;
+  command?: string;
+  agent_type?: string;
+  server?: string;
+  tool?: string;
+  name?: string;
+}
+
+export interface HookSessionCron {
+  id: string;
+  schedule: string;
+  recurring: boolean;
+  prompt: string;
+}
+
+/** The background work a Stop or SubagentStop hook is told is still running. */
+export interface HookBackgroundWork {
+  backgroundTasks?: HookBackgroundTask[];
+  sessionCrons?: HookSessionCron[];
+}
+
+export interface StopCtx extends HookInputBase, HookBackgroundWork {
   /** True when the stopping turn was started by a stop-hook rewake
    * notification — lets a hook script break the rewake loop. */
   stopHookActive?: boolean;
+  lastAssistantMessage?: string;
 }
 
 export type StopFailureError =
@@ -122,17 +153,18 @@ export type StopFailureError =
   | "unknown"
   | "max_output_tokens";
 
-export interface StopFailureCtx {
-  sessionId: string;
-  cwd: string;
+export interface StopFailureCtx extends HookInputBase {
   error: StopFailureError;
   errorDetails?: string;
   lastAssistantMessage?: string;
 }
 
-export interface SubagentStopCtx {
-  sessionId: string;
-  subagentId: string;
+export interface SubagentStopCtx extends HookInputBase, HookBackgroundWork {
+  agentId: string;
+  agentType: string;
+  agentTranscriptPath: string;
+  stopHookActive?: boolean;
+  lastAssistantMessage?: string;
 }
 
 export interface PreCompactCtx {
@@ -146,20 +178,6 @@ export interface PostCompactCtx {
   sessionId: string;
   transcriptPath: string;
   trigger: "manual" | "auto";
-}
-
-export interface TaskCreatedCtx {
-  taskId: string;
-  subject: string;
-  description: string;
-  sessionId: string;
-}
-
-export interface TaskCompletedCtx {
-  taskId: string;
-  subject: string;
-  description: string;
-  sessionId: string;
 }
 
 export interface SessionStartCtx {
@@ -257,6 +275,24 @@ export interface DirectoryAddedCtx {
   cwd: string;
 }
 
+export const MODEL_SWITCH_SOURCES = ["command", "picker", "sdk", "auto", "resume"] as const;
+export type ModelSwitchSource = (typeof MODEL_SWITCH_SOURCES)[number];
+
+export interface ModelSwitchCtx {
+  from_model: string;
+  to_model: string;
+  requested_model: string | null;
+  source: ModelSwitchSource;
+  context_tokens: number;
+  prompt_cache_warm: boolean;
+  cache_ttl?: "5m" | "1h";
+  estimated_cache_write_usd: number;
+  pricing: "configured" | "catalog" | "default";
+  transcriptPath?: string;
+  sessionId?: string;
+  cwd?: string;
+}
+
 export interface MessageDisplayCtx {
   turnId: string;
   messageId: string;
@@ -273,6 +309,10 @@ export interface SetupCtx {
 }
 
 export interface NotificationCtx {
+  sessionId?: string;
+  transcriptPath?: string;
+  cwd?: string;
+  agentType?: string;
   hook_event_name: "Notification";
   message: string;
   notification_type: string;
@@ -299,6 +339,8 @@ export interface WorktreeRemoveCtx {
 }
 
 export type EventCtx =
+  | { kind: "preModelSwitch"; ctx: ModelSwitchCtx }
+  | { kind: "postModelSwitch"; ctx: ModelSwitchCtx }
   | { kind: "preToolUse"; ctx: PreToolUseCtx }
   | { kind: "postToolUseFailure"; ctx: PostToolUseFailureCtx }
   | { kind: "postToolBatch"; ctx: PostToolBatchCtx }
@@ -327,12 +369,13 @@ export type EventCtx =
   | { kind: "stop"; ctx: StopCtx }
   | { kind: "subagentStop"; ctx: SubagentStopCtx }
   | { kind: "preCompact"; ctx: PreCompactCtx }
-  | { kind: "postCompact"; ctx: PostCompactCtx }
-  | { kind: "taskCreated"; ctx: TaskCreatedCtx }
-  | { kind: "taskCompleted"; ctx: TaskCompletedCtx };
+  | { kind: "postCompact"; ctx: PostCompactCtx };
 
 export function envFor(ev: EventCtx): Record<string, string> {
   switch (ev.kind) {
+    case "preModelSwitch":
+    case "postModelSwitch":
+      return { FROM_MODEL: ev.ctx.from_model, TO_MODEL: ev.ctx.to_model, SOURCE: ev.ctx.source };
     case "preToolUse":
       return { TOOL_NAME: ev.ctx.toolName, TOOL_INPUT: ev.ctx.toolInput };
     case "postToolUseFailure":
@@ -402,7 +445,7 @@ export function envFor(ev: EventCtx): Record<string, string> {
         STOP_HOOK_ACTIVE: ev.ctx.stopHookActive === true ? "true" : "false",
       };
     case "subagentStop":
-      return { SESSION_ID: ev.ctx.sessionId, SUBAGENT_ID: ev.ctx.subagentId };
+      return { SESSION_ID: ev.ctx.sessionId, SUBAGENT_ID: ev.ctx.agentId };
     case "preCompact":
       return {
         SESSION_ID: ev.ctx.sessionId,
@@ -413,20 +456,6 @@ export function envFor(ev: EventCtx): Record<string, string> {
         SESSION_ID: ev.ctx.sessionId,
         TRANSCRIPT_PATH: ev.ctx.transcriptPath,
         TRIGGER: ev.ctx.trigger,
-      };
-    case "taskCreated":
-      return {
-        SESSION_ID: ev.ctx.sessionId,
-        TASK_ID: ev.ctx.taskId,
-        TASK_SUBJECT: ev.ctx.subject,
-        TASK_DESCRIPTION: ev.ctx.description,
-      };
-    case "taskCompleted":
-      return {
-        SESSION_ID: ev.ctx.sessionId,
-        TASK_ID: ev.ctx.taskId,
-        TASK_SUBJECT: ev.ctx.subject,
-        TASK_DESCRIPTION: ev.ctx.description,
       };
     case "sessionStart":
       return {

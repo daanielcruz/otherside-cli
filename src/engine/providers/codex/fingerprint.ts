@@ -1,14 +1,15 @@
+import { readFileSync } from "node:fs";
 import os from "node:os";
 import { providerEndpoint } from "@/devtools/config.ts";
 import type { WireFingerprint } from "@/engine/contract/types.ts";
 import type { CodexRequestMetadata } from "@/engine/providers/codex/metadata.ts";
-import { MODELS } from "@/engine/providers/codex/models.ts";
+import { codexModel, codexServiceModel } from "@/engine/providers/codex/models.ts";
 import type { RequestContext } from "@/kernel/std/types/request.ts";
 
-/** Responses/app-server client version observed on live ChatGPT Desktop wire. */
-export const CODEX_CLI_VERSION = "0.159.2";
+/** Responses/app-server client version the requests declare. */
+export const CODEX_CLI_VERSION = "0.177.1";
 /** Electron shell product version (ChatGPT.app CFBundleShortVersionString). */
-export const CODEX_APP_VERSION = "26.928.40906";
+export const CODEX_APP_VERSION = "26.1201.41126";
 
 export const CLIENT_ID = "app_EMoamEEZ73f0CkXaXp7hrann";
 export const ISSUER = "https://auth.openai.com";
@@ -65,21 +66,21 @@ export const OPENAI_BETA_WS = "responses_websockets=2026-02-06";
 export const BETA_FEATURES = "remote_compaction_v2";
 
 /** Routing hint the responses upgrade carries for the model it is opening for. */
-export function routingHint(model: string): string {
-  return `model=${model}`;
+export function routingHint(model: string, tier?: string): string {
+  return `model=${model}${tier ? `;tier=${tier}` : ""}`;
 }
 
 export type SubAgentLabel = "review" | "compact" | "memory_consolidation" | "collab_spawn" | string;
 
 /**
- * App-server User-Agent, matching the live wire:
+ * App-server User-Agent, for example:
  * `Codex Desktop/0.159.2 (Mac OS 27.0.0; arm64) iTerm.app/3.6.11 (Codex Desktop; 26.928.40906)`
  *
  * Shape: `{originator}/{cli_version} ({os} {os_version}; {arch}) [{term}/{ver} ]({originator}; {app_version})`.
  * The terminal segment is read from TERM_PROGRAM/TERM_PROGRAM_VERSION and omitted when absent.
  */
 export function userAgent(): string {
-  const base = `${ORIGINATOR_HTTP}/${CODEX_CLI_VERSION} (${uaOsPlatform()} ${osRelease()}; ${process.arch})`;
+  const base = `${ORIGINATOR_HTTP}/${CODEX_CLI_VERSION} (${uaOsPlatform()} ${osVersion()}; ${process.arch})`;
   const term = terminalSegment();
   const suffix = `(${ORIGINATOR_HTTP}; ${CODEX_APP_VERSION})`;
   return term ? `${base} ${term} ${suffix}` : `${base} ${suffix}`;
@@ -98,7 +99,38 @@ function uaOsPlatform(): string {
   }
 }
 
-function osRelease(): string {
+const MAC_SYSTEM_VERSION_FILE = "/System/Library/CoreServices/SystemVersion.plist";
+const MAC_PRODUCT_VERSION = /<key>ProductVersion<\/key>\s*<string>([^<]+)<\/string>/;
+const VERSION_PARTS = 3;
+
+let resolvedOsVersion: string | undefined;
+
+/** The user agent's OS version: the macOS product version on a Mac, the kernel release elsewhere. */
+function osVersion(): string {
+  resolvedOsVersion ??=
+    (process.platform === "darwin" ? macProductVersion(readSystemVersion()) : null) ??
+    kernelRelease();
+  return resolvedOsVersion;
+}
+
+function readSystemVersion(): string | null {
+  try {
+    return readFileSync(MAC_SYSTEM_VERSION_FILE, "utf8");
+  } catch {
+    return null;
+  }
+}
+
+/** The ProductVersion of a macOS SystemVersion.plist as `major.minor.patch`; a missing part reads 0. */
+export function macProductVersion(systemVersionPlist: string | null): string | null {
+  const declared = systemVersionPlist && MAC_PRODUCT_VERSION.exec(systemVersionPlist)?.[1]?.trim();
+  if (!declared) return null;
+  const parts = declared.split(".");
+  if (parts.length > VERSION_PARTS || !parts.every((part) => /^\d+$/.test(part))) return null;
+  return [...parts, "0", "0"].slice(0, VERSION_PARTS).join(".");
+}
+
+function kernelRelease(): string {
   try {
     return os.release() || "0.0.0";
   } catch {
@@ -121,6 +153,9 @@ export interface CodexFingerprintOptions {
   wsKey?: string | undefined;
   /** Wire model the responses upgrade is opened for; drives the routing hint. */
   model?: string | undefined;
+  serviceTier?: string | undefined;
+  /** Sticky routing token captured earlier in the same turn. */
+  turnState?: string | undefined;
 }
 
 export function buildHeaders(opts: CodexFingerprintOptions): Record<string, string> {
@@ -138,12 +173,14 @@ export function buildHeaders(opts: CodexFingerprintOptions): Record<string, stri
     headers["x-openai-memgen-request"] = "true";
   }
 
+  if (opts.model) {
+    headers["x-codex-routing-hint"] = routingHint(codexServiceModel(opts.model), opts.serviceTier);
+  }
   if (opts.transport === "ws") {
     headers.version = CODEX_CLI_VERSION;
     headers["x-codex-beta-features"] = BETA_FEATURES;
     headers["x-client-request-id"] = opts.requestMetadata.sessionId;
     headers["openai-beta"] = OPENAI_BETA_WS;
-    if (opts.model) headers["x-codex-routing-hint"] = routingHint(opts.model);
     headers.Upgrade = "websocket";
     headers.Connection = "Upgrade";
     headers["Sec-WebSocket-Version"] = "13";
@@ -151,7 +188,8 @@ export function buildHeaders(opts: CodexFingerprintOptions): Record<string, stri
   } else {
     headers["Content-Type"] = "application/json";
     headers.Accept = "text/event-stream";
-    if (MODELS.find((model) => model.id === opts.model)?.augment?.useResponsesLite) {
+    if (opts.turnState) headers["x-codex-turn-state"] = opts.turnState;
+    if (codexModel(opts.model)?.augment?.useResponsesLite) {
       headers["x-openai-internal-codex-responses-lite"] = "true";
     }
   }

@@ -1,3 +1,4 @@
+import type { QuotaSubject } from "@/engine/accounts/quota-account.ts";
 import { parseWireError } from "@/engine/providers/_shared/error-wire.ts";
 import { usageFetchSignal } from "@/engine/providers/_shared/usage-fetch.ts";
 import {
@@ -13,6 +14,7 @@ import {
   applyScopedQuotaWarnings,
   type ScopedQuotaCandidate,
 } from "@/engine/session/usage/quota-warning.ts";
+import { loadConfig } from "@/kernel/config/config.ts";
 import { clamp } from "@/kernel/std/math.ts";
 import { truncateEllipsis } from "@/kernel/std/text/text.ts";
 import { AccountVerificationError } from "@/kernel/std/types/error-meta.ts";
@@ -42,7 +44,8 @@ export interface AntigravityUsage {
    * Google One AI credit balance. A number (including 0 = known exhausted)
    * exists only when the eligibility response carried an explicit
    * GOOGLE_ONE_AI row with a valid amount; anything missing or malformed is
-   * absent/null (unknown), never zero. Display-only: credits do not gate
+   * absent/null (unknown), never zero, and so is a balance not read because
+   * the account does not spend its credits. Display-only: credits do not gate
    * routing.
    */
   creditBalance?: number | null;
@@ -51,6 +54,8 @@ export interface AntigravityUsage {
 export async function fetchAntigravityUsage(): Promise<AntigravityUsage | null> {
   const tokens = await currentTokens();
   const project = await resolveProjectId(tokens);
+  // The credit balance is read only for an account that spends its Google One AI credits.
+  const readsCredits = (await loadConfig()).antigravityGoogleOneAi === true;
   const [resp, creditBalance] = await Promise.all([
     callCodeAssist({
       url: `${backendHost()}${RETRIEVE_QUOTA_SUMMARY_PATH}`,
@@ -58,7 +63,7 @@ export async function fetchAntigravityUsage(): Promise<AntigravityUsage | null> 
       body: { project },
       signal: usageFetchSignal(),
     }),
-    fetchGoogleOneCredits(tokens.accessToken),
+    readsCredits ? fetchGoogleOneCredits(tokens.accessToken) : null,
   ]);
   if (!resp.ok) {
     const parsed = parseWireError(resp.text);
@@ -180,58 +185,56 @@ function familyForGroup(displayName: string): AntigravityFamily {
   return name.includes("CLAUDE") || name.includes("GPT") ? "claude-gpt" : "gemini";
 }
 
-export async function refreshAntigravityQuotaWarning(modelId?: string): Promise<void> {
-  // modelId is retained for call-site compatibility only: applying quota no
-  // longer depends on the initiating model (both families are always fetched
-  // and stored together; routeability matches the right family per-model).
-  void modelId;
-  await refreshProviderQuota("antigravity");
+// A refresh asked for within this long of the last one reuses its result.
+const QUOTA_REFRESH_FLOOR_MS = 60_000;
+
+/** Refreshes the quota both model families share, at most once per refresh floor. */
+export async function refreshAntigravityQuotaWarning(): Promise<void> {
+  await refreshProviderQuota("antigravity", { maxAgeMs: QUOTA_REFRESH_FLOOR_MS });
 }
 
 /**
  * One fetch groups every bucket by model family and atomically replaces
  * BOTH family scopes ("claude-gpt", "gemini") that are represented in this
  * payload — a family absent from the payload is dropped, not left stale.
- * `modelId` is accepted (and ignored) only for call-site compatibility; this
- * no longer depends on the initiating model.
  */
 export function applyAntigravityQuotaWarning(
   usage: AntigravityUsage | null,
-  modelId?: string,
+  subject: QuotaSubject = "antigravity",
 ): void {
-  void modelId;
   if (!usage) {
-    applyScopedQuotaWarnings("antigravity", []);
+    applyScopedQuotaWarnings(subject, []);
     return;
   }
 
   const tightestByFamily = new Map<
     AntigravityFamily,
-    { group: AntigravityQuotaGroup; bucket: AntigravityQuotaBucket }
+    { group: AntigravityQuotaGroup; bucket: AntigravityQuotaBucket; utilizationPct: number }
   >();
   for (const group of usage.groups) {
     const family = familyForGroup(group.displayName);
     for (const bucket of group.buckets) {
       if (bucket.utilization === null) continue;
       const current = tightestByFamily.get(family);
-      if (!current || (bucket.utilization ?? 0) > (current.bucket.utilization ?? 0)) {
-        tightestByFamily.set(family, { group, bucket });
+      if (!current || bucket.utilization > current.utilizationPct) {
+        tightestByFamily.set(family, { group, bucket, utilizationPct: bucket.utilization });
       }
     }
   }
 
   const scopes: ScopedQuotaCandidate[] = [];
-  for (const [family, { group, bucket }] of tightestByFamily) {
+  for (const [family, { group, bucket, utilizationPct }] of tightestByFamily) {
     const label = `Antigravity ${group.displayName} · ${bucket.displayName} limit`;
     scopes.push({
       scopeKey: family,
       displayLabel: label,
       applicability: { type: "family", id: family },
       label,
-      utilization: bucket.utilization as number,
+      utilization: utilizationPct,
+      utilizationPct,
       resetsAt: bucket.resetsAt,
       trackingStatus: "tracked",
     });
   }
-  applyScopedQuotaWarnings("antigravity", scopes);
+  applyScopedQuotaWarnings(subject, scopes);
 }

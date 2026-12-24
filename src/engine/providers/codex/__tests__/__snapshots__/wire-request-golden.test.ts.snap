@@ -3,11 +3,18 @@
 exports[`codex wire-request-golden main 1`] = `
 {
   "body": {
+    "access_programs": {
+      "cyber": "standard",
+    },
     "client_metadata": {
+      "guardian_credits_requested": "true",
+      "root_turn_id": "turn-fixture",
       "session_id": "session-fixture",
+      "thread_id": "thread-fixture",
+      "turn_id": "turn-fixture",
       "ws_request_header_x_openai_internal_codex_responses_lite": "true",
       "x-codex-installation-id": "installation-fixture",
-      "x-codex-turn-metadata": "{"installation_id":"installation-fixture","session_id":"session-fixture","thread_id":"thread-fixture","agent_name":"/root","turn_id":"turn-fixture","window_id":"thread-fixture:0","window_number":0,"context_window_id":"03924929-89a5-5085-93d7-1861afe574cd","request_kind":"turn","thread_source":"user","sandbox":"seatbelt","sandbox_mode":"workspace-write","auto_review_enabled":false,"node_repl_auto_review_required":true,"node_repl_disabled":false,"turn_started_at_unix_ms":"<turn-started-at>"}",
+      "x-codex-turn-metadata": "{"installation_id":"installation-fixture","session_id":"session-fixture","thread_id":"thread-fixture","agent_name":"/root","turn_id":"turn-fixture","window_id":"thread-fixture:0","window_number":0,"context_window_id":"03924929-89a5-5085-93d7-1861afe574cd","request_kind":"turn","root_turn_id":"turn-fixture","sandbox":"seatbelt","sandbox_mode":"workspace-write","auto_review_enabled":false,"node_repl_auto_review_required":true,"node_repl_disabled":false,"turn_started_at_unix_ms":"<turn-started-at>","analytics_enabled":false,"model":"gpt-6.1-terra","reasoning_effort":"high"}",
       "x-codex-window-id": "thread-fixture:0",
     },
     "include": [
@@ -15,24 +22,32 @@ exports[`codex wire-request-golden main 1`] = `
     ],
     "input": [
       {
+        "id": "at_986533aa-08b5-5552-93d7-963bc1b5f6e4",
         "role": "developer",
         "tools": [
           {
-            "description": "Run a shell command.",
-            "name": "Bash",
-            "parameters": {
-              "properties": {
-                "command": {
-                  "type": "string",
+            "description": "",
+            "name": "functions",
+            "tools": [
+              {
+                "description": "Run a shell command.",
+                "name": "Bash",
+                "parameters": {
+                  "properties": {
+                    "command": {
+                      "type": "string",
+                    },
+                  },
+                  "required": [
+                    "command",
+                  ],
+                  "type": "object",
                 },
+                "strict": false,
+                "type": "function",
               },
-              "required": [
-                "command",
-              ],
-              "type": "object",
-            },
-            "strict": false,
-            "type": "function",
+            ],
+            "type": "namespace",
           },
         ],
         "type": "additional_tools",
@@ -66,6 +81,7 @@ fixed-system-instruction"
             "type": "input_text",
           },
         ],
+        "id": "msg_1f999fe0-e6a3-54cf-838c-a2fe5ffaf0b9",
         "role": "developer",
         "type": "message",
       },
@@ -76,6 +92,7 @@ fixed-system-instruction"
             "type": "input_text",
           },
         ],
+        "id": "msg_28c745ae-3ab0-532b-9cba-1eafbca513dc",
         "role": "user",
         "type": "message",
       },
@@ -83,6 +100,7 @@ fixed-system-instruction"
         "arguments": "{"command":"make build-install"}",
         "call_id": "toolu_fixture",
         "name": "Bash",
+        "namespace": "functions",
         "status": "completed",
         "type": "function_call",
       },
@@ -98,11 +116,12 @@ fixed-system-instruction"
             "type": "input_text",
           },
         ],
+        "id": "msg_09050048-6b93-5b72-bb57-7b8db1f6d71f",
         "role": "user",
         "type": "message",
       },
     ],
-    "model": "gpt-5.6-terra",
+    "model": "gpt-6.1-terra",
     "parallel_tool_calls": false,
     "prompt_cache_key": "session-fixture",
     "reasoning": {
@@ -115,25 +134,26 @@ fixed-system-instruction"
     "text": {
       "verbosity": "low",
     },
+    "tool_choice": "auto",
     "type": "response.create",
   },
-  "bodyHash": "ab1618fde883963241898d0e1d37fb1bba87b8bf90c64f3dc24731368e7f3849",
+  "bodyHash": "3285df90ed39578638f550674b89b850c9010ac8fde6f1620599b13224fb7712",
   "headers": {
     "Authorization": "<redacted>",
     "Connection": "Upgrade",
     "Sec-WebSocket-Key": "<redacted>",
     "Sec-WebSocket-Version": "13",
     "Upgrade": "websocket",
-    "User-Agent": "Codex Desktop/0.159.2 (<os> <release>; <arch>) <terminal>/<version> (Codex Desktop; 26.928.40906)",
+    "User-Agent": "Codex Desktop/0.177.1 (<os> <release>; <arch>) <terminal>/<version> (Codex Desktop; 26.1201.41126)",
     "chatgpt-account-id": "account-fixture",
     "openai-beta": "responses_websockets=2026-02-06",
     "originator": "Codex Desktop",
     "session-id": "session-fixture",
     "thread-id": "thread-fixture",
-    "version": "0.159.2",
+    "version": "0.177.1",
     "x-client-request-id": "session-fixture",
     "x-codex-beta-features": "remote_compaction_v2",
-    "x-codex-turn-metadata": "{"installation_id":"installation-fixture","session_id":"session-fixture","thread_id":"thread-fixture","agent_name":"/root","turn_id":"turn-fixture","window_id":"thread-fixture:0","window_number":0,"context_window_id":"03924929-89a5-5085-93d7-1861afe574cd","request_kind":"turn","thread_source":"user","sandbox":"seatbelt","sandbox_mode":"workspace-write","auto_review_enabled":false,"node_repl_auto_review_required":true,"node_repl_disabled":false,"turn_started_at_unix_ms":"<turn-started-at>"}",
+    "x-codex-turn-metadata": "{"installation_id":"installation-fixture","session_id":"session-fixture","thread_id":"thread-fixture","agent_name":"/root","turn_id":"turn-fixture","window_id":"thread-fixture:0","window_number":0,"context_window_id":"03924929-89a5-5085-93d7-1861afe574cd","request_kind":"turn","root_turn_id":"turn-fixture","sandbox":"seatbelt","sandbox_mode":"workspace-write","auto_review_enabled":false,"node_repl_auto_review_required":true,"node_repl_disabled":false,"turn_started_at_unix_ms":"<turn-started-at>","analytics_enabled":false,"model":"gpt-6.1-terra","reasoning_effort":"high"}",
     "x-codex-window-id": "thread-fixture:0",
   },
   "url": "wss://chatgpt.com/backend-api/codex/responses",
@@ -143,12 +163,18 @@ fixed-system-instruction"
 exports[`codex wire-request-golden fork 1`] = `
 {
   "body": {
+    "access_programs": {
+      "cyber": "standard",
+    },
     "client_metadata": {
+      "guardian_credits_requested": "true",
       "session_id": "fd535af9-b1d6-51e2-8a5f-27b0389e6272",
+      "thread_id": "7e580101-ad4c-59cb-bdba-4a36bb4bd720",
+      "turn_id": "",
       "ws_request_header_x_openai_internal_codex_responses_lite": "true",
       "x-codex-installation-id": "installation-fixture",
       "x-codex-parent-thread-id": "session-fixture",
-      "x-codex-turn-metadata": "{"installation_id":"installation-fixture","session_id":"fd535af9-b1d6-51e2-8a5f-27b0389e6272","thread_id":"7e580101-ad4c-59cb-bdba-4a36bb4bd720","agent_name":"/root","turn_id":"","window_id":"7e580101-ad4c-59cb-bdba-4a36bb4bd720:0","window_number":0,"context_window_id":"ad590bb3-fe3f-568c-ad94-680510b1f343","request_kind":"turn","thread_source":"subagent","sandbox":"seatbelt","sandbox_mode":"workspace-write","auto_review_enabled":false,"node_repl_auto_review_required":true,"node_repl_disabled":false,"turn_started_at_unix_ms":"<turn-started-at>"}",
+      "x-codex-turn-metadata": "{"installation_id":"installation-fixture","session_id":"fd535af9-b1d6-51e2-8a5f-27b0389e6272","thread_id":"7e580101-ad4c-59cb-bdba-4a36bb4bd720","agent_name":"/root","turn_id":"","window_id":"7e580101-ad4c-59cb-bdba-4a36bb4bd720:0","window_number":0,"context_window_id":"ad590bb3-fe3f-568c-ad94-680510b1f343","request_kind":"turn","thread_source":"subagent","sandbox":"seatbelt","sandbox_mode":"workspace-write","auto_review_enabled":false,"node_repl_auto_review_required":true,"node_repl_disabled":false,"turn_started_at_unix_ms":"<turn-started-at>","analytics_enabled":false,"model":"gpt-6.1-terra","reasoning_effort":"high"}",
       "x-codex-window-id": "7e580101-ad4c-59cb-bdba-4a36bb4bd720:0",
       "x-openai-subagent": "collab_spawn",
     },
@@ -157,24 +183,32 @@ exports[`codex wire-request-golden fork 1`] = `
     ],
     "input": [
       {
+        "id": "at_986533aa-08b5-5552-93d7-963bc1b5f6e4",
         "role": "developer",
         "tools": [
           {
-            "description": "Run a shell command.",
-            "name": "Bash",
-            "parameters": {
-              "properties": {
-                "command": {
-                  "type": "string",
+            "description": "",
+            "name": "functions",
+            "tools": [
+              {
+                "description": "Run a shell command.",
+                "name": "Bash",
+                "parameters": {
+                  "properties": {
+                    "command": {
+                      "type": "string",
+                    },
+                  },
+                  "required": [
+                    "command",
+                  ],
+                  "type": "object",
                 },
+                "strict": false,
+                "type": "function",
               },
-              "required": [
-                "command",
-              ],
-              "type": "object",
-            },
-            "strict": false,
-            "type": "function",
+            ],
+            "type": "namespace",
           },
         ],
         "type": "additional_tools",
@@ -208,6 +242,7 @@ fixed-system-instruction"
             "type": "input_text",
           },
         ],
+        "id": "msg_1f999fe0-e6a3-54cf-838c-a2fe5ffaf0b9",
         "role": "developer",
         "type": "message",
       },
@@ -218,6 +253,7 @@ fixed-system-instruction"
             "type": "input_text",
           },
         ],
+        "id": "msg_28c745ae-3ab0-532b-9cba-1eafbca513dc",
         "role": "user",
         "type": "message",
       },
@@ -225,6 +261,7 @@ fixed-system-instruction"
         "arguments": "{"command":"make build-install"}",
         "call_id": "toolu_fixture",
         "name": "Bash",
+        "namespace": "functions",
         "status": "completed",
         "type": "function_call",
       },
@@ -240,11 +277,12 @@ fixed-system-instruction"
             "type": "input_text",
           },
         ],
+        "id": "msg_09050048-6b93-5b72-bb57-7b8db1f6d71f",
         "role": "user",
         "type": "message",
       },
     ],
-    "model": "gpt-5.6-terra",
+    "model": "gpt-6.1-terra",
     "parallel_tool_calls": false,
     "prompt_cache_key": "session-fixture:fork:fork-fixture",
     "reasoning": {
@@ -256,26 +294,27 @@ fixed-system-instruction"
     "text": {
       "verbosity": "low",
     },
+    "tool_choice": "auto",
     "type": "response.create",
   },
-  "bodyHash": "f12abb5b8ed234adc4f93aed649b6fdadf8b42b588d27dc7b3a22614c71104b3",
+  "bodyHash": "ce2533256cd5874992e8b39a0b08e80e6b0714e60de4aa8aa069212da619b4e2",
   "headers": {
     "Authorization": "<redacted>",
     "Connection": "Upgrade",
     "Sec-WebSocket-Key": "<redacted>",
     "Sec-WebSocket-Version": "13",
     "Upgrade": "websocket",
-    "User-Agent": "Codex Desktop/0.159.2 (<os> <release>; <arch>) <terminal>/<version> (Codex Desktop; 26.928.40906)",
+    "User-Agent": "Codex Desktop/0.177.1 (<os> <release>; <arch>) <terminal>/<version> (Codex Desktop; 26.1201.41126)",
     "chatgpt-account-id": "account-fixture",
     "openai-beta": "responses_websockets=2026-02-06",
     "originator": "Codex Desktop",
     "session-id": "fd535af9-b1d6-51e2-8a5f-27b0389e6272",
     "thread-id": "7e580101-ad4c-59cb-bdba-4a36bb4bd720",
-    "version": "0.159.2",
+    "version": "0.177.1",
     "x-client-request-id": "fd535af9-b1d6-51e2-8a5f-27b0389e6272",
     "x-codex-beta-features": "remote_compaction_v2",
     "x-codex-parent-thread-id": "session-fixture",
-    "x-codex-turn-metadata": "{"installation_id":"installation-fixture","session_id":"fd535af9-b1d6-51e2-8a5f-27b0389e6272","thread_id":"7e580101-ad4c-59cb-bdba-4a36bb4bd720","agent_name":"/root","turn_id":"","window_id":"7e580101-ad4c-59cb-bdba-4a36bb4bd720:0","window_number":0,"context_window_id":"ad590bb3-fe3f-568c-ad94-680510b1f343","request_kind":"turn","thread_source":"subagent","sandbox":"seatbelt","sandbox_mode":"workspace-write","auto_review_enabled":false,"node_repl_auto_review_required":true,"node_repl_disabled":false,"turn_started_at_unix_ms":"<turn-started-at>"}",
+    "x-codex-turn-metadata": "{"installation_id":"installation-fixture","session_id":"fd535af9-b1d6-51e2-8a5f-27b0389e6272","thread_id":"7e580101-ad4c-59cb-bdba-4a36bb4bd720","agent_name":"/root","turn_id":"","window_id":"7e580101-ad4c-59cb-bdba-4a36bb4bd720:0","window_number":0,"context_window_id":"ad590bb3-fe3f-568c-ad94-680510b1f343","request_kind":"turn","thread_source":"subagent","sandbox":"seatbelt","sandbox_mode":"workspace-write","auto_review_enabled":false,"node_repl_auto_review_required":true,"node_repl_disabled":false,"turn_started_at_unix_ms":"<turn-started-at>","analytics_enabled":false,"model":"gpt-6.1-terra","reasoning_effort":"high"}",
     "x-codex-window-id": "7e580101-ad4c-59cb-bdba-4a36bb4bd720:0",
     "x-openai-subagent": "collab_spawn",
   },

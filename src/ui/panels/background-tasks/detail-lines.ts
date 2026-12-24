@@ -1,20 +1,91 @@
 import {
   type BackgroundTask,
-  type BackgroundTaskAction,
   list as listBackgroundTasks,
 } from "@/engine/background/tasks/background.ts";
-import { aggregateSubtreeProgress } from "@/engine/background/tasks/progress.ts";
+import {
+  activeTaskActionId,
+  aggregateSubtreeProgress,
+  visibleSubtreeActions,
+} from "@/engine/background/tasks/progress.ts";
+import { owningAgent } from "@/engine/background/tasks/session-work.ts";
+import { windowFailureFromContent } from "@/engine/computer-use/failure.ts";
+import { formatTokens } from "@/kernel/std/text/format.ts";
 import { wrapProse } from "@/terminal-runtime/text/ansi-wrap.js";
 import { cellClip } from "@/terminal-runtime/text/cell-clip.ts";
 import { stringWidth } from "@/terminal-runtime/text/cell-width.js";
 import { renderTextWithStyles } from "@/terminal-runtime/text/color-codes.js";
 import { agentPanelStatus, panelStatusColor } from "@/ui/chrome/progress/glyphs.ts";
-import { Color, Glyph } from "@/ui/theme/theme.ts";
+import { Color, type ColorValue, Glyph } from "@/ui/theme/theme.ts";
+import {
+  expandTabsForRender,
+  flattenForPreview,
+  normalizeNewlines,
+} from "@/ui/transcript/tool-render/format.ts";
 
 const SHELL_OUTPUT_TAIL_LINES = 10;
 const PROMPT_CLIP = 300;
 const ERROR_CLIP = 400;
 const COMMAND_CLIP = 280;
+const LABEL_VALUE_GAP = 2;
+
+/**
+ * Task text shown on one row. Newlines, tabs, and other controls move the
+ * terminal cursor without a row to account for them, so they become spaces.
+ */
+export function singleRowText(value: string): string {
+  return flattenForPreview(value).replace(/ {2,}/g, " ").trim();
+}
+
+/** Prose wrapped to `width`, keeping its line breaks and expanding tabs per line. */
+function proseRows(value: string, width: number): string[] {
+  return normalizeNewlines(value)
+    .split("\n")
+    .flatMap((line) => wrapProse(expandTabsForRender(line), width));
+}
+
+interface DetailField {
+  label: string;
+  value: string;
+  color: ColorValue;
+}
+
+/** How an agent is named wherever background work is listed. */
+export function agentListLabel(agent: BackgroundTask): string {
+  return singleRowText(agent.description ?? agent.agentName);
+}
+
+/**
+ * Whose conversation started a shell or MCP call, when an agent's did; undefined
+ * for the main conversation's own work and for agents, which list themselves.
+ */
+export function startedByText(
+  task: BackgroundTask,
+  tasks: readonly BackgroundTask[],
+): string | undefined {
+  if (task.kind === "agent" || task.ownerId === undefined) return undefined;
+  const owner = owningAgent(task, tasks);
+  return owner === undefined ? "agent" : `agent: ${agentListLabel(owner)}`;
+}
+
+/**
+ * Label/value rows sharing one label column: the longest label plus a gap.
+ * Values wrap inside the value column (see cellClip's row-width law) and
+ * continuations align under the value.
+ */
+function labelValueRows(fields: DetailField[], contentWidth: number): string[] {
+  const labelWidth = Math.max(...fields.map((field) => stringWidth(field.label))) + LABEL_VALUE_GAP;
+  const valueWidth = Math.max(1, contentWidth - labelWidth);
+  return fields.flatMap(({ label, value, color }) => {
+    const [first = "", ...rest] = proseRows(value, valueWidth);
+    const padding = " ".repeat(labelWidth - stringWidth(label));
+    return [
+      renderTextWithStyles(label, { bold: true, color: Color.text }) +
+        padding +
+        renderTextWithStyles(first, { color }),
+      ...rest.map((row) => " ".repeat(labelWidth) + renderTextWithStyles(row, { color })),
+    ];
+  });
+}
 
 export function detailFooterHints(
   task: BackgroundTask,
@@ -32,11 +103,13 @@ export function detailFooterHints(
 export function formatTaskSummary(task: BackgroundTask, now: number = Date.now()): string {
   const ms = task.endedAt ? task.endedAt - task.startedAt : now - task.startedAt;
   const elapsed = formatTaskDuration(ms);
+  if (task.kind === "computer-use") return windowListLabel(task, elapsed);
   if (task.kind === "shell") return `${elapsed} · shell ${task.id}`;
+  if (task.kind === "mcp") return `${elapsed} · MCP ${task.id}`;
   const byId = new Map(listBackgroundTasks().map((entry) => [entry.id, entry]));
   byId.set(task.id, task);
   const progress = aggregateSubtreeProgress(task.id, [...byId.values()]);
-  const tokens = formatTokenCount(progress.tokenCount);
+  const tokens = formatTokens(progress.tokenCount);
   return `${elapsed} · ${tokens} tokens · ${formatToolCount(progress.toolUses)}`;
 }
 
@@ -65,12 +138,6 @@ function formatToolCount(value: number): string {
   return `${value} tool${value === 1 ? "" : "s"}`;
 }
 
-function formatTokenCount(value: number): string {
-  if (value < 1_000) return String(value);
-  if (value < 1_000_000) return `${(value / 1_000).toFixed(1)}k`;
-  return `${(value / 1_000_000).toFixed(1)}M`;
-}
-
 function taskStatusLabel(status: BackgroundTask["status"]): string {
   const panelStatus = agentPanelStatus(status);
   if (!panelStatus) return "Running";
@@ -87,7 +154,7 @@ export function agentDetailLines(task: BackgroundTask, contentWidth: number): st
   const allTasks = listBackgroundTasks();
   const actions = visibleSubtreeActions(task, allTasks);
   const activeActionId = activeTaskActionId(task, actions);
-  const title = `${task.agentName} ${Glyph.chevronThin.trimEnd()} ${task.description ?? "Local agent"}`;
+  const title = `${task.agentName} ${Glyph.chevronThin.trimEnd()} ${singleRowText(task.description ?? "Local agent")}`;
   const lines: string[] = [
     renderTextWithStyles(cellClip(title, contentWidth), { color: Color.panelAccent, bold: true }),
   ];
@@ -113,7 +180,9 @@ export function agentDetailLines(task: BackgroundTask, contentWidth: number): st
       lines.push(
         renderTextWithStyles(marker, { color: lineColor }) +
           renderTextWithStyles(action.toolName, { color: lineColor, bold: active }) +
-          renderTextWithStyles(`(${cellClip(action.argsLabel, argsWidth)})`, { color: lineColor }),
+          renderTextWithStyles(`(${cellClip(singleRowText(action.argsLabel), argsWidth)})`, {
+            color: lineColor,
+          }),
       );
     }
   }
@@ -125,7 +194,7 @@ export function agentDetailLines(task: BackgroundTask, contentWidth: number): st
         : task.prompt;
     lines.push("");
     lines.push(renderTextWithStyles("Prompt", { bold: true, color: Color.text }));
-    for (const line of wrapProse(display, contentWidth)) {
+    for (const line of proseRows(display, contentWidth)) {
       lines.push(renderTextWithStyles(line, { color: Color.text }));
     }
   }
@@ -134,7 +203,7 @@ export function agentDetailLines(task: BackgroundTask, contentWidth: number): st
     const err = task.result.content.slice(0, ERROR_CLIP);
     lines.push("");
     lines.push(renderTextWithStyles("Error", { color: Color.error, bold: true }));
-    for (const line of wrapProse(err, contentWidth)) {
+    for (const line of proseRows(err, contentWidth)) {
       lines.push(renderTextWithStyles(line, { color: Color.error }));
     }
   }
@@ -142,36 +211,109 @@ export function agentDetailLines(task: BackgroundTask, contentWidth: number): st
   return lines;
 }
 
+const windowPhases = new Map([
+  ["authorized", "Authorized"],
+  ["preflight", "Preparing"],
+  ["observing", "Reading the window"],
+  ["planning", "Planning the next action"],
+  ["Checking this action…", "Checking this action…"],
+  ["Action blocked by the safety check", "Action blocked by the safety check"],
+  ["You declined this action", "You declined this action"],
+  ["deciding", "Planning the next action"],
+  ["waiting_context", "Waiting for your reply"],
+  ["waiting_user", "Waiting for your approval"],
+  ["acting", "Performing an action"],
+  ["verifying", "Checking the result"],
+]);
+
+function windowProgress(task: BackgroundTask) {
+  const [target, executor, phase, count] = (task.description ?? "").split(Glyph.divider);
+  const app =
+    phase && target && !/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(target) ? target : "Unknown app";
+  const model = task.route?.model ?? task.model ?? executor ?? "Unknown model";
+  const actions =
+    /^(\d+) actions?$/.exec(count ?? "")?.[1] ?? (phase === "authorized" ? "0" : undefined);
+  let status = windowPhases.get(phase ?? "") ?? "Running";
+  if (phase?.startsWith("Waiting for your approval:")) status = singleRowText(phase);
+  if (task.status !== "running") {
+    status = task.status === "completed" ? "Completed" : taskStatusLabel(task.status);
+    if (windowFailureFromContent(task.result?.content) === "safety_stop")
+      status = "Stopped for safety";
+  }
+  return { app, model: singleRowText(model), status, actions };
+}
+
+function windowListLabel(task: BackgroundTask, elapsed: string): string {
+  const { app, model, status, actions } = windowProgress(task);
+  const unit = actions === "1" ? "action" : "actions";
+  const count = actions === undefined ? [] : [`${actions} ${unit}`];
+  return [app, status, ...count, elapsed, model].join(Glyph.divider);
+}
+
+export function windowDetailLines(task: BackgroundTask, contentWidth: number): string[] {
+  const { app, model, status, actions } = windowProgress(task);
+  const elapsed = formatTaskDuration((task.endedAt ?? Date.now()) - task.startedAt);
+  const fields: DetailField[] = [
+    { label: "App:", value: app, color: Color.text },
+    { label: "Status:", value: status, color: taskStatusColor(task.status) },
+    { label: "Elapsed:", value: elapsed, color: Color.text },
+    { label: "Actions:", value: actions ?? "Not reported", color: Color.text },
+    { label: "Model:", value: model, color: Color.text },
+  ];
+  if (task.windowChecker)
+    fields.push({ label: "Checker:", value: task.windowChecker.model, color: Color.text });
+  return [
+    renderTextWithStyles("Computer Use", { color: Color.panelAccent, bold: true }),
+    "",
+    ...labelValueRows(fields, contentWidth),
+  ];
+}
+
 export function shellDetailLines(task: BackgroundTask, contentWidth: number): string[] {
-  const command = (task.command ?? task.description ?? "").slice(0, COMMAND_CLIP);
+  return outputTaskDetailLines(task, contentWidth, {
+    title: "Shell details",
+    subjectLabel: "Command:",
+    subject: task.command ?? task.description ?? "",
+  });
+}
+
+/** A background MCP tool call: which tool, how long, and the result once it settles. */
+export function mcpDetailLines(task: BackgroundTask, contentWidth: number): string[] {
+  return outputTaskDetailLines(task, contentWidth, {
+    title: "MCP tool details",
+    subjectLabel: "Tool:",
+    subject: task.description ?? task.agentName,
+  });
+}
+
+function outputTaskDetailLines(
+  task: BackgroundTask,
+  contentWidth: number,
+  heading: { title: string; subjectLabel: string; subject: string },
+): string[] {
+  const command = heading.subject.slice(0, COMMAND_CLIP);
   const runtime = formatTaskDuration((task.endedAt ?? Date.now()) - task.startedAt);
   const exitCode = task.exitCode !== undefined ? ` (exit code: ${task.exitCode})` : "";
   const statusText = `${task.status}${exitCode}`;
   const output =
     task.status === "running" ? task.shellOutput : (task.result?.content ?? task.shellOutput);
   const outputLines = shellOutputLines(output);
-  const lines: string[] = [
-    renderTextWithStyles("Shell details", { color: Color.panelAccent, bold: true }),
-    "",
-    renderTextWithStyles("Status:  ", { bold: true, color: Color.text }) +
-      renderTextWithStyles(statusText, { color: taskStatusColor(task.status) }),
-    renderTextWithStyles("Runtime: ", { bold: true, color: Color.text }) +
-      renderTextWithStyles(runtime, { color: Color.text }),
+  const fields: DetailField[] = [
+    { label: "Status:", value: statusText, color: taskStatusColor(task.status) },
+    { label: "Runtime:", value: runtime, color: Color.text },
   ];
   if (command.length > 0) {
-    // Wrapped inside the value column (see cellClip's row-width law);
-    // continuations align under the value.
-    const label = "Command: ";
-    const valueWidth = Math.max(1, contentWidth - label.length);
-    const [first = "", ...rest] = wrapProse(command, valueWidth);
-    lines.push(
-      renderTextWithStyles(label, { bold: true, color: Color.text }) +
-        renderTextWithStyles(first, { color: Color.text }),
-    );
-    for (const row of rest) {
-      lines.push(" ".repeat(label.length) + renderTextWithStyles(row, { color: Color.text }));
-    }
+    fields.push({ label: heading.subjectLabel, value: command, color: Color.text });
   }
+  const owner = owningAgent(task, listBackgroundTasks());
+  if (owner !== undefined) {
+    fields.push({ label: "Agent:", value: agentListLabel(owner), color: Color.text });
+  }
+  const lines: string[] = [
+    renderTextWithStyles(heading.title, { color: Color.panelAccent, bold: true }),
+    "",
+    ...labelValueRows(fields, contentWidth),
+  ];
   lines.push("");
   lines.push(renderTextWithStyles("Output:", { bold: true, color: Color.text }));
   if (outputLines.length === 0) {
@@ -179,7 +321,9 @@ export function shellDetailLines(task: BackgroundTask, contentWidth: number): st
   } else {
     const color = task.result?.isError ? Color.error : Color.text;
     for (const line of outputLines) {
-      lines.push(renderTextWithStyles(cellClip(line, contentWidth), { color }));
+      lines.push(
+        renderTextWithStyles(cellClip(expandTabsForRender(line), contentWidth), { color }),
+      );
     }
     lines.push(
       renderTextWithStyles(`Showing ${outputLines.length} lines`, {
@@ -211,45 +355,4 @@ function shellOutputLines(content: string): string[] {
     if (line.length > 0) rendered.push(line);
   }
   return rendered;
-}
-
-function visibleSubtreeActions(
-  task: BackgroundTask,
-  allTasks: readonly BackgroundTask[],
-  limit = 5,
-): BackgroundTaskAction[] {
-  const actions: BackgroundTaskAction[] = [];
-  const pending = [task.id];
-  const seenIds = new Set<string>();
-  while (pending.length > 0) {
-    const id = pending.pop();
-    if (id === undefined || seenIds.has(id)) continue;
-    seenIds.add(id);
-    const current = allTasks.find((candidate) => candidate.id === id);
-    if (!current) continue;
-    actions.push(...current.actions);
-    for (const child of allTasks) {
-      if (child.parentTaskId === id) pending.push(child.id);
-    }
-  }
-  return selectVisibleActions(actions, limit);
-}
-
-function selectVisibleActions(
-  actions: readonly BackgroundTaskAction[],
-  limit: number,
-): BackgroundTaskAction[] {
-  const recent = actions.slice(-limit);
-  const seen = new Set(recent.map((action) => action.id));
-  const running = actions.filter((action) => action.running && !seen.has(action.id));
-  return [...recent, ...running].sort((a, b) => a.ts - b.ts);
-}
-
-function activeTaskActionId(
-  task: BackgroundTask,
-  actions: BackgroundTaskAction[],
-): string | undefined {
-  const running = [...actions].reverse().find((action) => action.running);
-  if (running) return running.id;
-  return task.status === "running" ? actions.at(-1)?.id : undefined;
 }

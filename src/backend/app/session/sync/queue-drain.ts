@@ -6,17 +6,16 @@ import { emitPushEvent } from "./events.ts";
 // engine drains queued inputs into a turn, the app must clear the matching
 // `queued_input` entries or they linger as a ghost queue. The app matches by
 // queue id when the payload carries one, and falls back to an exact text
-// match otherwise — so each drained message becomes its own event with
-// plaintext `{ text, queue_id? }`. These are fire-and-forget UI events, not
-// durable records: a lost send degrades to the app's text-match fallback.
+// match otherwise, so each drained message becomes its own event with
+// plaintext `{ text, queue_id? }`. Durable delivery records also clear the
+// ledger when a live push is lost or the app reloads.
 export function queuedInputDrainedPlaintext(message: DrainedQueuedMessage): string {
   const remotePayload =
     message.remotePayload && typeof message.remotePayload === "object"
       ? (message.remotePayload as Record<string, unknown>)
       : null;
-  const queueId = remotePayload
-    ? (remotePayload.queueId ?? remotePayload.queue_id ?? remotePayload.id)
-    : undefined;
+  const remoteId = remotePayload?.queueId ?? remotePayload?.queue_id ?? remotePayload?.id;
+  const queueId = typeof remoteId === "string" && remoteId.length > 0 ? remoteId : message.queueId;
   return JSON.stringify({
     text: message.text,
     ...(typeof queueId === "string" ? { queue_id: queueId } : {}),

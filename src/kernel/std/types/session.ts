@@ -13,9 +13,12 @@ export interface SessionRecord {
   content?: string;
   thinking?: string;
   isRemote?: boolean;
+  /** A meta message the model reads and no surface shows. */
+  modelOnly?: boolean;
   remoteEnabled?: boolean;
   inlineImages?: unknown[];
   queueId?: string;
+  remotePayload?: unknown;
   tool_name?: string;
   args?: unknown;
   call_id?: string;
@@ -24,6 +27,9 @@ export interface SessionRecord {
   is_error?: boolean;
   source?: string;
   text?: string;
+  isSidechain?: boolean;
+  /** Present on successful compaction_mark records; marks where the active context starts. */
+  summary_ref?: unknown;
 }
 
 export interface Session {

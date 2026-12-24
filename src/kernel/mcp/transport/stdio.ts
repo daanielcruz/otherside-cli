@@ -2,34 +2,45 @@ import { recordPayloadDiagnostic } from "@/devtools/payload.ts";
 import {
   CLIENT_NAME,
   CLIENT_VERSION,
+  effectiveMcpTimeoutMs,
   PROTOCOL_VERSION,
-  REQUEST_TIMEOUT_MS,
 } from "@/kernel/mcp/protocol/constants.ts";
 import {
-  deliverInboundNotice,
   isInboundNotice,
   isInboundRequest,
   replyToInbound,
 } from "@/kernel/mcp/protocol/inbound.ts";
 import { parseInstructions, parseServerCapabilities } from "@/kernel/mcp/protocol/parse.ts";
-import { rejectPendingOnAbort } from "@/kernel/mcp/protocol/request-signal.ts";
-import type {
-  JsonRpcNotification,
-  JsonRpcRequest,
-  JsonRpcResponse,
-  McpCallToolOptions,
-  McpClient,
-  McpDirectoryListPage,
-  McpPromptInfo,
-  McpResourceInfo,
-  McpServerCapabilities,
-  McpToolInfo,
-  StdioServerConfig,
+import {
+  fixedBudget,
+  RequestDeadline,
+  type RequestOptions,
+} from "@/kernel/mcp/protocol/request-deadline.ts";
+import { announceCancelled, rejectPendingOnAbort } from "@/kernel/mcp/protocol/request-signal.ts";
+import { type ToolCallLimits, toolCallLimits } from "@/kernel/mcp/protocol/tool-call-budget.ts";
+import {
+  type JsonRpcNotification,
+  type JsonRpcRequest,
+  type JsonRpcResponse,
+  type McpCallToolOptions,
+  type McpClient,
+  McpConnectionClosedError,
+  type McpConnectionHooks,
+  type McpDirectoryListPage,
+  type McpPromptInfo,
+  type McpResourceInfo,
+  McpRpcError,
+  type McpServerCapabilities,
+  type McpToolInfo,
+  type StdioServerConfig,
+  UNOBSERVED_CONNECTION,
 } from "@/kernel/mcp/protocol/types.ts";
-import { McpRpcError } from "@/kernel/mcp/protocol/types.ts";
 import { clientCapabilities } from "@/kernel/mcp/transport/capabilities.ts";
+import { stopProcessGroup } from "@/kernel/std/proc/process-groups/index.ts";
+import { spawnOwnedProcess } from "@/kernel/std/proc/process-groups/spawn.ts";
 import { bashCommand } from "@/kernel/std/proc/shell.ts";
 import { AbortError } from "@/kernel/std/stream/abort.ts";
+import { NoticeIntake } from "./notice-intake.ts";
 import {
   callToolVia,
   getPromptVia,
@@ -39,11 +50,12 @@ import {
   listToolsVia,
   readResourceVia,
 } from "./rpc-methods.ts";
+import { ServerToolList } from "./tool-list.ts";
 
 interface PendingRequest {
   resolve: (value: unknown) => void;
   reject: (err: Error) => void;
-  timer: ReturnType<typeof setTimeout>;
+  deadline: RequestDeadline;
   method: string;
   dropAbort: () => void;
 }
@@ -61,48 +73,67 @@ export class StdioTransport implements McpClient {
   private pending = new Map<number, PendingRequest>();
   private buffer = "";
   private closed = false;
-  private tools: McpToolInfo[] | null = null;
+  private timeoutMs = effectiveMcpTimeoutMs();
+  private toolLimits: ToolCallLimits = toolCallLimits({ type: "stdio" });
+  private readonly toolList = new ServerToolList();
   private instructions: string | null = null;
   private capabilities: McpServerCapabilities | null = null;
+  private readonly notices: NoticeIntake;
   private writer: WritableStreamDefaultWriter<Uint8Array> | WritableSink | null = null;
-  /** Names this server to whoever answers its questions. */
-  private serverName = "mcp";
   /** Aborted on close, so an answer in flight learns the connection is gone. */
   private readonly lifetime = new AbortController();
 
-  static async spawn(config: StdioServerConfig, name = "mcp"): Promise<StdioTransport> {
-    const client = new StdioTransport();
-    client.serverName = name;
-    await client.start(config);
-    return client;
+  /** `serverName` names this server to whoever answers its questions. */
+  private constructor(
+    private readonly serverName: string,
+    private readonly hooks: McpConnectionHooks,
+  ) {
+    this.notices = new NoticeIntake(serverName, this.toolList, () => this.capabilities);
+  }
+
+  static async spawn(
+    config: StdioServerConfig,
+    name = "mcp",
+    hooks: McpConnectionHooks = UNOBSERVED_CONNECTION,
+  ): Promise<StdioTransport> {
+    const client = new StdioTransport(name, hooks);
+    try {
+      await client.start(config);
+      return client;
+    } catch (error) {
+      client.close();
+      throw error;
+    }
   }
 
   private async start(config: StdioServerConfig): Promise<void> {
-    const proc = Bun.spawn(bashCommand(buildShellCommand(config)), {
-      stdin: "pipe",
-      stdout: "pipe",
-      stderr: "ignore",
-      env: buildEnv(config),
-      ...(config.cwd ? { cwd: config.cwd } : {}),
-    });
+    this.timeoutMs = effectiveMcpTimeoutMs(config.timeout);
+    this.toolLimits = toolCallLimits(config);
+    const command = buildShellCommand(config);
+    const proc = spawnOwnedProcess(
+      bashCommand(command),
+      {
+        stdin: "pipe",
+        stdout: "pipe",
+        stderr: "ignore",
+        env: buildEnv(config),
+        ...(config.cwd ? { cwd: config.cwd } : {}),
+      },
+      { command, kind: "service" },
+    );
     this.proc = proc;
     this.writer = openWriter(proc.stdin);
     this.readLoop().catch(() => this.close());
     proc.exited.then(() => this.close()).catch(() => this.close());
 
-    try {
-      const initialized = await this.request("initialize", {
-        protocolVersion: PROTOCOL_VERSION,
-        capabilities: clientCapabilities(),
-        clientInfo: { name: CLIENT_NAME, version: CLIENT_VERSION },
-      });
-      this.instructions = parseInstructions(initialized);
-      this.capabilities = parseServerCapabilities(initialized);
-      this.notify("notifications/initialized", {});
-    } catch (err) {
-      this.close();
-      throw err;
-    }
+    const initialized = await this.request("initialize", {
+      protocolVersion: PROTOCOL_VERSION,
+      capabilities: clientCapabilities(),
+      clientInfo: { name: CLIENT_NAME, version: CLIENT_VERSION },
+    });
+    this.instructions = parseInstructions(initialized);
+    this.capabilities = parseServerCapabilities(initialized);
+    this.notify("notifications/initialized", {});
   }
 
   private async readLoop(): Promise<void> {
@@ -156,7 +187,7 @@ export class StdioTransport implements McpClient {
     // A method with no id is the server telling us something. Nothing may be
     // watching it, but dropping it before anyone can is how a catalog goes stale.
     if (isInboundNotice(msg)) {
-      deliverInboundNotice({ server: this.serverName, method: msg.method, params: msg.params });
+      this.notices.take(msg);
       return;
     }
     if (typeof msg.id !== "number") return;
@@ -169,7 +200,7 @@ export class StdioTransport implements McpClient {
       { payloadChars: line.length },
     );
     this.pending.delete(msg.id);
-    clearTimeout(pending.timer);
+    pending.deadline.clear();
     pending.dropAbort();
     if (msg.error) {
       pending.reject(new McpRpcError(pending.method, msg.error));
@@ -189,8 +220,13 @@ export class StdioTransport implements McpClient {
     }
   }
 
-  private request(method: string, params: unknown, signal?: AbortSignal): Promise<unknown> {
-    if (this.closed) return Promise.reject(new Error(`MCP server closed before \`${method}\``));
+  private request(
+    method: string,
+    params: unknown,
+    { signal, deadline = this.requestDeadline(method) }: RequestOptions = {},
+  ): Promise<unknown> {
+    if (this.closed)
+      return Promise.reject(new McpConnectionClosedError(`MCP server closed before \`${method}\``));
     if (signal?.aborted) return Promise.reject(new AbortError());
     const id = this.nextId++;
     return new Promise<unknown>((resolve, reject) => {
@@ -198,25 +234,33 @@ export class StdioTransport implements McpClient {
         const pending = this.pending.get(id);
         if (!pending) return;
         this.pending.delete(id);
-        clearTimeout(pending.timer);
+        pending.deadline.clear();
         pending.dropAbort();
         fn();
       };
-      const timer = setTimeout(() => {
-        settle(() =>
-          reject(
-            new Error(`MCP request \`${method}\` timed out after ${REQUEST_TIMEOUT_MS / 1000}s`),
-          ),
-        );
-      }, REQUEST_TIMEOUT_MS);
-      const dropAbort = rejectPendingOnAbort(signal, (error) => settle(() => reject(error)));
-      this.pending.set(id, { resolve, reject, timer, method, dropAbort });
+      const abandon = (error: Error): void =>
+        settle(() => {
+          reject(error);
+          announceCancelled(this, { id, method, reason: error.message });
+        });
+      deadline.start(abandon);
+      const dropAbort = rejectPendingOnAbort(signal, abandon);
+      this.pending.set(id, { resolve, reject, deadline, method, dropAbort });
       try {
         this.write({ jsonrpc: "2.0", id, method, params });
       } catch (e) {
         settle(() => reject(e instanceof Error ? e : new Error(String(e))));
       }
     });
+  }
+
+  private requestDeadline(method: string): RequestDeadline {
+    return new RequestDeadline(
+      fixedBudget(
+        this.timeoutMs,
+        () => new Error(`MCP request \`${method}\` timed out after ${this.timeoutMs / 1000}s`),
+      ),
+    );
   }
 
   announce(method: string, params: unknown): void {
@@ -235,16 +279,16 @@ export class StdioTransport implements McpClient {
   }
 
   async listTools(): Promise<McpToolInfo[]> {
-    if (this.tools) return this.tools;
-    this.tools = await listToolsVia((method, params) => this.request(method, params));
-    return this.tools;
+    if (this.closed) throw new Error("MCP server closed before `tools/list`");
+    return this.toolList.read(() => listToolsVia((method, params) => this.request(method, params)));
   }
 
-  async callTool(name: string, args: unknown, options?: McpCallToolOptions): Promise<unknown> {
-    return callToolVia((method, params) => this.request(method, params, options?.signal), {
-      name,
-      args,
-    });
+  async callTool(name: string, args: unknown, options: McpCallToolOptions = {}): Promise<unknown> {
+    const { signal, onProgress } = options;
+    return callToolVia(
+      (method, params, deadline) => this.request(method, params, { signal, deadline }),
+      { name, args, limits: this.toolLimits, notices: this.notices, onProgress },
+    );
   }
 
   async listPrompts(): Promise<McpPromptInfo[]> {
@@ -286,19 +330,22 @@ export class StdioTransport implements McpClient {
   close(): void {
     if (this.closed) return;
     this.closed = true;
+    this.toolList.forget();
     this.lifetime.abort();
     for (const [, pending] of this.pending) {
-      clearTimeout(pending.timer);
+      pending.deadline.clear();
       pending.dropAbort();
-      pending.reject(new Error(`MCP server closed while waiting for \`${pending.method}\``));
+      pending.reject(
+        new McpConnectionClosedError(`MCP server closed while waiting for \`${pending.method}\``),
+      );
     }
     this.pending.clear();
     closeWriter(this.writer);
     this.writer = null;
-    try {
-      this.proc?.kill();
-    } catch {}
+    // The server's whole tree goes with the connection, not just the shell that started it.
+    if (this.proc) void stopProcessGroup(this.proc.pid);
     this.proc = null;
+    this.hooks.onClosed();
   }
 }
 

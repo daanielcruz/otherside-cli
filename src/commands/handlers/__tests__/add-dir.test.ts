@@ -1,8 +1,9 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { addDirectoryFeedback, readDirectoryArgument } from "@/commands/handlers/add-dir.ts";
+import { removeScratch } from "@/kernel/std/testing/remove-scratch.ts";
 
 let base: string;
 let cwd: string;
@@ -14,7 +15,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
-  rmSync(base, { recursive: true, force: true });
+  removeScratch(base);
 });
 
 describe("what a path resolves to", () => {

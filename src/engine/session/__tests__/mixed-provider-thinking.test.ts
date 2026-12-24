@@ -45,7 +45,7 @@ function mixedSessionRecords(): SessionRecord[] {
       thinking: "anthropic reasoning",
       thinkingSignature: ANTHROPIC_SIGNATURE,
       provider: "anthropic",
-      model: "claude-fable-5-1",
+      model: "claude-fable-5-2",
       ...(accountFingerprint("anthropic")
         ? { producedAccount: accountFingerprint("anthropic") }
         : {}),
@@ -61,7 +61,7 @@ function mixedSessionRecords(): SessionRecord[] {
 function anthropicCtx(): RequestContext {
   return {
     provider: "anthropic",
-    model: "claude-fable-5-1",
+    model: "claude-fable-5-2",
     effort: "high",
     permissionMode: "default",
     sessionId: "mixed",
@@ -120,7 +120,7 @@ describe("per-block provenance on a fused message", () => {
         // Message-level stamp describes the LAST producer only — exactly what
         // a rebuild merge leaves behind.
         producedBy: "anthropic",
-        producedModel: "claude-fable-5-1",
+        producedModel: "claude-fable-5-2",
         ...(accountFingerprint("anthropic")
           ? { producedAccount: accountFingerprint("anthropic") }
           : {}),
@@ -138,7 +138,7 @@ describe("per-block provenance on a fused message", () => {
             text: "anthropic reasoning",
             signature: ANTHROPIC_SIGNATURE,
             producedBy: "anthropic",
-            producedModel: "claude-fable-5-1",
+            producedModel: "claude-fable-5-2",
             ...(accountFingerprint("anthropic")
               ? { producedAccount: accountFingerprint("anthropic") }
               : {}),
@@ -173,7 +173,7 @@ describe("per-block provenance on a fused message", () => {
       {
         role: "assistant",
         producedBy: "anthropic",
-        producedModel: "claude-fable-5-1",
+        producedModel: "claude-fable-5-2",
         ...(accountFingerprint("anthropic")
           ? { producedAccount: accountFingerprint("anthropic") }
           : {}),

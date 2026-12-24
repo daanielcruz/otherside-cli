@@ -1,9 +1,14 @@
 import type { ParsedHookEntry, ParsedHooks } from "@/engine/agents/frontmatter.ts";
-import type { HookEvent } from "@/kernel/hooks/events.ts";
+import { backgroundWorkForHooks } from "@/engine/background/hook-background-work.ts";
+import { agentTranscriptPathForCwd, sessionPathForCwd } from "@/engine/session/paths.ts";
+import type { HookEvent, SubagentStopCtx } from "@/kernel/hooks/events.ts";
 import { fireHookEntries, handlersFromHookMap } from "@/kernel/hooks/handler.ts";
 import type { HookHandler } from "@/kernel/hooks/index.ts";
 import { addSessionHook, listSessionHooks } from "@/kernel/hooks/session-registry.ts";
 import type { HookEntry } from "@/kernel/std/types/hook-entry.ts";
+import { lastAssistantText, type Message } from "@/kernel/std/types/message.ts";
+import { permissionModeToWire } from "@/kernel/std/types/permission-mode.ts";
+import type { RequestContext } from "@/kernel/std/types/request.ts";
 
 const HOOK_EVENTS: ReadonlySet<string> = new Set([
   "preToolUse",
@@ -39,25 +44,6 @@ export function registerAgentHooks(
   return handlersFromHookMap(byEvent);
 }
 
-export function taskHooksFromParsed(hooks: ParsedHooks | null | undefined): {
-  created: HookEntry[];
-  completed: HookEntry[];
-} {
-  const created: HookEntry[] = [];
-  const completed: HookEntry[] = [];
-  if (hooks) {
-    for (const parsed of hooks.taskCreated ?? []) {
-      const entry = hookEntryFromParsed(parsed);
-      if (entry) created.push(entry);
-    }
-    for (const parsed of hooks.taskCompleted ?? []) {
-      const entry = hookEntryFromParsed(parsed);
-      if (entry) completed.push(entry);
-    }
-  }
-  return { created, completed };
-}
-
 function hookEntryFromParsed(parsed: ParsedHookEntry): HookEntry | null {
   if (parsed.type === "prompt") {
     if (!parsed.prompt) return null;
@@ -91,13 +77,31 @@ export async function fireSubagentStartHooks(
   } catch {}
 }
 
-export async function fireSubagentStopHooks(forkId: string, sessionId: string): Promise<void> {
-  const entries = listSessionHooks(forkId, "subagentStop").map((e) => e.entry);
+/** What a SubagentStop hook receives when the fork's run ends. */
+export function subagentStopInput(
+  ctx: Pick<RequestContext, "sessionId" | "cwd" | "originalCwd" | "permissionMode">,
+  run: { forkId: string; agentType: string; messages: readonly Message[] },
+): SubagentStopCtx {
+  const storageCwd = ctx.originalCwd ?? ctx.cwd;
+  const lastAssistantMessage = lastAssistantText(run.messages);
+  return {
+    sessionId: ctx.sessionId,
+    transcriptPath: sessionPathForCwd(storageCwd, ctx.sessionId),
+    cwd: ctx.cwd,
+    permissionMode: permissionModeToWire(ctx.permissionMode),
+    agentId: run.forkId,
+    agentType: run.agentType,
+    agentTranscriptPath: agentTranscriptPathForCwd(storageCwd, ctx.sessionId, run.forkId),
+    stopHookActive: false,
+    ...(lastAssistantMessage !== undefined ? { lastAssistantMessage } : {}),
+    ...backgroundWorkForHooks(ctx.sessionId),
+  };
+}
+
+export async function fireSubagentStopHooks(input: SubagentStopCtx): Promise<void> {
+  const entries = listSessionHooks(input.agentId, "subagentStop").map((e) => e.entry);
   if (entries.length === 0) return;
   try {
-    await fireHookEntries(entries, {
-      kind: "subagentStop",
-      ctx: { sessionId, subagentId: forkId },
-    });
+    await fireHookEntries(entries, { kind: "subagentStop", ctx: input });
   } catch {}
 }

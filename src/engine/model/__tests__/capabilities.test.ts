@@ -10,19 +10,44 @@ import {
 import type { Message } from "@/kernel/std/types/message.ts";
 
 describe("isVisionCapable", () => {
+  it("treats a context-window alias as the model it names", () => {
+    expect(isVisionCapable("zai", "glm-5.3-flash[1m]")).toBe(true);
+    expect(isVisionCapable("deepseek", "deepseek-flash[1m]")).toBe(true);
+    expect(isVisionCapable("zai", "glm-5.3[1m]")).toBe(false);
+    expect(isVisionCapable("minimax", "minimax-m3[1m]")).toBe(true);
+  });
+
+  it.each([
+    "minimax-m3",
+    "minimax-m3[1m]",
+    "minimax-m3.1-flash",
+    "minimax-m3.1-flash[1m]",
+    "minimax-m3.1-flash-preview",
+    "minimax-m3.1-flash-preview[1m]",
+  ])("accepts native images on MiniMax model %s", (model) => {
+    expect(isVisionCapable("minimax", model)).toBe(true);
+  });
+
+  it("keeps MiniMax image capability scoped to its provider", () => {
+    expect(isVisionCapable("openai", "minimax-m3.1-flash")).toBe(false);
+    expect(isVisionCapable("minimax", "custom-model")).toBe(false);
+  });
+
   it("returns true for vision providers whose active model accepts images", () => {
     expect(isVisionCapable("anthropic")).toBe(true);
     expect(isVisionCapable("anthropic", "claude-opus-5-5")).toBe(true);
     expect(isVisionCapable("antigravity")).toBe(true);
-    expect(isVisionCapable("antigravity", "gemini-3.8-flash")).toBe(true);
+    expect(isVisionCapable("antigravity", "gemini-4-hydrogen")).toBe(true);
     expect(isVisionCapable("codex")).toBe(true);
-    expect(isVisionCapable("codex", "gpt-5.6-terra")).toBe(true);
+    expect(isVisionCapable("codex", "gpt-6.1-terra")).toBe(true);
     expect(isVisionCapable("kimi")).toBe(true);
     expect(isVisionCapable("kimi", "k3")).toBe(true);
     expect(isVisionCapable("kimi", "kimi-for-coding")).toBe(true);
     expect(isVisionCapable("kimi", "kimi-for-coding-highspeed")).toBe(true);
-    expect(isVisionCapable("glm")).toBe(true);
-    expect(isVisionCapable("glm", "glm-5.2")).toBe(true);
+    expect(isVisionCapable("zai")).toBe(true);
+    expect(isVisionCapable("zai", "glm-5.2")).toBe(true);
+    expect(isVisionCapable("zai", "glm-5.3-flash")).toBe(true);
+    expect(isVisionCapable("zai", "glm-5.3")).toBe(false);
     expect(isVisionCapable("deepseek", "deepseek-flash")).toBe(true);
     expect(isVisionCapable("deepseek", "deepseek-v4-flash")).toBe(true);
   });
@@ -38,7 +63,7 @@ describe("isVisionCapable", () => {
   });
 
   it("returns false for model-scoped providers when the model is not vision-capable", () => {
-    expect(isVisionCapable("glm", "glm-5-turbo")).toBe(false);
+    expect(isVisionCapable("zai", "glm-5-turbo")).toBe(false);
     expect(isVisionCapable("deepseek", "deepseek-v4-pro")).toBe(false);
     expect(isVisionCapable("minimax", "minimax-m2.7")).toBe(false);
     expect(isVisionCapable("xai", "grok-composer-2.5-fast")).toBe(false);
@@ -58,7 +83,7 @@ describe("visionParserModel", () => {
 
   it("returns undefined for vision and none providers", () => {
     expect(visionParserModel("anthropic")).toBeUndefined();
-    expect(visionParserModel("glm")).toBeUndefined();
+    expect(visionParserModel("zai")).toBeUndefined();
     expect(visionParserModel("deepseek")).toBeUndefined();
     expect(visionParserModel("openai")).toBeUndefined();
   });
@@ -72,7 +97,7 @@ describe("canAutoRoute", () => {
 
   it("returns false for vision and none providers", () => {
     expect(canAutoRoute("anthropic")).toBe(false);
-    expect(canAutoRoute("glm")).toBe(false);
+    expect(canAutoRoute("zai")).toBe(false);
     expect(canAutoRoute("deepseek")).toBe(false);
     expect(canAutoRoute("openai")).toBe(false);
     expect(canAutoRoute("kimi")).toBe(false);

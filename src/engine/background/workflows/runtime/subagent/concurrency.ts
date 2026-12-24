@@ -2,7 +2,7 @@ import { cpus } from "node:os";
 import type { ProviderId } from "@/kernel/std/types/provider-ids.ts";
 
 const WORKFLOW_PLAN_TIERS: Partial<Record<ProviderId, Record<string, number>>> = {
-  glm: { lite: 1, pro: 2, max: 7 },
+  zai: { lite: 1, pro: 2, max: 7 },
   minimax: { plus: 4, max: 5, ultra: 7 },
 };
 
@@ -11,7 +11,7 @@ const WORKFLOW_FIXED_CONCURRENCY: Partial<Record<ProviderId, number>> = {
 };
 
 const WORKFLOW_DEFAULT_PLAN: Partial<Record<ProviderId, string>> = {
-  glm: "lite",
+  zai: "lite",
   minimax: "plus",
 };
 
@@ -101,7 +101,7 @@ export interface ConcurrencyGate {
 
 /**
  * Pure per-provider gate: every agent obeys ONLY its resolved provider's own
- * limit, so a glm agent capped at 1 never throttles a codex sibling running at
+ * limit, so a zai agent capped at 1 never throttles a codex sibling running at
  * its own limit. There is no joint ceiling — total in-flight is the sum of the
  * active per-provider pools.
  */

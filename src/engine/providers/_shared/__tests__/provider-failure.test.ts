@@ -1,4 +1,5 @@
 import { describe, expect, it } from "bun:test";
+import { notSignedInMessage } from "@/engine/accounts/sign-in-guidance.ts";
 import { resolveProviderError } from "@/engine/providers/_shared/provider-error.ts";
 import { AccountVerificationError, type RequestFailure } from "@/kernel/std/types/error-meta.ts";
 
@@ -128,88 +129,6 @@ const CASES: Record<string, FailureCase> = {
     headers: { "x-should-retry": "false" },
     failure: "transient",
     retryable: true,
-  },
-  "anthropic-cloud: shares the Anthropic wire": {
-    provider: "anthropic-cloud",
-    status: 400,
-    body: anthropicError(
-      "invalid_request_error",
-      "Your credit balance is too low to access the API.",
-    ),
-    failure: "billing",
-    retryable: false,
-  },
-  "anthropic-cloud: a worker billing_error is billing": {
-    provider: "anthropic-cloud",
-    body: {
-      type: "error",
-      error: { type: "insufficient_quota", code: "billing_error", message: "Worker report" },
-    },
-    failure: "billing",
-    retryable: false,
-  },
-  "anthropic-cloud: a worker model_not_found is model_unavailable": {
-    provider: "anthropic-cloud",
-    body: {
-      type: "error",
-      error: { type: "invalid_request_error", code: "model_not_found", message: "Worker report" },
-    },
-    failure: "model_unavailable",
-    retryable: false,
-  },
-  "anthropic-cloud: a worker account_on_hold is auth": {
-    provider: "anthropic-cloud",
-    body: {
-      type: "error",
-      error: { type: "permission_error", code: "account_on_hold", message: "Worker report" },
-    },
-    failure: "auth",
-    retryable: false,
-  },
-  "anthropic-cloud: a worker verification_required is verification": {
-    provider: "anthropic-cloud",
-    body: {
-      type: "error",
-      error: { type: "permission_error", code: "verification_required", message: "Worker report" },
-    },
-    failure: "verification",
-    retryable: false,
-  },
-  "anthropic-cloud: a worker oauth_org_not_allowed is auth": {
-    provider: "anthropic-cloud",
-    body: {
-      type: "error",
-      error: { type: "permission_error", code: "oauth_org_not_allowed", message: "Worker report" },
-    },
-    failure: "auth",
-    retryable: false,
-  },
-  "anthropic-cloud: a worker cloud_credential_error is transient": {
-    provider: "anthropic-cloud",
-    body: {
-      type: "error",
-      error: { type: "api_error", code: "cloud_credential_error", message: "Worker report" },
-    },
-    failure: "transient",
-    retryable: true,
-  },
-  "anthropic-cloud: a worker rate_limit is rate_limited": {
-    provider: "anthropic-cloud",
-    body: {
-      type: "error",
-      error: { type: "rate_limit_error", code: "rate_limit", message: "Worker report" },
-    },
-    failure: "rate_limited",
-    retryable: true,
-  },
-  "anthropic-cloud: a worker invalid_request is rejected": {
-    provider: "anthropic-cloud",
-    body: {
-      type: "error",
-      error: { type: "invalid_request_error", code: "invalid_request", message: "Worker report" },
-    },
-    failure: "rejected",
-    retryable: false,
   },
   "antigravity: a spent quota stays spent despite a short retry": {
     provider: "antigravity",
@@ -401,13 +320,13 @@ const CASES: Record<string, FailureCase> = {
     failure: "rejected",
     retryable: false,
   },
-  "codex: a model the ChatGPT plan cannot use is unavailable": {
+  "codex: a model refused for a ChatGPT account is rejected, not proven missing": {
     provider: "codex",
     status: 400,
     body: {
       detail: "The 'gpt-x' model is not supported when using Codex with a ChatGPT account.",
     },
-    failure: "model_unavailable",
+    failure: "rejected",
     retryable: false,
   },
   "codex: an invalid prompt is rejected": {
@@ -415,6 +334,13 @@ const CASES: Record<string, FailureCase> = {
     status: 400,
     body: { error: { code: "invalid_prompt", message: "Invalid prompt" } },
     failure: "rejected",
+    retryable: false,
+  },
+  "codex: an incomplete response skips automatic retries and surfaces the manual retry panel": {
+    provider: "codex/responses",
+    status: 500,
+    body: { error: { type: "api_error", message: "incomplete response: max_output_tokens" } },
+    failure: "transient",
     retryable: false,
   },
   "xai: credits run out is billing, never a retried throttle": {
@@ -554,8 +480,8 @@ const CASES: Record<string, FailureCase> = {
     failure: "rejected",
     retryable: false,
   },
-  "glm: arrears are billing": {
-    provider: "glm",
+  "zai: arrears are billing": {
+    provider: "zai",
     status: 429,
     body: {
       type: "error",
@@ -564,8 +490,8 @@ const CASES: Record<string, FailureCase> = {
     failure: "billing",
     retryable: false,
   },
-  "glm: a five-hour window is a usage limit": {
-    provider: "glm",
+  "zai: a five-hour window is a usage limit": {
+    provider: "zai",
     status: 429,
     body: {
       type: "error",
@@ -574,8 +500,8 @@ const CASES: Record<string, FailureCase> = {
     failure: "usage_limit",
     retryable: false,
   },
-  "glm: a plan without the model is unavailable": {
-    provider: "glm",
+  "zai: a plan without the model is unavailable": {
+    provider: "zai",
     status: 429,
     body: {
       type: "error",
@@ -584,8 +510,8 @@ const CASES: Record<string, FailureCase> = {
     failure: "model_unavailable",
     retryable: false,
   },
-  "glm: a fair-use restriction refuses the account": {
-    provider: "glm",
+  "zai: a fair-use restriction refuses the account": {
+    provider: "zai",
     status: 429,
     body: {
       type: "error",
@@ -594,8 +520,8 @@ const CASES: Record<string, FailureCase> = {
     failure: "auth",
     retryable: false,
   },
-  "glm: a prompt too long is a full context": {
-    provider: "glm",
+  "zai: a prompt too long is a full context": {
+    provider: "zai",
     status: 400,
     body: {
       type: "error",
@@ -604,8 +530,8 @@ const CASES: Record<string, FailureCase> = {
     failure: "context_full",
     retryable: false,
   },
-  "glm: sensitive content is a refusal": {
-    provider: "glm",
+  "zai: sensitive content is a refusal": {
+    provider: "zai",
     status: 400,
     body: {
       type: "error",
@@ -662,8 +588,8 @@ describe("what a provider failure means", () => {
   it("any provider: no stored sign-in needs a new sign-in", () => {
     expect(
       resolveProviderError({
-        provider: "glm",
-        error: new Error("not logged in to glm — run `otherside login --provider glm`"),
+        provider: "zai",
+        error: new Error(notSignedInMessage("zai")),
       }),
     ).toMatchObject({ class: "auth", retryable: false, failure: "auth" });
   });

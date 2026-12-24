@@ -1,9 +1,13 @@
 import { describe, expect, it } from "bun:test";
+import { splitPreservedTail } from "@/engine/queue/runtime/compact/support.ts";
+import { groupByApiRound, trimHeadGroupsByCount } from "@/engine/session/compact/grouping.ts";
 import {
   nextPeelAdvance,
   peelAdvanceForGap,
   scrubCarriedAssistantUsage,
 } from "@/engine/session/compact/peel.ts";
+import type { SessionRecord } from "@/engine/session/record/index.ts";
+import { sessionRecordsToMessages } from "@/engine/session/transcript/to-messages.ts";
 import type { Message } from "@/kernel/std/types/message.ts";
 
 describe("reactive compact peel", () => {
@@ -120,5 +124,91 @@ describe("carried assistant usage", () => {
       cacheCreationInputTokens: 0,
       cacheReadInputTokens: 0,
     });
+  });
+});
+
+describe("groupByApiRound", () => {
+  it("starts a new group for each id-less assistant message without mutating messages", () => {
+    const records: SessionRecord[] = [
+      { type: "user_message", ts: "2026-01-01T00:00:00Z", uuid: "u1", content: "first prompt" },
+      {
+        type: "assistant_message",
+        ts: "2026-01-01T00:00:01Z",
+        uuid: "a1",
+        content: "first reply",
+      },
+      {
+        type: "tool_call",
+        ts: "2026-01-01T00:00:02Z",
+        uuid: "tc1",
+        call_id: "call-1",
+        tool_name: "Read",
+        args: { file_path: "/workspace/file.txt" },
+      },
+      {
+        type: "tool_result",
+        ts: "2026-01-01T00:00:03Z",
+        uuid: "tr1",
+        call_id: "call-1",
+        result: "file contents",
+        is_error: false,
+      },
+      {
+        type: "assistant_message",
+        ts: "2026-01-01T00:00:04Z",
+        uuid: "a2",
+        content: "second reply",
+      },
+    ];
+    const messages = sessionRecordsToMessages(records);
+    const snapshot = structuredClone(messages);
+    const groups = groupByApiRound(messages);
+
+    expect(messages).toEqual(snapshot);
+    expect(messages.every((m) => m.id === undefined)).toBe(true);
+    expect(groups).toHaveLength(3);
+    expect(groups[0]?.map((m) => m.role)).toEqual(["user"]);
+    expect(groups[1]?.map((m) => m.role)).toEqual(["assistant", "user"]);
+    expect(groups[2]?.map((m) => m.role)).toEqual(["assistant"]);
+  });
+
+  it("keeps assistant fragments with the same id in one group and splits distinct ids", () => {
+    const messages: Message[] = [
+      { role: "user", content: [{ type: "text", text: "prompt" }] },
+      { id: "round-1", role: "assistant", content: [{ type: "text", text: "part 1" }] },
+      {
+        id: "round-1",
+        role: "assistant",
+        content: [{ type: "tool_use", id: "call-1", name: "Bash", input: { command: "ls" } }],
+      },
+      {
+        role: "user",
+        content: [{ type: "tool_result", tool_use_id: "call-1", content: "ok" }],
+      },
+      { id: "round-2", role: "assistant", content: [{ type: "text", text: "done" }] },
+    ];
+    const groups = groupByApiRound(messages);
+    expect(groups).toHaveLength(3);
+    expect(groups[1]).toEqual([messages[1]!, messages[2]!, messages[3]!]);
+    expect(groups[2]).toEqual([messages[4]!]);
+  });
+
+  it("allows trimHeadGroupsByCount and splitPreservedTail to peel resumed id-less rounds", () => {
+    const messages: Message[] = [
+      { role: "user", content: [{ type: "text", text: "turn 1" }] },
+      {
+        role: "assistant",
+        content: [{ type: "tool_use", id: "c1", name: "Read", input: { file_path: "/a" } }],
+      },
+      { role: "user", content: [{ type: "tool_result", tool_use_id: "c1", content: "res 1" }] },
+      { role: "assistant", content: [{ type: "text", text: "turn 2 answer" }] },
+    ];
+    const trimmed = trimHeadGroupsByCount(messages, 2);
+    expect(trimmed.droppedGroups).toBe(2);
+    expect(trimmed.messages).toEqual([messages[3]!]);
+
+    const split = splitPreservedTail(messages, 1);
+    expect(split.toSummarize).toEqual(messages.slice(0, 3));
+    expect(split.preservedTail).toEqual([messages[3]!]);
   });
 });

@@ -52,20 +52,38 @@ describe("mcp tools list window", () => {
     expect(lines.some((line) => line.includes("more below"))).toBe(false);
   });
 
-  it("keeps the selection chevron and shows the shared counter", () => {
+  it("keeps the selection chevron and counts the cursor once the roster pages", () => {
     const lines = render(9, 6);
-    expect(lines.some((line) => line.includes("(7/9)"))).toBe(true);
-    const chevron = Glyph.chevron.trimEnd();
-    expect(lines.some((line) => line.trimStart().startsWith(`${chevron} 7.`))).toBe(true);
+    expect(lines.some((line) => line.includes("Tools for placeholder-server (7/9)"))).toBe(true);
+    expect(lines).toContain(`  ${Glyph.chevron}tool-6`);
+  });
+
+  it("names each tool once, without numbers, with its hints aligned after the widest name", () => {
+    const server = serverWithTools(2);
+    server.inspection.tools[0] = { ...tool(0), readOnlyHint: true, openWorldHint: true };
+    const lines = renderMcpToolsList({
+      server,
+      toolIndex: 0,
+      terminalRows: TERMINAL_ROWS,
+      width: WIDTH,
+    })
+      .map(stripAnsi)
+      .map((line) => line.trimEnd());
+
+    expect(lines).toContain("  Tools for placeholder-server");
+    expect(lines).toContain("  2 tools");
+    expect(lines).toContain(`  ${Glyph.chevron}tool-0   read-only · open-world`);
+    expect(lines).toContain("    tool-1");
+    expect(lines).toContain("  ↑/↓ to navigate · Enter to select · Esc to back");
   });
 
   it("keeps the cursor row inside the window at the edges", () => {
     const top = render(9, 0);
-    expect(top.some((line) => line.includes("1. tool-0"))).toBe(true);
+    expect(top.some((line) => line.includes("tool-0"))).toBe(true);
     expect(top.some((line) => line.includes("more above"))).toBe(false);
 
     const bottom = render(9, 8);
-    expect(bottom.some((line) => line.includes("9. tool-8"))).toBe(true);
+    expect(bottom.some((line) => line.includes("tool-8"))).toBe(true);
     expect(bottom.some((line) => line.includes("more below"))).toBe(false);
   });
 });

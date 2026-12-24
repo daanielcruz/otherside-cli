@@ -152,11 +152,19 @@ export function ruleMatches(
       if (containsUnsafeRedirect(input)) return false;
     }
     const normalized = normalizeBashCommand(input, rule.ruleBehavior);
-    if (normalized !== input) {
-      if (matchesPermissionInput(rule.ruleValue.ruleContent, normalized)) return true;
+    if (normalized !== input && bashRuleContentMatches(rule.ruleValue.ruleContent, normalized)) {
+      return true;
     }
+    return bashRuleContentMatches(rule.ruleValue.ruleContent, input);
   }
   return matchesPermissionInput(rule.ruleValue.ruleContent, input);
+}
+
+/** `prefix:*` is the older spelling of `prefix *`: the prefix alone, or it and its arguments. */
+function bashRuleContentMatches(content: string, command: string): boolean {
+  const prefix = /^(.+):\*$/.exec(content)?.[1];
+  if (prefix === undefined) return matchesPermissionInput(content, command);
+  return command === prefix || command.startsWith(`${prefix} `);
 }
 
 function mcpInfoFromString(
@@ -216,13 +224,15 @@ export function permissionPatternMatches(pattern: string, toolName: string, inpu
   if (PATH_RULE_TOOLS.has(toolName)) {
     return pathRuleMatches(split.input, "session", input, pathRuleRoots(process.cwd()));
   }
-  if (
-    toolName === "Bash" &&
-    (isCompoundBashCommand(input) ||
+  if (toolName === "Bash") {
+    if (
+      isCompoundBashCommand(input) ||
       allowRuleCoversDangerousFind(input) ||
-      containsUnsafeRedirect(input))
-  )
-    return false;
+      containsUnsafeRedirect(input)
+    )
+      return false;
+    return bashRuleContentMatches(split.input, input);
+  }
   return matchesPermissionInput(split.input, input);
 }
 
@@ -298,9 +308,11 @@ export function permissionInputForCall(input: unknown, preview = ""): string {
   return permissionTargetFromInput(input) ?? preview;
 }
 
+/** A search query or an image prompt differs on every call, so their rules cover the whole tool. */
+const WHOLE_TOOL_RULE_TOOLS = new Set(["WebSearch", "GenerateImage"]);
+
 export function permissionKeyForCall(toolName: string, input: unknown, preview = ""): string {
-  // A search query differs on every call, so its rule covers the whole tool.
-  if (toolName.startsWith("mcp__") || toolName === "WebSearch") return toolName;
+  if (toolName.startsWith("mcp__") || WHOLE_TOOL_RULE_TOOLS.has(toolName)) return toolName;
   if (toolName === "WebFetch") {
     return `${toolName}(${webFetchPermissionTarget(input)})`;
   }

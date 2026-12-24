@@ -1,6 +1,6 @@
 import type { KeyEventData } from "@/terminal-runtime/input/key-decoder.ts";
 import { CTRL_X_CHORD_WINDOW_MS } from "@/ui/input/ctrl-x-chord.ts";
-import type { KeyContext } from "@/ui/keys/actions.ts";
+import type { KeyAction, KeyContext } from "@/ui/keys/actions.ts";
 import { activeBindings } from "@/ui/keys/binding-file.ts";
 import { chordStepForKey } from "@/ui/keys/chord.ts";
 import { ROW_JUMP_DIGITS } from "@/ui/keys/defaults.ts";
@@ -98,6 +98,29 @@ export function lookupKey(input: ResolveKeyInput): KeyResolution {
   const step = chordStepForKey(key);
   if (step === null) return NONE;
   return bindingFor(table, contexts, step) ?? rowJump(table, contexts, step) ?? NONE;
+}
+
+/**
+ * The action a press performs as the second step of a prefix some surface parked
+ * itself (the Ctrl+X prefix the prompt shares), leaving the resolver's own
+ * parked prefix alone, as `lookupKey` does.
+ */
+export function lookupAfterPrefix(input: ResolveKeyInput & { prefix: string }): KeyResolution {
+  const { key, contexts, prefix } = input;
+  const step = chordStepForKey(key);
+  if (step === null) return NONE;
+  return bindingFor(input.table ?? activeBindings(), contexts, `${prefix} ${step}`) ?? NONE;
+}
+
+/** Every chord bound to an action in a context, in the order the table lists them. */
+export function chordsFor(
+  action: KeyAction,
+  context: KeyContext,
+  table: BindingTable = activeBindings(),
+): string[] {
+  return Object.entries(table[context] ?? {}).flatMap(([chord, bound]) =>
+    bound === action ? [chord] : [],
+  );
 }
 
 export function resolveKey(input: ResolveKeyInput): KeyResolution {

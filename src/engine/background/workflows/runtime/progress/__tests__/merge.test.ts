@@ -59,13 +59,15 @@ describe("buildMergedPhases", () => {
     expect(merged[1]!.title).toBe("Unknown");
   });
 
-  it("matches declared phases by prefix in either direction", () => {
+  it("matches exact titles without letting a prefix steal another phase", () => {
     const merged = buildMergedPhases({
-      workflowProgress: [agent(0, "Research")],
-      phases: [declared(0, "Research phase")],
+      workflowProgress: [agent(0, "Scanner")],
+      phases: [declared(0, "Scan"), declared(1, "Scanner")],
     });
-    expect(merged).toHaveLength(1);
-    expect(merged[0]!.title).toBe("Research");
+    expect(merged).toHaveLength(2);
+    expect(merged[0]!.title).toBe("Scan");
+    expect(merged[0]!.status).toBe("not-started");
+    expect(merged[1]!.doneCount).toBe(1);
   });
 
   it("collapses unphased agents into a single synthetic group", () => {

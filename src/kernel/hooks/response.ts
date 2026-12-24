@@ -8,6 +8,7 @@ import type { HookOutcome } from "./exec.ts";
 //   systemMessage        system-style text handed to the session
 export interface HookResponse {
   continue?: boolean;
+  stopReason?: string;
   suppressOutput?: boolean;
   systemMessage?: string;
 }
@@ -30,6 +31,9 @@ export function hookResponseFromStdout(stdout: string): HookResponse {
   if (!parsed) return {};
   const out: HookResponse = {};
   if (typeof parsed.continue === "boolean") out.continue = parsed.continue;
+  if (typeof parsed.stopReason === "string" && parsed.stopReason.trim().length > 0) {
+    out.stopReason = parsed.stopReason;
+  }
   if (typeof parsed.suppressOutput === "boolean") out.suppressOutput = parsed.suppressOutput;
   if (typeof parsed.systemMessage === "string" && parsed.systemMessage.trim().length > 0) {
     out.systemMessage = parsed.systemMessage;
@@ -42,7 +46,8 @@ export function hookStopsFlow(stdout: string): boolean {
 }
 
 export function hookStopReason(stdout: string): string {
-  return hookResponseFromStdout(stdout).systemMessage ?? HOOK_STOPPED_FLOW_REASON;
+  const response = hookResponseFromStdout(stdout);
+  return response.stopReason ?? response.systemMessage ?? HOOK_STOPPED_FLOW_REASON;
 }
 
 export function systemMessageFromStdout(stdout: string): string | null {

@@ -1,5 +1,11 @@
-import { buildMergedPhases } from "@/engine/background/workflows/runtime/progress/merge.ts";
-import { tallyWorkflowProgress } from "@/engine/background/workflows/runtime/store/progress.ts";
+import {
+  buildMergedPhases,
+  type MergedPhase,
+} from "@/engine/background/workflows/runtime/progress/merge.ts";
+import {
+  tallyWorkflowProgress,
+  workflowCountText,
+} from "@/engine/background/workflows/runtime/store/progress.ts";
 import type { WorkflowTaskLifecycle } from "@/engine/background/workflows/runtime/store/types.ts";
 import { formatDuration, formatTokens } from "@/kernel/std/text/format.ts";
 
@@ -28,10 +34,16 @@ function workflowBulletColor(status: string, failedCount: number): ColorValue | 
 }
 
 function getCurrentPhaseTitle(task: WorkflowTaskLifecycle): string {
-  const phases = buildMergedPhases({
-    workflowProgress: task.workflowProgress,
-    ...(task.phases !== undefined ? { phases: task.phases } : {}),
-  });
+  return currentPhaseTitle(
+    buildMergedPhases({
+      workflowProgress: task.workflowProgress,
+      ...(task.phases !== undefined ? { phases: task.phases } : {}),
+    }),
+  );
+}
+
+/** The phase a run is in: the one still running, else the last finished, else the first. */
+export function currentPhaseTitle(phases: readonly MergedPhase[]): string {
   if (phases.length === 0) return "";
   const running = phases.find((p) => p.status === "running");
   if (running) return running.title;
@@ -54,7 +66,11 @@ export function buildWorkflowRowParts(task: WorkflowTaskLifecycle, now: number):
   const elapsedMs = Math.max(0, endRef - task.startedAt);
 
   const phase = getCurrentPhaseTitle(task);
-  const agentsText = progress.total > 0 ? `${progress.done}/${progress.total} agents` : "";
+  const agentsText =
+    progress.total > 0
+      ? workflowCountText(progress.done, progress.total, progress.skippedCount) +
+        (progress.skippedCount ? "" : " agents")
+      : "";
   const failedText = progress.failedCount > 0 ? `${progress.failedCount} failed` : "";
   const elapsed = formatDuration(elapsedMs);
   const tokenText = task.totalTokens > 0 ? `↓ ${formatTokens(task.totalTokens)} tokens` : "";

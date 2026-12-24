@@ -2,14 +2,16 @@ import type { ApiProvider, ProviderConfig } from "@/engine/contract/types.ts";
 import type { ModelEntry } from "@/engine/model/catalog.ts";
 import { composeFlatMessages } from "@/engine/providers/_shared/compose-flat.ts";
 import { PERMISSIVE_DEFERRED } from "@/engine/providers/_shared/effort-defaults.ts";
+import { apiKeyForm } from "@/engine/providers/_shared/oauth/api-key.ts";
 import { anthropicPromptAdapter } from "@/engine/providers/anthropic/prompt-adapter.ts";
-import { Auth } from "@/engine/providers/deepseek/auth.ts";
+import { Auth, extraSignIns } from "@/engine/providers/deepseek/auth.ts";
 import { fingerprint } from "@/engine/providers/deepseek/fingerprint.ts";
 import { deepseekStream } from "@/engine/providers/deepseek/stream.ts";
 import {
   translateRequestDeepseek as translateRequest,
   translateResponseDeepseek as translateResponse,
 } from "@/engine/providers/deepseek/translate.ts";
+import { searchDeepseek } from "@/engine/tools/deepseek.ts";
 import { classifyProviderError } from "@/engine/transport/_infra/classify/classify.ts";
 import { providerDisplayName } from "@/kernel/std/types/provider-ids.ts";
 
@@ -21,21 +23,23 @@ const PROVIDER: ApiProvider<"anthropic-messages"> = {
   shortKey: "deepseek",
 };
 
+const DEEPSEEK_AUTO_COMPACT_TOKEN_LIMIT = 786_432;
+
 export const MODELS: readonly ModelEntry[] = [
   {
-    id: "deepseek-v4-pro",
-    displayName: "DeepSeek V4 Pro",
+    id: "deepseek-flash",
+    displayName: "DeepSeek V4.1 Flash",
     contextWindow: 1_000_000,
-    autoCompactTokenLimit: 967_000,
+    autoCompactTokenLimit: DEEPSEEK_AUTO_COMPACT_TOKEN_LIMIT,
     provider: "deepseek",
     efforts: ["low", "high", "max"],
     defaultEffort: "max",
   },
   {
-    id: "deepseek-flash",
-    displayName: "DeepSeek V4.1 Flash",
+    id: "deepseek-v4-pro",
+    displayName: "DeepSeek V4 Pro",
     contextWindow: 1_000_000,
-    autoCompactTokenLimit: 967_000,
+    autoCompactTokenLimit: DEEPSEEK_AUTO_COMPACT_TOKEN_LIMIT,
     provider: "deepseek",
     efforts: ["low", "high", "max"],
     defaultEffort: "max",
@@ -44,7 +48,7 @@ export const MODELS: readonly ModelEntry[] = [
     id: "deepseek-v4-flash",
     displayName: "DeepSeek V4 Flash",
     contextWindow: 1_000_000,
-    autoCompactTokenLimit: 967_000,
+    autoCompactTokenLimit: DEEPSEEK_AUTO_COMPACT_TOKEN_LIMIT,
     provider: "deepseek",
     efforts: ["low", "high", "max"],
     defaultEffort: "max",
@@ -60,6 +64,7 @@ export const config: ProviderConfig<"anthropic-messages"> = {
   translateRequest,
   translateResponse,
   stream: deepseekStream,
+  webSearch: searchDeepseek,
   featureFlags: {
     fastMode: false,
     thinkingSuffix: true,
@@ -76,7 +81,7 @@ export const config: ProviderConfig<"anthropic-messages"> = {
       model: ctx.model,
     }),
   usageDetails: { sourceLabel: "API key" },
-  beginLogin: { kind: "api_key" },
+  beginLogin: { kind: "form", forms: [apiKeyForm("deepseek")], extraSignIns: extraSignIns() },
   composeMessages: composeFlatMessages,
   // DeepSeek emits `: keep-alive` SSE comments during content silence, so the
   // byte watchdog owns dead-socket detection. Content idle then means a wedged

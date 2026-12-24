@@ -1,6 +1,6 @@
+import { isClaudeMessagesRoute } from "@/engine/providers/_shared/families.ts";
 import { QuotaExhaustedError } from "@/engine/providers/_shared/retry.ts";
 import * as providers from "@/engine/providers/registry.ts";
-import { currentLocalISODate } from "@/engine/queue/runtime/turn-prompts.ts";
 import {
   assembleProviderTurn,
   getAssembledTurn,
@@ -16,7 +16,7 @@ import type { ContentBlock, Message } from "@/kernel/std/types/message.ts";
 import type { RequestContext } from "@/kernel/std/types/request.ts";
 import { groupByApiRound, trimHeadGroupsByCount } from "./grouping.ts";
 import { MICRO_COMPACT_CLEARED_MESSAGE } from "./micro.ts";
-import { estimateConversationTokens } from "./token-count.ts";
+import { estimateConversationTokens, type UsageSnapshot } from "./token-count.ts";
 
 export class EmptyCompactSummaryError extends Error {
   constructor() {
@@ -48,7 +48,6 @@ export class CompactRefusalError extends Error {
   }
 }
 
-// Match the main agent envelope (the compact request uses max_tokens=32000).
 const COMPACT_MAX_OUTPUT_TOKENS = 32_000;
 const COMPACT_SUMMARY_RETRY_DELAY_MS = 2_000;
 
@@ -56,6 +55,7 @@ const EMPTY_INJECTIONS: InjectionQueue = {
   drain: () => [],
   peek: () => [],
   push: () => {},
+  clear: () => {},
 };
 
 /** Fold the compact directive into the last user message (ref wire layout). */
@@ -93,7 +93,6 @@ function resolveSummaryHarness(
       messages,
       injections: EMPTY_INJECTIONS,
       config: resolveConfig(ctx.cwd),
-      currentDate: currentLocalISODate(),
     }).harness;
   } catch {
     // Test fakes / incomplete providers: compose with an empty harness rather
@@ -158,25 +157,28 @@ export interface SummarizeResult {
   summary: string;
   droppedMessages: number;
   preTokens: number;
+  usage?: UsageSnapshot;
 }
 
+/**
+ * Asks for the summary over the conversation exactly as its turns sent it, images
+ * included, so the request reads the turns' cached prefix and the thinking tied to it
+ * stays valid. Only when that request fails is it sent again without the images.
+ */
 export async function summarizeConversation(
   ctx: RequestContext,
   messages: Message[],
   tools: ProviderToolDeclaration[],
   customInstructions?: string,
   onEvent?: (ev: ProviderEvent) => void,
-  harness?: ComposedHarness,
+  harness?: ComposedHarness | null,
 ): Promise<SummarizeResult> {
+  const summarize = async (sent: Message[]): Promise<SummarizeResult> => ({
+    ...(await summarizeConversationAttempt(ctx, sent, tools, customInstructions, onEvent, harness)),
+    preTokens: estimateConversationTokens(messages),
+  });
   try {
-    return await summarizeConversationAttempt(
-      ctx,
-      messages,
-      tools,
-      customInstructions,
-      onEvent,
-      harness,
-    );
+    return await summarize(messages);
   } catch (err) {
     if (
       isCancellationError(err, ctx.abortSignal) ||
@@ -185,7 +187,7 @@ export async function summarizeConversation(
     )
       throw err;
     await waitForSummaryRetry(ctx.abortSignal);
-    return summarizeConversationAttempt(ctx, messages, tools, customInstructions, onEvent, harness);
+    return summarize(dropImageBlocksFromMessages(messages));
   }
 }
 
@@ -195,18 +197,34 @@ async function summarizeConversationAttempt(
   tools: ProviderToolDeclaration[],
   customInstructions?: string,
   onEvent?: (ev: ProviderEvent) => void,
-  harnessOverride?: ComposedHarness,
-): Promise<SummarizeResult> {
+  harnessOverride?: ComposedHarness | null,
+): Promise<Omit<SummarizeResult, "preTokens">> {
   const provider = providers.get(ctx.provider);
   // Keep the conversation envelope (thinking/effort/agentic) so the summary
   // request reuses the same cached prefix as a normal turn. The compact
   // request sends thinking enabled+summarized — never disableThinking.
   const compactCtx: RequestContext = { ...ctx, isCompaction: true };
-  const compactPrompt = buildCompactSummaryPrompt(customInstructions);
-  const harness = resolveSummaryHarness(ctx, messages, harnessOverride);
+  const compactPrompt = buildCompactSummaryPrompt(
+    customInstructions,
+    provider.promptAdapter().compactSummaryPrompt,
+  );
+  // `null` signals a subagent whose leading system message is already composed
+  // in `messages[0]`; skip main-harness resolution and composeMessages so the
+  // summary shares the subagent's own prompt-cache prefix.
+  const harness =
+    harnessOverride === null ? null : resolveSummaryHarness(ctx, messages, harnessOverride);
 
-  const preTokens = estimateConversationTokens(messages);
-  let working = dropImageBlocksFromMessages(messages);
+  // Strip the leading system message before the retry loop so PTL head-trimming
+  // only drops conversation rounds and never evicts the subagent system prompt.
+  const leadingSystem = harness === null && messages[0]?.role === "system" ? messages[0] : null;
+  let working = leadingSystem ? messages.slice(1) : messages;
+  const sanitizeOptions =
+    tools.length > 0
+      ? {
+          preserveToolReferences: isClaudeMessagesRoute(provider.id),
+          declaredToolNames: new Set(tools.map((t) => t.name)),
+        }
+      : undefined;
   let dropped = 0;
   let lastTokenGap: number | undefined;
 
@@ -214,22 +232,52 @@ async function summarizeConversationAttempt(
     try {
       // Fold the directive into the last user content array (not a new message)
       // so the prefix through the last assistant remains a prompt-cache hit.
-      const composed = provider.composeMessages(
-        harness,
-        sanitizeMessages(appendCompactDirective(working, compactPrompt)),
-      );
+      const appended = appendCompactDirective(working, compactPrompt);
+      const sanitized = sanitizeOptions
+        ? sanitizeMessages(appended, sanitizeOptions)
+        : sanitizeMessages(appended);
+      const composed =
+        harness === null
+          ? leadingSystem
+            ? [leadingSystem, ...sanitized]
+            : sanitized
+          : provider.composeMessages(harness, sanitized, compactCtx);
       const withCache = provider.applyTrailingCacheControl
-        ? provider.applyTrailingCacheControl(composed)
+        ? provider.applyTrailingCacheControl(composed, compactCtx)
         : composed;
-      const body = clampSummaryRequest(provider.translateRequest(compactCtx, withCache, tools));
+      const buildBody = (): unknown =>
+        clampSummaryRequest(provider.translateRequest(compactCtx, withCache, tools), ctx.provider);
       let text = "";
       let streamError: string | null = null;
-      for await (const ev of streamWithRetry(compactCtx, provider, body)) {
+      const usage: UsageSnapshot = {
+        inputTokens: 0,
+        outputTokens: 0,
+        thoughtTokens: 0,
+        cacheCreationInputTokens: 0,
+        cacheReadInputTokens: 0,
+      };
+      for await (const ev of streamWithRetry(compactCtx, provider, buildBody)) {
         if (onEvent) onEvent(ev);
         if (ev.kind === "text_delta") text += ev.text;
+        if (ev.kind === "usage") {
+          if (ev.inputTokens !== undefined) usage.inputTokens = ev.inputTokens;
+          if (ev.outputTokens !== undefined) usage.outputTokens = ev.outputTokens;
+          if (ev.thoughtTokens !== undefined) usage.thoughtTokens = ev.thoughtTokens;
+          if (ev.cacheCreationInputTokens !== undefined)
+            usage.cacheCreationInputTokens = ev.cacheCreationInputTokens;
+          if (ev.cacheReadInputTokens !== undefined)
+            usage.cacheReadInputTokens = ev.cacheReadInputTokens;
+          if (ev.contextTokens !== undefined) usage.contextTokens = ev.contextTokens;
+        }
         if (ev.kind === "stream_reset") {
           text = "";
           streamError = null;
+          usage.inputTokens = 0;
+          usage.outputTokens = 0;
+          usage.thoughtTokens = 0;
+          usage.cacheCreationInputTokens = 0;
+          usage.cacheReadInputTokens = 0;
+          delete usage.contextTokens;
         }
         if (ev.kind === "error") streamError = ev.error;
         if (ev.kind === "quota_exhausted") {
@@ -254,15 +302,29 @@ async function summarizeConversationAttempt(
         if (streamError !== null) throw new CompactStreamError(streamError);
         throw new EmptyCompactSummaryError();
       }
-      return { summary: text, droppedMessages: dropped, preTokens };
+      const hasSpend = usage.inputTokens > 0 || usage.outputTokens > 0;
+      return {
+        summary: text,
+        droppedMessages: dropped,
+        ...(hasSpend ? { usage } : {}),
+      };
     } catch (err) {
       const isPtl = isContextOverflowError(err);
       const retryable = isPtl || isRetryableStreamError(err);
       if (!retryable || attempt >= MAX_PTL_RETRIES) {
         throw err;
       }
+      // The images go before any round does: they are what the summary needs least.
+      const withoutImages = dropImageBlocksFromMessages(working);
+      if (withoutImages.some((message, index) => message !== working[index])) {
+        working = withoutImages;
+        attempt -= 1;
+        continue;
+      }
+      // Only a request that is too long gets shorter; a failing service is asked again for all of it.
+      if (!isPtl) continue;
       const errMsg = err instanceof Error ? err.message : String(err ?? "");
-      const tokenGap = isPtl ? parsePtlTokenGap(errMsg) : undefined;
+      const tokenGap = parsePtlTokenGap(errMsg);
       if (tokenGap !== undefined) lastTokenGap = tokenGap;
       const stripped = stripLeadingPtlMarker(working);
       const groups = groupByApiRound(stripped);
@@ -320,8 +382,9 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-export function clampSummaryRequest(body: unknown): unknown {
+export function clampSummaryRequest(body: unknown, provider?: RequestContext["provider"]): unknown {
   if (
+    provider === "anthropic" ||
     !isRecord(body) ||
     typeof body.max_tokens !== "number" ||
     body.max_tokens <= COMPACT_MAX_OUTPUT_TOKENS
@@ -355,7 +418,7 @@ function clearOldestToolResultsInSingleRound(messages: Message[]): Message[] | n
         type: "tool_result" as const,
         tool_use_id: b.tool_use_id,
         content: MICRO_COMPACT_CLEARED_MESSAGE,
-        ...(b.is_error ? { is_error: true } : {}),
+        ...(b.is_error !== undefined ? { is_error: b.is_error } : {}),
       };
     });
     return { ...m, content };
@@ -371,9 +434,9 @@ function isContextOverflowError(err: unknown): boolean {
 const IMAGE_PLACEHOLDER = "[image]";
 
 /**
- * The summary only needs to know an image was shared, never its pixels. Images ride
- * both loose in a message and inside tool results (Read, screenshots, MCP), and either
- * kind left in place can push the summary request past the provider's size limit.
+ * A conversation whose images are named but not sent, for a summary request that was
+ * refused or failed with them. Images ride both loose in a message and inside tool
+ * results (Read, screenshots, MCP).
  */
 export function dropImageBlocksFromMessages(messages: Message[]): Message[] {
   return messages.map((m) => {

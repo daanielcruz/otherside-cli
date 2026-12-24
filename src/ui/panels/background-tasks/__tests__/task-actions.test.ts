@@ -6,11 +6,13 @@ import {
   resetEmitThrottleForTests,
   startTask,
 } from "@/engine/background/tasks/background.ts";
+import { emitQueue } from "@/engine/queue/emit.ts";
 import { killAllRunningAgents } from "@/ui/panels/background-tasks/task-actions.ts";
 
 afterEach(() => {
   clearBackgroundTasks();
   resetEmitThrottleForTests();
+  emitQueue._resetForTests();
 });
 
 function started(kind: BackgroundTask["kind"], callId: string): BackgroundTask {

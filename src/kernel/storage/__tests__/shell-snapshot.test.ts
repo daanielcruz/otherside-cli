@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it, spyOn } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
 import { resetShellCache } from "@/kernel/std/proc/shell.ts";
 import { getShellSnapshotPath, resetShellSnapshotForTests } from "../shell-snapshot.ts";
 
@@ -11,6 +11,9 @@ function emptyStream(): ReadableStream<Uint8Array> {
 }
 
 const originalShell = process.env.SHELL;
+
+// A shell command run earlier in the process leaves its snapshot cached; each case creates its own.
+beforeEach(() => resetShellSnapshotForTests());
 
 afterEach(() => {
   resetShellSnapshotForTests();

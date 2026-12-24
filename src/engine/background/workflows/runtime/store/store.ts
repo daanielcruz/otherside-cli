@@ -9,6 +9,7 @@ import type {
   WorkflowAgentControlReason,
   WorkflowProgressItem,
   WorkflowTaskLifecycle,
+  WorkflowUsageDelta,
 } from "@/engine/background/workflows/runtime/store/types.ts";
 import {
   WORKFLOW_AGENT_RETRY_REASON,
@@ -20,6 +21,7 @@ import {
   registerWorkflowTasksProvider,
   type WorkflowTaskStatus,
 } from "@/kernel/channels/workflow-tasks.ts";
+import { workflowCountText } from "./progress.ts";
 
 /** Matches `[]` / `{}` / `{"key": []}` result previews for the empty-result count. */
 const EMPTY_RESULT_PREVIEW_RE = /^(\[\s*\]|\{\s*\}|\{\s*"[^"]+"\s*:\s*\[\s*\]\s*\})$/;
@@ -28,6 +30,19 @@ const tasks = new Map<string, WorkflowTaskLifecycle>();
 const listeners = new Set<() => void>();
 type WorkflowCompletionListener = (task: WorkflowTaskLifecycle) => void;
 const completionListeners = new Set<WorkflowCompletionListener>();
+const usageListeners = new Set<(usage: WorkflowUsageDelta) => void>();
+export function subscribeWorkflowUsage(listener: (usage: WorkflowUsageDelta) => void): () => void {
+  usageListeners.add(listener);
+  return () => {
+    usageListeners.delete(listener);
+  };
+}
+export function recordWorkflowUsage(taskId: string, usage: WorkflowUsageDelta): void {
+  const task = tasks.get(taskId);
+  if (!task || task.attemptUsage?.some((event) => event.eventId === usage.eventId)) return;
+  task.attemptUsage = [...(task.attemptUsage ?? []), usage];
+  for (const listener of usageListeners) listener(usage);
+}
 const evictionTimers = new Map<string, ReturnType<typeof setTimeout>>();
 const persistenceByRunId = new Map<string, Promise<void>>();
 
@@ -293,7 +308,10 @@ function routeWorkflowCompletionNotification(task: WorkflowTaskLifecycle): void 
     taskId: task.id,
     toolUseId: task.parentToolCallId,
     status,
-    summary,
+    summary:
+      agents.skipped > 0
+        ? `${summary} · ${workflowCountText(agents.done, task.agentCount, agents.skipped)}`
+        : summary,
     ...(status === "failed" && task.error !== undefined ? { error: task.error } : {}),
     ...(task.outputFile !== undefined ? { outputFile: task.outputFile } : {}),
     ...(recovery !== undefined ? { recovery } : {}),
@@ -312,6 +330,7 @@ function routeWorkflowCompletionNotification(task: WorkflowTaskLifecycle): void 
   // into a fresh turn; user stops were filtered out above.
   emitQueue.emitForCompletion({
     class: "urgent_output",
+    sessionId: task.sessionId,
     ownerId: task.ownerId,
     isSubagentOwned: task.ownerId !== undefined,
     payload: { kind: "task_notification_xml", text: notificationText, summary },
@@ -340,7 +359,7 @@ function composeDiagnosticsGuidance(
 ): string | undefined {
   if (status !== "completed") return undefined;
   const lines: string[] = [
-    `Per-agent results: ${transcriptDir}/journal.jsonl — one {"type":"result",...} line per completed agent with its full return value.`,
+    `Per-agent results: ${transcriptDir}/journal.jsonl — each v6 frame's payload contains its event; succeeded/late_completion values are committed results. Legacy result lines remain readable.`,
     "If the result above is empty or unexpected, Read this file BEFORE diagnosing — do not assume agents returned non-empty results.",
   ];
   if (task.scriptPath !== undefined && task.scriptPath.length > 0) {
@@ -367,7 +386,7 @@ function resumeWorkflowCallLine(task: WorkflowTaskLifecycle, mode: "resume" | "r
     args: task.args,
   });
   if (mode === "rerun") {
-    return `To re-run with edited post-processing: ${call} — agents whose (prompt, opts) are unchanged replay from cache.`;
+    return `To re-run with edited post-processing: ${call} — independently compatible completed tasks replay for free, including after route changes.`;
   }
   return `To resume after editing the script, call: ${call}`;
 }

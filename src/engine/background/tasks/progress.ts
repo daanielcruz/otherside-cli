@@ -1,18 +1,58 @@
+import { sessionSignInIds } from "@/engine/accounts/session-sign-in.ts";
 import { previewArgs } from "@/engine/queue/runtime/args-preview.ts";
 import type { ForkEvent } from "@/kernel/std/types/events.ts";
+import type { AgentRunRoute } from "@/kernel/std/types/provider-ids.ts";
 import type { RequestContext } from "@/kernel/std/types/request.ts";
+import { isExtraSignInId } from "@/kernel/storage/extra-sign-ins.ts";
 import {
   addUsage,
   appendAction,
   appendAssistantText,
   type BackgroundTask,
+  type BackgroundTaskAction,
   completeAction,
   discardAssistantText,
   failAction,
   setForkId,
   setRoute,
+  setTaskStreamingOutput,
+  setTaskThinking,
   setUsageSnapshot,
 } from "./background.ts";
+
+export function visibleSubtreeActions(
+  task: BackgroundTask,
+  allTasks: readonly BackgroundTask[],
+  limit = 5,
+): BackgroundTaskAction[] {
+  const actions: BackgroundTaskAction[] = [];
+  const pending = [task.id];
+  const seenIds = new Set<string>();
+  while (pending.length > 0) {
+    const id = pending.pop();
+    if (id === undefined || seenIds.has(id)) continue;
+    seenIds.add(id);
+    const current = allTasks.find((candidate) => candidate.id === id);
+    if (!current) continue;
+    actions.push(...current.actions);
+    for (const child of allTasks) {
+      if (child.parentTaskId === id) pending.push(child.id);
+    }
+  }
+  const recent = actions.slice(-limit);
+  const seen = new Set(recent.map((action) => action.id));
+  const running = actions.filter((action) => action.running && !seen.has(action.id));
+  return [...recent, ...running].sort((a, b) => a.ts - b.ts);
+}
+
+export function activeTaskActionId(
+  task: BackgroundTask,
+  actions: BackgroundTaskAction[],
+): string | undefined {
+  const running = [...actions].reverse().find((action) => action.running);
+  if (running) return running.id;
+  return task.status === "running" ? actions.at(-1)?.id : undefined;
+}
 
 export interface SubtreeProgress {
   inputTokens: number;
@@ -87,9 +127,29 @@ export function ensureChildTaskIdMap(ctx: RequestContext): Map<string, string> {
   return map;
 }
 
+/** Read only the selected id for the resolved request provider, never the credential. */
+export function agentRunRoute(
+  ctx: Pick<RequestContext, "provider" | "model" | "sessionId" | "cwd" | "originalCwd">,
+): AgentRunRoute {
+  const { provider, model, sessionId, cwd, originalCwd } = ctx;
+  if (!sessionId) return { provider, model };
+  const id = sessionSignInIds({ sessionId, cwd, originalCwd })[provider];
+  const signInId = id ?? null;
+  return {
+    provider,
+    model,
+    ...(signInId === null || isExtraSignInId(signInId) ? { signInId } : {}),
+  };
+}
+
 /** Apply a live fork event onto a single background-task row. */
 export function routeForkEventToTask(taskId: string, event: ForkEvent): void {
+  if (event.kind === "fork_thinking_delta") {
+    setTaskThinking(taskId, true);
+    return;
+  }
   if (event.kind === "fork_tool_dispatch_start") {
+    setTaskStreamingOutput(taskId, false);
     appendAction(taskId, {
       id: event.toolCallId,
       toolName: event.toolName,
@@ -105,8 +165,8 @@ export function routeForkEventToTask(taskId: string, event: ForkEvent): void {
     return;
   }
   if (event.kind === "fork_start") {
+    setRoute(taskId, event, event.effort);
     setForkId(taskId, event.forkId);
-    setRoute(taskId, { provider: event.provider, model: event.model }, event.effort);
     return;
   }
   if (event.kind === "fork_usage") {
@@ -115,10 +175,12 @@ export function routeForkEventToTask(taskId: string, event: ForkEvent): void {
     return;
   }
   if (event.kind === "fork_text_delta") {
+    setTaskStreamingOutput(taskId, true);
     appendAssistantText(taskId, event.text);
     return;
   }
   if (event.kind === "fork_stream_reset") {
+    setTaskStreamingOutput(taskId, false);
     discardAssistantText(taskId, event.discardedChars);
   }
 }

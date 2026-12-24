@@ -1,13 +1,15 @@
 import { execSync } from "node:child_process";
 import { cpSync, existsSync, mkdirSync, mkdtempSync, renameSync, rmSync } from "node:fs";
+import { rm } from "node:fs/promises";
 import { dirname, isAbsolute, join, resolve } from "node:path";
-import { loadConfigSync, updateConfig } from "@/kernel/config/config.ts";
 import { configRoot } from "@/kernel/std/fs/paths.ts";
 import { getTrackedCwd } from "@/kernel/std/state/cwd-state.ts";
+import { deletePluginConfiguration } from "./configuration.ts";
 import { canonicalProjectPath } from "./identity.ts";
 import {
   activeInstallPath,
   cachePathForPlugin,
+  encodePluginPathSegment,
   formatPluginLookupFailure,
   listPluginInstallations,
   lookupPluginInstallation,
@@ -23,6 +25,12 @@ import {
   replaceSnapshot as replacePluginRegistrySnapshot,
   snapshot as snapshotPluginRegistry,
 } from "./registry.ts";
+import {
+  enabledPluginsAtScope,
+  managedPluginValue,
+  updatePluginSettings,
+  writeEnabledPlugin,
+} from "./settings.ts";
 import {
   beginInstallation,
   finishInstallation,
@@ -40,6 +48,8 @@ export interface InstallResult {
   pluginName?: string;
   identity?: string;
   version?: string;
+  failureCode?: string;
+  shownCommand?: import("./command-source.ts").ShownPluginCommand;
 }
 
 export function getPluginsDir(): string {
@@ -117,6 +127,7 @@ function installPayload(
       installPath: destination,
       cachePath,
     });
+    writeEnabledPlugin(pluginId, true, scope, cwd);
     // A reused cache dir may still carry the orphan stamp from a previous
     // final-scope uninstall (and the copy above propagates it into the new
     // payload); both directories are referenced again now.
@@ -216,23 +227,29 @@ export function installPlugin(
   return { success: false, message: `Unrecognized plugin source or path not found: ${source}` };
 }
 
-export async function removePlugin(target: string): Promise<InstallResult> {
-  const lookup = lookupPluginInstallation(target);
+export async function removePlugin(
+  target: string,
+  options?: { scope?: PluginInstallScope; cwd?: string; keepData?: boolean },
+): Promise<InstallResult> {
+  const lookup = lookupPluginInstallation(target, options);
   if (!lookup.ok) {
     return { success: false, message: formatPluginLookupFailure(lookup) };
   }
   const installation = lookup.installation;
-  if (!existsSync(installation.installPath)) {
-    return { success: false, message: `Plugin installation ${target} is not installed.` };
-  }
+  if (managedPluginValue(installation.identity) === true)
+    return {
+      success: false,
+      failureCode: "required_by_organization",
+      message: `Plugin "${installation.identity}" is required by your organization's policy and cannot be uninstalled.`,
+    };
   const pluginName = installation.pluginName;
   const stateBefore = getSnapshot();
   const registryBefore = snapshotPluginRegistry();
-  const configBefore = loadConfigSync();
+  const configBefore = enabledPluginsAtScope(installation.scope, options?.cwd);
   let configUpdated = false;
   let removed: ReturnType<typeof removePluginInstallationById> | undefined;
   try {
-    await clearEnabledSetting(installation.identity);
+    await clearEnabledSetting(installation.identity, installation.scope, options?.cwd);
     configUpdated = true;
     removed = removePluginInstallationById(installation.installationId);
     if (!removed) throw new Error("plugin installation metadata could not be removed");
@@ -241,6 +258,20 @@ export async function removePlugin(target: string): Promise<InstallResult> {
     // (shared cache only once the last scope is gone) and the startup sweep
     // removes them after the retention window (prune.ts).
     markRemovedInstallationPayloads(removed);
+    if (!listPluginInstallations().some((entry) => entry.identity === installation.identity))
+      deletePluginConfiguration(installation.identity);
+    if (
+      !options?.keepData &&
+      !listPluginInstallations().some((entry) => entry.identity === installation.identity)
+    ) {
+      await rm(
+        join(configRoot(), "plugins", "data", encodePluginPathSegment(installation.identity)),
+        {
+          recursive: true,
+          force: true,
+        },
+      );
+    }
     return {
       success: true,
       message: `Uninstalled plugin ${installation.identity}.`,
@@ -252,10 +283,18 @@ export async function removePlugin(target: string): Promise<InstallResult> {
     if (removed) restorePluginInstallation(removed.installationId, removed);
     if (configUpdated) {
       try {
-        await updateConfig((cfg) => {
-          if (configBefore.enabledPlugins === undefined) delete cfg.enabledPlugins;
-          else cfg.enabledPlugins = { ...configBefore.enabledPlugins };
-        });
+        updatePluginSettings(
+          installation.scope,
+          (settings) => {
+            settings.enabledPlugins = {
+              ...enabledPluginsAtScope(installation.scope),
+              ...(configBefore[installation.identity] === undefined
+                ? {}
+                : { [installation.identity]: configBefore[installation.identity] }),
+            };
+          },
+          options?.cwd,
+        );
       } catch {}
     }
     replacePluginRegistrySnapshot(registryBefore);

@@ -1,5 +1,10 @@
 import { describe, expect, it, spyOn } from "bun:test";
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { normalizeHooksConfig } from "@/kernel/config/config.ts";
+import * as ownedSpawn from "@/kernel/std/proc/process-groups/spawn.ts";
+import { removeScratch } from "@/kernel/std/testing/remove-scratch.ts";
 import { _resetAgentHookRunnersForTests, fireEntry, registerAgentHookRunner } from "../exec.ts";
 
 function emptyStream(): ReadableStream<Uint8Array> {
@@ -17,7 +22,7 @@ describe("command hook timer lifecycle", () => {
       (() => timeoutHandle) as unknown as typeof setTimeout,
     );
     const clearTimeoutSpy = spyOn(globalThis, "clearTimeout").mockImplementation(() => {});
-    const spawnSpy = spyOn(Bun, "spawn").mockReturnValue({
+    const spawnSpy = spyOn(ownedSpawn, "spawnOwnedShell").mockReturnValue({
       stdout: emptyStream(),
       stderr: emptyStream(),
       exited: Promise.resolve(0),
@@ -27,7 +32,14 @@ describe("command hook timer lifecycle", () => {
     try {
       const outcome = await fireEntry(
         { matcher: "", command: "true" },
-        { kind: "stop", ctx: { sessionId: "test" } },
+        {
+          kind: "stop",
+          ctx: {
+            sessionId: "test",
+            transcriptPath: "/fictional/test.jsonl",
+            cwd: "/fictional/project",
+          },
+        },
         60_000,
       );
       expect(outcome.kind).toBe("ok");
@@ -36,6 +48,62 @@ describe("command hook timer lifecycle", () => {
       spawnSpy.mockRestore();
       clearTimeoutSpy.mockRestore();
       setTimeoutSpy.mockRestore();
+    }
+  });
+
+  it("skips a command hook cleanly when its pluginRoot directory no longer exists", async () => {
+    const missingRoot = join(tmpdir(), `missing-plugin-root-${crypto.randomUUID()}`);
+    const spawnSpy = spyOn(ownedSpawn, "spawnOwnedShell").mockImplementation(() => {
+      throw new Error("should not spawn when pluginRoot is missing");
+    });
+
+    try {
+      const outcome = await fireEntry(
+        { matcher: "", command: "echo should-not-run", pluginRoot: missingRoot },
+        {
+          kind: "stop",
+          ctx: {
+            sessionId: "test",
+            transcriptPath: "/fictional/test.jsonl",
+            cwd: "/fictional/project",
+          },
+        },
+        60_000,
+      );
+      expect(outcome).toEqual({ kind: "ok", stdout: "", stderr: "", exit: 0 });
+      expect(spawnSpy).not.toHaveBeenCalled();
+    } finally {
+      spawnSpy.mockRestore();
+    }
+  });
+
+  it("runs a command hook normally when its pluginRoot directory exists", async () => {
+    const existingRoot = mkdtempSync(join(tmpdir(), "existing-plugin-root-"));
+    const spawnSpy = spyOn(ownedSpawn, "spawnOwnedShell").mockReturnValue({
+      stdout: emptyStream(),
+      stderr: emptyStream(),
+      exited: Promise.resolve(0),
+      kill: () => {},
+    } as never);
+
+    try {
+      const outcome = await fireEntry(
+        { matcher: "", command: "true", pluginRoot: existingRoot },
+        {
+          kind: "stop",
+          ctx: {
+            sessionId: "test",
+            transcriptPath: "/fictional/test.jsonl",
+            cwd: "/fictional/project",
+          },
+        },
+        60_000,
+      );
+      expect(outcome.kind).toBe("ok");
+      expect(spawnSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      spawnSpy.mockRestore();
+      removeScratch(existingRoot);
     }
   });
 });
@@ -65,6 +133,27 @@ describe("non-command hook handlers", () => {
       url: "https://hooks.example.test/check",
       allowedEnvVars: ["HOOK_TOKEN"],
     });
+  });
+
+  it("skips removed or unknown hook event names without failing valid entries", () => {
+    const hooks = normalizeHooksConfig({
+      TaskCreated: [{ matcher: "*", command: "echo created" }],
+      taskCreated: [{ matcher: "*", command: "echo created-lower" }],
+      TaskCompleted: [{ matcher: "*", command: "echo completed" }],
+      taskCompleted: [{ matcher: "*", command: "echo completed-lower" }],
+      NonexistentEvent: [{ matcher: "*", command: "echo ignored" }],
+      Stop: [{ matcher: "*", command: "echo stop" }],
+    });
+
+    expect(hooks).toEqual({
+      stop: [{ matcher: "*", command: "echo stop" }],
+    });
+    expect(
+      normalizeHooksConfig({
+        TaskCreated: [{ matcher: "*", command: "echo created" }],
+        TaskCompleted: [{ matcher: "*", command: "echo completed" }],
+      }),
+    ).toBeUndefined();
   });
 
   it("posts the event payload and interpolates only allowed header variables", async () => {
@@ -143,7 +232,14 @@ describe("non-command hook handlers", () => {
           model: "test-model",
           timeout: 7,
         },
-        { kind: "stop", ctx: { sessionId: "session-2" } },
+        {
+          kind: "stop",
+          ctx: {
+            sessionId: "session-2",
+            transcriptPath: "/fictional/session-2.jsonl",
+            cwd: "/fictional/project",
+          },
+        },
       );
 
       expect(outcome).toEqual({ kind: "prompt_blocked", reason: "tests did not pass" });

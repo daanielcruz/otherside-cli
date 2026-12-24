@@ -1,5 +1,5 @@
 import { afterEach, beforeAll, describe, expect, it } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { registerAllBuiltins } from "@/engine/tools/register-builtins.ts";
@@ -10,6 +10,7 @@ import {
 } from "@/kernel/channels/permission.ts";
 import { saveRules } from "@/kernel/permissions/persist.ts";
 import { setRuntimeKind } from "@/kernel/std/proc/runtime-mode.ts";
+import { removeScratch } from "@/kernel/std/testing/remove-scratch.ts";
 import type { ToolCall } from "@/kernel/std/types/message.ts";
 import { recordHeadlessDenial, takeHeadlessDenials } from "../headless-denials.ts";
 import { type PermissionResolutionDeps, resolvePermission } from "../permission-resolution.ts";
@@ -159,11 +160,12 @@ describe("resolvePermission headless auto-deny", () => {
         kind: "deny",
         message: USER_REJECTED_TOOL_RESULT,
         stopsTurn: true,
+        declinedByUser: true,
       });
     } finally {
       if (previousConfigDir === undefined) delete process.env.OTHERSIDE_CONFIG_DIR;
       else process.env.OTHERSIDE_CONFIG_DIR = previousConfigDir;
-      rmSync(root, { recursive: true, force: true });
+      removeScratch(root);
     }
   });
 });

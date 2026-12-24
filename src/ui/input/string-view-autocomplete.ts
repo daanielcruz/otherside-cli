@@ -81,53 +81,50 @@ export class StringViewAutocomplete implements StringComponent {
     return rows;
   }
 
-  handleKey(key: KeyEventData): void {
-    if (!this.open) return;
+  handleKey(key: KeyEventData): boolean {
+    if (!this.open) return false;
     const nextSelection = promptMenuSelection(key, this.selected, this.options.length);
     if (nextSelection !== undefined) {
       // A lone option has nowhere to move to, so the arrows stay with the prompt and
       // recall history instead of dying on a selection that cannot change. Recalling a
       // slash command from history reopens this menu, which is how the keys got stuck.
       if (this.options.length <= 1) {
-        this.fallbackTarget?.handleKey(key);
-        return;
+        return this.fallbackTarget?.handleKey(key) !== false;
       }
       this.selected = nextSelection;
       this.context?.requestRender();
-      return;
+      return true;
     }
     if (key.name === "tab") {
       const option = this.options[this.selected];
-      if (!option) return;
+      if (!option) return true;
       const accepted = `/${option.name}`;
       this.dismissedText = accepted;
       setPromptText(accepted);
       this.close();
-      return;
+      return true;
     }
     if (key.name === "return") {
       const option = this.options[this.selected];
-      if (!option) {
-        this.close();
-        return;
+      if (option) {
+        const accepted = `/${option.name}`;
+        this.dismissedText = accepted;
+        setPromptText(accepted);
       }
-      const accepted = `/${option.name}`;
-      this.dismissedText = accepted;
-      setPromptText(accepted);
       this.close();
       // A single Enter runs the highlighted command — forward the keystroke to the
-      // prompt so it submits the accepted text without a second Enter.
-      this.fallbackTarget?.handleKey(key);
-      return;
+      // prompt so it submits the accepted text without a second Enter. With nothing
+      // matching, the text goes as typed: while a turn runs it queues like any input.
+      return this.fallbackTarget?.handleKey(key) !== false;
     }
     if (key.name === "escape") {
       this.dismiss();
-      return;
+      return true;
     }
     const fallback = this.fallbackTarget;
     this.dismissedText = getPromptText();
     this.close();
-    fallback?.handleKey(key);
+    return fallback?.handleKey(key) !== false;
   }
 
   private syncFromPrompt(): void {

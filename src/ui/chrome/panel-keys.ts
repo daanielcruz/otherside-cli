@@ -45,3 +45,21 @@ export function panelLeaves(key: KeyEventData): boolean {
   const action = panelKey(key);
   return action === "close" || action === "back";
 }
+
+export function isCtrlC(key: KeyEventData): boolean {
+  return key.ctrl && !key.meta && !key.shift && key.name === "c";
+}
+
+export const SYNTHETIC_ESCAPE: KeyEventData = {
+  kind: "key",
+  name: "escape",
+  sequence: "\x1b",
+  raw: "\x1b",
+  ctrl: false,
+  meta: false,
+  shift: false,
+  option: false,
+  super: false,
+  fn: false,
+  isPasted: false,
+};

@@ -208,6 +208,7 @@ function openInstalledRow(
   if (item.type === "skill") {
     return outcome(withInstalled(state, { skillStateIndex: 0, detail: { kind: "skill", item } }));
   }
+  if (item.status === "overridden") return undefined;
   const fullName = item.id.slice("mcp:".length);
   if (item.status === "needs-auth") return outcome(state, { kind: "authenticate-mcp", fullName });
   return outcome(state, { kind: "open-mcp-detail", fullName });
@@ -221,7 +222,7 @@ function toggleInstalledRow(state: PanelState, row: InstalledRow): KeyOutcome | 
   const item = row.item;
   if (item.type === "plugin") return outcome(state, { kind: "toggle-plugin", pluginId: item.id });
   if (item.type === "skill") return outcome(state, { kind: "cycle-skill", item });
-  if (item.type === "mcp") {
+  if (item.type === "mcp" && item.status !== "overridden") {
     const fullName = item.id.slice("mcp:".length);
     return outcome(state, {
       kind: "toggle-mcp",

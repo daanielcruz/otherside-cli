@@ -28,7 +28,7 @@
               "maximum": 9007199254740991
             },
             "summary": {
-              "description": "One-sentence statement of the defect",
+              "description": "Statement of the defect",
               "type": "string"
             },
             "short_summary": {
@@ -44,6 +44,15 @@
               "description": "Short kebab-case slug of the finding type, e.g. \"correctness\", \"simplification\", \"efficiency\", \"test-coverage\"",
               "type": "string",
               "maxLength": 40
+            },
+            "severity": {
+              "description": "Set when the review instructions ask for it. important: a bug the change adds or makes worse; pre_existing: a bug that was there before the change; nit: a minor issue",
+              "type": "string",
+              "enum": ["important", "pre_existing", "nit"]
+            },
+            "branch": {
+              "description": "Set ONLY when the review instructions ask for it",
+              "type": "string"
             },
             "verdict": {
               "description": "Set when a verify pass ran; absent on inline-only reviews",

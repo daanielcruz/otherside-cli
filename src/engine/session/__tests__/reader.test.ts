@@ -23,6 +23,7 @@ import { dirname, join, resolve, sep, toNamespacedPath } from "node:path";
 interface MockEntry {
   path: string;
   content: string;
+  padding?: { block: Buffer; repetitions: number };
   mtimeMs: number;
   atimeMs: number;
   isDirectory: boolean;
@@ -74,7 +75,7 @@ function mkdirMock(p: string, options?: { recursive?: boolean }) {
   }
 }
 
-function writeFileMock(p: string, content: string | Buffer) {
+function writeFileMock(p: string, content: string | Buffer, padding?: MockEntry["padding"]) {
   const norm = normalize(p);
   const parent = dirname(norm);
   if (parent !== dirname(parent) && !mockFs.has(parent)) {
@@ -84,6 +85,7 @@ function writeFileMock(p: string, content: string | Buffer) {
   mockFs.set(norm, {
     path: norm,
     content: contentStr,
+    ...(padding && { padding }),
     mtimeMs: Date.now(),
     atimeMs: Date.now(),
     isDirectory: false,
@@ -117,7 +119,9 @@ function statMock(p: string) {
   if (!entry) {
     throw new Error(`ENOENT: no such file or directory, stat '${p}'`);
   }
-  const size = Buffer.byteLength(entry.content);
+  const { padding } = entry;
+  const paddingBytes = padding ? padding.block.length * padding.repetitions : 0;
+  const size = Buffer.byteLength(entry.content) + paddingBytes;
   return {
     mtimeMs: entry.mtimeMs,
     atimeMs: entry.atimeMs,
@@ -255,6 +259,12 @@ mock.module("node:fs/promises", () => ({
         const start = position ?? 0;
         fileReads.push({ path: norm, position: start, length });
         const fileBuffer = Buffer.from(entry.content, "utf8");
+        if (entry.padding && start >= fileBuffer.length) {
+          if (start >= statMock(norm).size) return { bytesRead: 0, buffer };
+          const { block } = entry.padding;
+          const from = (start - fileBuffer.length) % block.length;
+          return { bytesRead: block.copy(buffer, offset, from, from + length), buffer };
+        }
         const bytesRead = fileBuffer.copy(
           buffer,
           offset,
@@ -410,7 +420,7 @@ describe("loadSessionForResume", () => {
         uuid: "old-gemini-turn",
         content: "before answer",
         provider: "antigravity",
-        model: "gemini-3.8-flash",
+        model: "gemini-4-hydrogen",
         usage: {
           input_tokens: 478_023,
           output_tokens: 119,
@@ -855,7 +865,7 @@ describe("loadSessionForResume", () => {
         uuid: "keep-assistant",
         content: "preserved assistant",
         provider: "codex",
-        model: "gpt-5.6-terra",
+        model: "gpt-6.1-terra",
       },
       {
         type: "compaction_mark",
@@ -921,13 +931,12 @@ describe("loadSessionForResume", () => {
     const cwd = join(base, "repo");
     const path = sessionPathForCwd(cwd, SESSION_ID);
     mkdirMock(dirname(path), { recursive: true });
-    const lines = [
-      nativeConfigLine(cwd),
-      nativeUserLine("root", null, `root ${"x".repeat(BIG_PRECOMPACT_TEXT)}`),
-      nativeUserLine("mid", "root", `mid ${"x".repeat(BIG_PRECOMPACT_TEXT)}`),
-      nativeUserLine("leaf", "mid", "leaf"),
-    ];
-    writeFileMock(path, lines.join("\n") + "\n");
+    const transcript = `${nativeConfigLine(cwd)}\n${nativeUserLine("leaf", null, "leaf")}\n`;
+    const padding = {
+      block: Buffer.from(`${'{"isSidechain":true}'.padEnd(1024 * 1024)}\n`),
+      repetitions: 10,
+    };
+    writeFileMock(path, transcript, padding);
 
     const originalGc = Bun.gc;
     let collections = 0;
@@ -936,12 +945,20 @@ describe("loadSessionForResume", () => {
       return originalGc(sync);
     }) as typeof Bun.gc;
     try {
-      await loadSessionForResume(SESSION_ID, cwd);
+      const baseline = await loadSessionForResume(SESSION_ID, cwd);
+      expect(collections).toBe(0);
+      expect(baseline.chainHead).toBe("leaf");
+
+      padding.repetitions = 127;
+      expect(await loadSessionForResume(SESSION_ID, cwd)).toEqual(baseline);
+      expect(collections).toBe(0);
+
+      padding.repetitions = 128;
+      expect(await loadSessionForResume(SESSION_ID, cwd)).toEqual(baseline);
+      expect(collections).toBe(1);
     } finally {
       Bun.gc = originalGc;
     }
-
-    expect(collections).toBeGreaterThan(0);
   });
 
   it("loads the full large transcript when active-segment skipping is disabled", async () => {
@@ -1029,13 +1046,13 @@ describe("loadSessionForResume", () => {
         ts: TS,
         cwd: "unused",
         provider: "codex",
-        model: "gpt-5.6-terra",
+        model: "gpt-6.1-terra",
       },
       {
         type: "usage",
         ts: TS,
         provider: "codex",
-        model: "gpt-5.6-terra",
+        model: "gpt-6.1-terra",
         session_id: SESSION_ID,
         request_count: 1,
         input_tokens: 100,
@@ -1085,7 +1102,7 @@ describe("loadSessionForResume", () => {
           ts: TS,
           cwd,
           provider: "codex",
-          model: "gpt-5.6-terra",
+          model: "gpt-6.1-terra",
           effort: "xhigh",
           fastMode: true,
           ultracode: true,
@@ -1116,7 +1133,7 @@ describe("loadSessionForResume", () => {
     expect(headMeta).toMatchObject({
       type: "session_meta",
       provider: "codex",
-      model: "gpt-5.6-terra",
+      model: "gpt-6.1-terra",
       effort: "xhigh",
       fastMode: true,
       ultracode: true,
@@ -1128,7 +1145,7 @@ describe("loadSessionForResume", () => {
 
     const restored = resolveSessionBrokerState(loaded.records, {
       provider: "anthropic",
-      model: "claude-fable-5-1",
+      model: "claude-fable-5-2",
       effort: "high",
       fastMode: false,
       ultracode: false,
@@ -1138,7 +1155,7 @@ describe("loadSessionForResume", () => {
     // sidecar; effort may fall back to the model default when later lines restate
     // provider/model without an effort field.
     expect(restored.provider).toBe("codex");
-    expect(restored.model).toBe("gpt-5.6-terra");
+    expect(restored.model).toBe("gpt-6.1-terra");
     expect(restored.fastMode).toBe(true);
     expect(restored.ultracode).toBe(true);
   });
@@ -1166,13 +1183,13 @@ describe("loadSessionForResume", () => {
           uuid: "head-assistant",
           content: "head answer",
           provider: "codex",
-          model: "gpt-5.6-terra",
+          model: "gpt-6.1-terra",
         },
         {
           type: "usage",
           ts: TS,
           provider: "codex",
-          model: "gpt-5.6-terra",
+          model: "gpt-6.1-terra",
           session_id: SESSION_ID,
           request_count: 1,
           input_tokens: 4242,
@@ -1292,6 +1309,20 @@ describe("loadSessionForResume", () => {
     );
   });
 
+  it("refuses a resume from the directory a session began in once it moved to another", async () => {
+    const began = join(base, "repo-began");
+    const movedTo = join(base, "repo-moved-to");
+    const path = sessionPathForCwd(movedTo, SESSION_ID);
+    mkdirMock(dirname(path), { recursive: true });
+    const moved = serializedSession(movedTo).map((line) => JSON.stringify(JSON.parse(line)));
+    writeFileMock(path, [...serializedSession(began), ...moved].join("\n") + "\n");
+
+    await expect(loadSessionForResume(SESSION_ID, began)).rejects.toThrow(
+      `This session belongs to a different directory. Open ${movedTo} to resume it.`,
+    );
+    expect((await loadSessionForResume(SESSION_ID, movedTo)).cwd).toBe(movedTo);
+  });
+
   it("does not treat parent and child directories as a match", async () => {
     const currentCwd = join(base, "repo");
     const persistedCwd = join(currentCwd, "nested");
@@ -1360,7 +1391,7 @@ function records(includeLargeHistory = true): SessionRecord[] {
       ts: TS,
       cwd: "unused",
       provider: "codex",
-      model: "gpt-5.6-terra",
+      model: "gpt-6.1-terra",
     },
     {
       type: "user_message",
@@ -1372,7 +1403,7 @@ function records(includeLargeHistory = true): SessionRecord[] {
       ts: TS,
       content: "before answer",
       provider: "codex",
-      model: "gpt-5.6-terra",
+      model: "gpt-6.1-terra",
     },
     {
       type: "compaction_mark",
@@ -1409,7 +1440,7 @@ function preservedSession(cwd: string): string[] {
       uuid: "keep-assistant",
       content: "preserved assistant",
       provider: "codex",
-      model: "gpt-5.6-terra",
+      model: "gpt-6.1-terra",
       usage: {
         input_tokens: 10,
         output_tokens: 5,
@@ -1450,7 +1481,7 @@ function stalePreserveSession(cwd: string): string[] {
       uuid: "keep-assistant",
       content: "preserved assistant",
       provider: "codex",
-      model: "gpt-5.6-terra",
+      model: "gpt-6.1-terra",
     },
     preserveBoundaryRecord(),
     {
@@ -1481,7 +1512,7 @@ function sessionMetaRecord(): SessionRecord {
     ts: TS,
     cwd: "unused",
     provider: "codex",
-    model: "gpt-5.6-terra",
+    model: "gpt-6.1-terra",
   };
 }
 

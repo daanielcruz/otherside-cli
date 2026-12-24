@@ -1,3 +1,5 @@
+import { noteRequestSigner } from "@/engine/accounts/quota-account.ts";
+import { signInGuidance } from "@/engine/accounts/sign-in-guidance.ts";
 import { connectionHeaders, connectionInit } from "@/engine/providers/_shared/connection.ts";
 import {
   detectQuotaExhaustion,
@@ -5,7 +7,7 @@ import {
   parseRetryAfterHeader,
 } from "@/engine/providers/_shared/retry.ts";
 import { readResponseBody } from "@/engine/providers/_shared/stream-body.ts";
-import { currentApiKey as currentDeepseekApiKey } from "@/engine/providers/deepseek/auth.ts";
+import { requestSigning } from "@/engine/providers/deepseek/auth.ts";
 import {
   API_MESSAGES_URL as DEEPSEEK_MESSAGES_URL,
   authHeader as deepseekAuthHeader,
@@ -20,7 +22,8 @@ export const deepseekStream: StreamFn = async function* deepseekStreamFn(
   body: unknown,
   signal: AbortSignal,
 ): AsyncIterable<Uint8Array> {
-  const apiKey = await currentDeepseekApiKey();
+  const { signIn, apiKey, connection } = await requestSigning(ctx);
+  noteRequestSigner(ctx, "deepseek", signIn);
   const fp = deepseekFingerprint(ctx);
 
   const headers: Record<string, string> = {
@@ -37,13 +40,14 @@ export const deepseekStream: StreamFn = async function* deepseekStreamFn(
     headers,
     body: JSON.stringify(body),
     signal,
+    ...connection,
     ...connectionInit(ctx),
   });
 
   if (resp.status === 401) {
     const text = await resp.text().catch(() => "");
     throw new Error(
-      `HTTP 401 from deepseek /anthropic/v1/messages: ${truncateEllipsis(text, 300)} — run \`otherside login --provider deepseek\``,
+      `HTTP 401 from deepseek /anthropic/v1/messages: ${truncateEllipsis(text, 300)} — ${signInGuidance("deepseek")}`,
     );
   }
   if (!resp.ok) {

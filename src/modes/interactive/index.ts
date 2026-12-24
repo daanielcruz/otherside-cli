@@ -3,26 +3,27 @@ import { startCronScheduler, stopCronScheduler } from "@/engine/background/cron/
 import { setTaskOutputSession } from "@/engine/background/tasks/output-files.ts";
 import { startSharedOutputPoller } from "@/engine/background/tasks/output-poller.ts";
 import type { Agent } from "@/engine/queue/index.ts";
-import { drainPendingAsyncRewakeHooks } from "@/engine/queue/runtime/stop-hook-rewake.ts";
 import {
   finalizeSession,
-  hasSessionTranscript,
+  heldSessionText,
   type loadSessionForResume,
-  resumeExitText,
   type Session,
+  sessionFarewell,
 } from "@/engine/session/index.ts";
 import type { loadConfig } from "@/kernel/config/config.ts";
 import { fireConfiguredHooks } from "@/kernel/hooks/handler.ts";
 import { claimInterrupt } from "@/kernel/std/proc/interrupt-claim.ts";
+import {
+  requestProcessExit,
+  setShutdownFarewell,
+  shutdown,
+} from "@/kernel/std/proc/process-shutdown.ts";
 import { installWatchdogCaptureHooks } from "@/kernel/std/stream/debug-capture.ts";
-import { PROVIDER_ID_VALUES, type ProviderId } from "@/kernel/std/types/provider-ids.ts";
-import { hasCredential, type loadAll as loadAllCredentials } from "@/kernel/storage/credentials.ts";
 import type { Broker } from "@/store/app-store/broker.ts";
 import { submitMcpFailuresNotice } from "@/store/app-store/right-region-notices.ts";
 import { bootSubscribers } from "@/store/subscribers/index.ts";
 import { runningRef } from "@/store/turn-run/index.ts";
 import {
-  ERASE_DISPLAY_TO_END,
   emitTerminalProgress,
   OSC,
   oscWithStringTerminator,
@@ -30,8 +31,7 @@ import {
   startEventLoopMonitor,
 } from "@/terminal-runtime";
 import { sessionRecordsToTranscript } from "@/ui/transcript/records/from-records.ts";
-
-const REGISTRY_HEARTBEAT_MS = 30_000;
+import { fireSessionStartHooks } from "./start-folder-trust.ts";
 
 /** One blank row above a restored transcript so it is not glued to the shell. */
 const RESUMED_BOOT_MARGIN = [""] as const;
@@ -66,34 +66,28 @@ export async function runInteractiveEntrypoint(args: {
   broker: Broker;
   session: Session;
   cfg: Awaited<ReturnType<typeof loadConfig>>;
-  allCreds: Awaited<ReturnType<typeof loadAllCredentials>>;
-  cliProviderMissingCreds: boolean;
-  cliProviderRaw: string | null;
+  /** The session starts on a provider it cannot use until someone signs in to it. */
+  startsSignedOut: boolean;
+  /** The provider the session starts on is the one this launch's flags named. */
+  providerNamedAtLaunch: boolean;
   /** Fully-typed tail only — projection input is capped here (not full records). */
   resumeTailRecords: Awaited<ReturnType<typeof loadSessionForResume>>["tailRecords"];
   /** Agent files the corpus load skipped; the counts alone never say so. */
   agentFailures?: readonly string[];
+  /** The start folder is not trusted: ask first, and start the session only on a yes. */
+  folderTrustAtStart: { sessionSource: "startup" | "resume" } | null;
 }): Promise<void> {
   const {
     agent,
     broker,
     session,
     cfg,
-    allCreds,
-    cliProviderMissingCreds,
-    cliProviderRaw,
+    startsSignedOut,
+    providerNamedAtLaunch,
     resumeTailRecords,
     agentFailures,
+    folderTrustAtStart,
   } = args;
-
-  const needsLogin =
-    !PROVIDER_ID_VALUES.some((provider) => hasCredential(allCreds, provider)) ||
-    cliProviderMissingCreds;
-  const isFirstLaunch = cfg.theme === undefined;
-  const overlayChain: ("theme" | "login")[] = [];
-  if (isFirstLaunch) overlayChain.push("theme");
-  if (needsLogin) overlayChain.push("login");
-  const initialLoginProvider = cliProviderMissingCreds ? (cliProviderRaw as ProviderId) : undefined;
 
   if (process.stdout.isTTY) {
     process.stdout.write(oscWithStringTerminator(OSC.SET_TITLE_AND_ICON, "Otherside CLI"));
@@ -105,20 +99,6 @@ export async function runInteractiveEntrypoint(args: {
   installWatchdogCaptureHooks();
   startSharedOutputPoller();
   const disposeSubscribers = bootSubscribers({ agent, broker });
-  const { resumeDesign } = await import("@/design/launcher.ts");
-  try {
-    await resumeDesign({
-      broker,
-      session,
-      agent,
-      cwd: session.cwd,
-      version: OTHERSIDE_VERSION,
-    });
-  } catch (error) {
-    process.stderr.write(
-      `design relay: resume failed: ${error instanceof Error ? error.message : String(error)}\n`,
-    );
-  }
   let inlineController: {
     finished: () => Promise<void>;
     repaint: () => void;
@@ -128,7 +108,9 @@ export async function runInteractiveEntrypoint(args: {
   // Leaving is a teardown, not a kill: it has to reach the session-end hooks, the
   // session file and the resume hint that follow the render loop. Before anything is
   // mounted there is no teardown to run, so until then the only honest answer is to stop.
-  let leaveSession = (): void => process.exit(0);
+  let leaveSession = (): void => {
+    void requestProcessExit(0);
+  };
   const { openStringView } = await import(
     "@/terminal-runtime/string-view/host/string-view-host.ts"
   );
@@ -138,7 +120,6 @@ export async function runInteractiveEntrypoint(args: {
     session,
     broker,
     agent,
-    runtimeConfig: cfg,
     version: OTHERSIDE_VERSION,
     exit: () => leaveSession(),
   });
@@ -155,7 +136,9 @@ export async function runInteractiveEntrypoint(args: {
     const forSessionId = session.id;
     seedResumedSessionTitle(sessionTitleActions, forSessionId, () => session.id === forSessionId);
   }
-  const stringViewRoot = buildStringViewRoot(cfg, turnDispatch, initialTranscript);
+  const stringViewRoot = buildStringViewRoot(cfg, turnDispatch, initialTranscript, {
+    promptOpensLater: true,
+  });
   // Built after the root seeds the transcript so it reads the settled emptiness: a
   // fresh session gets the banner, a resumed one gets a one-row shell margin.
   const welcomePrelude = createWelcomePrelude(OTHERSIDE_VERSION);
@@ -166,8 +149,11 @@ export async function runInteractiveEntrypoint(args: {
     session,
     broker,
     initialTranscript,
-    runtimeConfig: cfg,
   });
+  const { startTranscriptWriterSubscriber } = await import(
+    "@/store/subscribers/transcript-writer.ts"
+  );
+  const stopTranscriptWriter = startTranscriptWriterSubscriber(session);
   // Live binding reloads: the file was read at boot, and this keeps it matching
   // while the session runs plus says once when something in it was refused.
   const { watchBindingFile } = await import("@/ui/keys/binding-watch.ts");
@@ -179,24 +165,21 @@ export async function runInteractiveEntrypoint(args: {
   const { startWindowCaption } = await import("@/ui/chrome/window-caption.ts");
   const stopWindowCaption = startWindowCaption();
   // Focus-gain clipboard hint: only when the live route can accept images.
-  const { canSendNatively, autoRoutesNonVision } = await import(
-    "@/engine/model/facts/capabilities-runtime.ts"
-  );
+  const { readsImages } = await import("@/engine/queue/turn/input.ts");
   const { createClipboardAttentionProbe } = await import(
     "@/ui/input/paste/clipboard-image-hint.ts"
   );
-  const clipboardImageProbe = createClipboardAttentionProbe(() => {
-    const route = broker.read();
-    return (
-      canSendNatively(route.provider, route.model) ||
-      autoRoutesNonVision(route.provider) ||
-      Boolean(cfg.imageParserProvider)
-    );
-  });
+  const clipboardImageProbe = createClipboardAttentionProbe(() => readsImages(broker.read(), cfg));
   const { reportWindowAttention } = await import("@/store/window-attention/index.ts");
+  const { confirmExit } = await import("@/ui/panels/exit/string-view.ts");
   inlineController = openStringView(stringViewRoot, {
     confirmInterruptExit: true,
     onExitHintChange: setExitHintArmed,
+    onExitRequest: () => {
+      void confirmExit("description").then((leave) => {
+        if (leave) leaveSession();
+      });
+    },
     prelude,
     onWindowAttention: (active) => {
       reportWindowAttention(active);
@@ -204,12 +187,40 @@ export async function runInteractiveEntrypoint(args: {
     },
   });
   leaveSession = () => inlineController.close();
+  let sessionConfig = cfg;
+  // After the view opens: a question opened earlier would sit under the prompt's focus.
+  const { askStartupQuestions } = await import("./startup-questions.ts");
+  const startup = await askStartupQuestions(
+    {
+      agent,
+      turnDispatch,
+      cfg,
+      cwd: session.cwd,
+      provider: broker.read().provider,
+      startsSignedOut,
+      providerNamedAtLaunch,
+      asksFolderTrust: folderTrustAtStart !== null,
+    },
+    inlineController.finished(),
+  );
+  if (!startup.started) {
+    inlineController.close();
+    await requestProcessExit(startup.exitStatus);
+    return;
+  }
+  stringViewRoot.openPrompt();
+  await appendStartupNotices(startup.notices);
+  if (startup.folderLoaded !== null && folderTrustAtStart !== null) {
+    sessionConfig = await startup.folderLoaded;
+    await fireSessionStartHooks(sessionConfig, session, folderTrustAtStart.sessionSource);
+  }
   const { setSurfaceRedraw } = await import("@/ui/app/redraw.ts");
   setSurfaceRedraw(() => inlineController.redraw());
   const { activateStringViewBackgroundCompletions } = await import(
     "@/ui/app/dispatch/string-view-background-completions.ts"
   );
   const deactivateBackgroundCompletions = activateStringViewBackgroundCompletions({
+    session,
     requestRepaint: inlineController.repaint,
     requestBackgroundResume: turnDispatch.requestBackgroundResume,
   });
@@ -217,20 +228,28 @@ export async function runInteractiveEntrypoint(args: {
   // otherside was closed is raised as soon as the scheduler starts. A compaction or
   // a skill fork holds fires back just like a turn does.
   startCronScheduler({ isBusy: () => runningRef.current });
-  const { registerSession, unregisterSession, touchSession, isSessionAlive } = await import(
+  const { claimSession, recordSessionSignIns, releaseSession, isSessionAlive } = await import(
     "@/engine/session/registry.ts"
   );
-  registerSession(session.id, session.cwd);
+  // A resumed session was claimed before it loaded; this renews that claim or takes a fresh one.
+  const claim = claimSession({
+    sessionId: session.id,
+    cwd: session.cwd,
+    client: "terminal",
+    clientName: null,
+  });
+  if (claim.claimed) {
+    const { letGoOfRemovedSignIns } = await import("@/engine/session/released-sign-ins.ts");
+    await letGoOfRemovedSignIns(session, broker);
+    recordSessionSignIns(session.id, session.signIns);
+  }
+  if (!claim.claimed) await appendStartupNotices([heldSessionText(session.id, claim.holder)]);
   // Reclaim paste-image caches from sessions that no longer exist, off the render path.
   const { cleanupStaleImageCaches } = await import("@/kernel/storage/paste-image-cache.ts");
   cleanupStaleImageCaches(session.id, isSessionAlive);
   // The goal indicator, resume-id, and task artifact routing resolve the active
   // session through getActiveSessionId(); populate it on the interactive path.
   setTaskOutputSession({ sessionId: session.id, cwd: session.cwd });
-  const heartbeat = setInterval(() => {
-    touchSession(session.id, session.cwd);
-  }, REGISTRY_HEARTBEAT_MS);
-  heartbeat.unref();
   await appendStartupNotices(agentFailures ?? []);
   void import("@/kernel/mcp/index.ts").then(({ mcpStartupNotices }) =>
     mcpStartupNotices(process.cwd())
@@ -240,55 +259,39 @@ export async function runInteractiveEntrypoint(args: {
       })
       .catch(() => {}),
   );
-  const showResumeHint = () => process.stdout.isTTY && hasSessionTranscript(session);
-  const writeResumeHint = async (customTitle: string | null): Promise<void> => {
-    // A kept worktree is part of the resume command: rejoining the session
-    // means re-entering its worktree.
-    const { latchedWorktreeName } = await import("@/engine/session/worktree.ts");
-    // Take the whole row before clearing: teardown leaves the cursor parked on the
-    // prompt caret, so erasing from where it stands would keep the prompt's own
-    // opening on screen with nothing after it.
-    process.stdout.write(
-      `\r${ERASE_DISPLAY_TO_END}${resumeExitText(session.id, "otherside", latchedWorktreeName(), customTitle)}`,
-    );
-  };
+  void import("@/engine/plugins/official-marketplace-startup.ts")
+    .then(({ installOfficialMarketplaceOnStartup }) => installOfficialMarketplaceOnStartup())
+    .catch(() => {});
+  if (process.stdout.isTTY) {
+    setShutdownFarewell(() => {
+      // A signal ends the process with the view still open: nothing may paint over the line.
+      inlineController.close();
+      return sessionFarewell(session);
+    });
+  }
   try {
     await inlineController.finished();
   } finally {
     // The keyboard is back in line mode, so a Ctrl+C pressed while teardown runs
-    // arrives as SIGINT: it cuts the teardown short but still leaves the way back.
-    let leaving = false;
-    claimInterrupt(() => {
-      if (leaving) return;
-      leaving = true;
-      const hinted = showResumeHint() ? writeResumeHint(null) : Promise.resolve();
-      void hinted.finally(() => process.exit(130));
-    });
+    // arrives as SIGINT and cuts the teardown short.
+    claimInterrupt(() => void requestProcessExit(130));
+    await shutdown();
     turnDispatch.dispose();
     disposeSubscribers();
     stopCronScheduler();
     deactivateBackgroundCompletions();
     deactivateUsage();
+    stopTranscriptWriter();
     stopBindingWatch();
     deactivateRemoteSync();
     stopWindowCaption();
-    clearInterval(heartbeat);
-    unregisterSession(session.id);
-    const { stopAllDesign } = await import("@/design/index.ts");
-    await stopAllDesign();
+    releaseSession(session.id);
   }
-  const hintAfterTeardown = showResumeHint();
-  await drainPendingAsyncRewakeHooks();
-  await fireConfiguredHooks(cfg, "sessionEnd", {
+  // The conversation is settled before the hooks run, so an exit cut short in one loses nothing.
+  await finalizeSession(session);
+  await fireConfiguredHooks(sessionConfig, "sessionEnd", {
     kind: "sessionEnd",
     ctx: { sessionId: session.id, cwd: session.cwd, reason: "prompt_input_exit" },
   });
-  await finalizeSession(session);
-  if (hintAfterTeardown) {
-    // Read the title back off the transcript rather than from the in-session store:
-    // resume looks up the persisted rename, so that is the one the command must name.
-    const { loadCustomSessionTitle } = await import("@/engine/session/title/store.ts");
-    await writeResumeHint(await loadCustomSessionTitle(session.id).catch(() => null));
-  }
-  process.exit(0);
+  await requestProcessExit(0);
 }

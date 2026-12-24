@@ -151,8 +151,7 @@ export interface AppendPromptHistoryInput {
 let pending: StoredEntry[] = [];
 let lastAddedEntry: StoredEntry | null = null;
 const skippedEntryKeys = new Set<string>();
-let flushTimer: ReturnType<typeof setTimeout> | null = null;
-let inFlight: Promise<void> | null = null;
+let flushScheduled = false;
 let exitHookRegistered = false;
 
 function entryKey(entry: StoredEntry): string {
@@ -178,31 +177,35 @@ async function drainPending(): Promise<void> {
   if (pending.length === 0) return;
   const path = promptHistoryPath();
   await mkdir(dirname(path), { recursive: true });
-  await withFileLock(path, async () => {
-    const batch = pending;
-    pending = [];
-    const payload = batch.map((e) => `${JSON.stringify(e)}\n`).join("");
-    try {
-      await appendFile(path, payload, { mode: 0o600 });
-    } catch {
-      pending = batch.concat(pending);
-    }
-  });
+  await withFileLock(
+    path,
+    async () => {
+      const batch = pending;
+      pending = [];
+      const payload = batch.map((e) => `${JSON.stringify(e)}\n`).join("");
+      try {
+        await appendFile(path, payload, { mode: 0o600 });
+      } catch {
+        pending = batch.concat(pending);
+      }
+    },
+    { maxWaitMs: 0 },
+  );
 }
 
 function scheduleFlush(): void {
-  if (flushTimer !== null) return;
-  flushTimer = setTimeout(() => {
-    flushTimer = null;
-    if (inFlight !== null) {
-      void inFlight.then(scheduleFlush);
-      return;
-    }
-    inFlight = drainPending().finally(() => {
-      inFlight = null;
+  if (flushScheduled) return;
+  flushScheduled = true;
+  setTimeout(async () => {
+    try {
+      await drainPending();
+    } catch {
+      // A busy lock leaves the queue intact for the next flush.
+    } finally {
+      flushScheduled = false;
       if (pending.length > 0) scheduleFlush();
-    });
-  }, FLUSH_DEBOUNCE_MS);
+    }
+  }, FLUSH_DEBOUNCE_MS).unref();
 }
 
 export async function appendPromptHistory(input: AppendPromptHistoryInput): Promise<void> {

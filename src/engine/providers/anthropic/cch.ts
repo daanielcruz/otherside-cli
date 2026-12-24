@@ -1,6 +1,7 @@
 export const CCH_PLACEHOLDER = "00000";
 
 const CCH_PREFIX = "cch=";
+const BILLING_LINE_OPENING = '"system":[{"type":"text","text":"x-anthropic-billing-header:';
 const XXH64_SEED = 0x4d659218e32a3268n;
 const LOW20_MASK = 0xfffffn;
 const MODEL_KEY = '"model":"';
@@ -49,12 +50,24 @@ function computeCchToken(buf: Buffer): string {
   return (hash & LOW20_MASK).toString(16).padStart(5, "0");
 }
 
+/**
+ * Where the billing line's own placeholder starts. The conversation can quote the
+ * same text, and it is serialized ahead of the system prompt; inside a string its
+ * quotes are escaped, so the opening of the system prompt is found only once.
+ */
+function placeholderPosition(serializedBody: string): number {
+  const line = serializedBody.lastIndexOf(BILLING_LINE_OPENING);
+  if (line === -1) return -1;
+  const text = line + BILLING_LINE_OPENING.length;
+  const end = serializedBody.indexOf('"', text);
+  const start = serializedBody.indexOf(CCH_PREFIX + CCH_PLACEHOLDER, text);
+  return start !== -1 && start < end ? start + CCH_PREFIX.length : -1;
+}
+
 export function applyCchAttestation(serializedBody: string): string {
-  const target = CCH_PREFIX + CCH_PLACEHOLDER;
-  const placeholderStart = serializedBody.indexOf(target);
-  if (placeholderStart === -1) return serializedBody;
+  const valueStart = placeholderPosition(serializedBody);
+  if (valueStart === -1) return serializedBody;
   const token = computeCchToken(Buffer.from(serializedBody, "utf8"));
-  const valueStart = placeholderStart + CCH_PREFIX.length;
   return (
     serializedBody.slice(0, valueStart) +
     token +

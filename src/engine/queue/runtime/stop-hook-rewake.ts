@@ -1,5 +1,6 @@
 import { escapeXml } from "@/engine/background/tasks/notification.ts";
 import { emitQueue } from "@/engine/queue/emit.ts";
+import type { StopCtx } from "@/kernel/hooks/events.ts";
 import { fireEntry, type HookOutcome } from "@/kernel/hooks/exec.ts";
 import { hookOutcomeText } from "@/kernel/hooks/response.ts";
 import type { CommandHookEntry } from "@/kernel/std/types/hook-entry.ts";
@@ -46,9 +47,7 @@ export interface AsyncStopHookGateInput {
   entry: CommandHookEntry;
   interactive: boolean;
   forceSyncExecution?: boolean;
-  sessionId: string;
-  /** The stopping turn was itself started by a rewake notification. */
-  stopHookActive?: boolean;
+  hookInput: StopCtx;
 }
 
 export function isAsyncStopHook(input: AsyncStopHookGateInput): boolean {
@@ -81,10 +80,7 @@ export function launchAsyncStopHook(input: AsyncStopHookGateInput): boolean {
   const run = (async (): Promise<void> => {
     let outcome: HookOutcome;
     try {
-      outcome = await fireEntry(entry, {
-        kind: "stop",
-        ctx: { sessionId: input.sessionId, stopHookActive: input.stopHookActive === true },
-      });
+      outcome = await fireEntry(entry, { kind: "stop", ctx: input.hookInput });
     } catch {
       return;
     }

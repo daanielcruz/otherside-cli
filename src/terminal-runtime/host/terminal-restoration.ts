@@ -1,5 +1,5 @@
 import { writeSync } from "node:fs";
-import { deliverClaimedInterrupt } from "@/kernel/std/proc/interrupt-claim.ts";
+import { registerTerminalRestorer } from "@/kernel/std/proc/process-shutdown.ts";
 import { C0, ESC } from "@/terminal-runtime/terminal/ansi-control.js";
 import {
   csi,
@@ -7,6 +7,7 @@ import {
   DISABLE_MODIFY_OTHER_KEYS,
 } from "@/terminal-runtime/terminal/control-sequences.js";
 import {
+  AUTO_WRAP_ON,
   CURSOR_DISPLAY_ON,
   DBP,
   DFE,
@@ -18,6 +19,7 @@ const BASE_CHARACTER_SET = `${ESC}(B${String.fromCharCode(C0.SI)}`;
 const UNBOUNDED_SCROLL_REGION = `${ESC}7${csi("r")}${ESC}8`;
 const RECOVERY_BYTES = [
   BASE_CHARACTER_SET,
+  AUTO_WRAP_ON,
   DISABLE_MODIFY_OTHER_KEYS,
   DISABLE_KITTY_KEYBOARD,
   DFE,
@@ -36,21 +38,12 @@ export function recoverTerminal(): void {
 
 let recoveryHooksReady = false;
 
-const SIGNAL_STATUS: ReadonlyArray<readonly [NodeJS.Signals, number]> = [
-  ["SIGINT", 130],
-  ["SIGTERM", 143],
-  ["SIGHUP", 129],
-];
-
 export function registerTerminalRecovery(): void {
   if (recoveryHooksReady) return;
   recoveryHooksReady = true;
   process.on("exit", recoverTerminal);
-  for (const [signal, status] of SIGNAL_STATUS) {
-    process.on(signal, () => {
-      if (signal === "SIGINT" && deliverClaimedInterrupt()) return;
-      recoverTerminal();
-      process.exit(status);
-    });
-  }
+  registerTerminalRestorer(() => {
+    if (process.stdin.isTTY) process.stdin.setRawMode(false);
+    recoverTerminal();
+  });
 }

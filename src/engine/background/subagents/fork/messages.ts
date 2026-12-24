@@ -15,6 +15,6 @@ export function buildForkMessages(
       content: composeForkSystem({ ctx, name, body, firstPrompt: prompt }),
     },
     ...(skillMessages ?? []),
-    { role: "user", content: [composeForkUserBlock(ctx.provider, prompt)] },
+    { role: "user", content: [composeForkUserBlock(ctx, prompt)] },
   ];
 }

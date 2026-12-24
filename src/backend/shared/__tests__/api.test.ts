@@ -1,17 +1,18 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { listSessionEvents, RemoteApiError, registerEnvironment } from "@/backend/shared/api.ts";
 import { saveAuth } from "@/backend/shared/auth.ts";
+import { removeScratch } from "@/kernel/std/testing/remove-scratch.ts";
 
 const originalFetch = globalThis.fetch;
 const originalRemoteHome = process.env.OTHERSIDE_REMOTE_HOME;
 let home: string | null = null;
 
-function accessToken(userId: string): string {
+function accessToken(userId: string, generation = 0): string {
   const header = Buffer.from(JSON.stringify({ alg: "none" })).toString("base64url");
-  const claims = Buffer.from(JSON.stringify({ sub: userId })).toString("base64url");
+  const claims = Buffer.from(JSON.stringify({ sub: userId, generation })).toString("base64url");
   return `${header}.${claims}.signature`;
 }
 
@@ -27,7 +28,7 @@ afterEach(() => {
   globalThis.fetch = originalFetch;
   if (originalRemoteHome === undefined) delete process.env.OTHERSIDE_REMOTE_HOME;
   else process.env.OTHERSIDE_REMOTE_HOME = originalRemoteHome;
-  if (home) rmSync(home, { recursive: true, force: true });
+  if (home) removeScratch(home);
   home = null;
 });
 
@@ -73,7 +74,7 @@ describe("session event pages", () => {
           return Response.json({
             status: "success",
             data: {
-              access_token: accessToken("account-a-renewed"),
+              access_token: accessToken("account-a", 1),
               refresh_token: "refresh-renewed",
               expires_in: 3600,
             },
@@ -103,8 +104,38 @@ describe("session event pages", () => {
     expect(refreshes).toBe(1);
     expect(bearerTokens).toEqual([
       `Bearer ${accessToken("account-a")}`,
-      `Bearer ${accessToken("account-a-renewed")}`,
+      `Bearer ${accessToken("account-a", 1)}`,
     ]);
+  });
+
+  test("never retries an account's request with another account's credential", async () => {
+    home = mkdtempSync(join(tmpdir(), "otherside-account-retry-test-"));
+    process.env.OTHERSIDE_REMOTE_HOME = home;
+    signIn("account-a");
+    const tokens: string[] = [];
+    globalThis.fetch = Object.assign(
+      async (_input: string | URL | Request, init?: RequestInit) => {
+        tokens.push(new Headers(init?.headers).get("Authorization") ?? "");
+        if (tokens.length === 1) {
+          signIn("account-b");
+          return Response.json(
+            {
+              status: "error",
+              error_code: "unauthorized",
+              message: "expired",
+              request_id: "rejected",
+            },
+            { status: 401 },
+          );
+        }
+        return Response.json({ status: "success", data: [], request_id: "retry" });
+      },
+      { preconnect: originalFetch.preconnect },
+    );
+    await expect(listSessionEvents(crypto.randomUUID())).rejects.toMatchObject({
+      code: "account_changed",
+    });
+    expect(tokens).toEqual([`Bearer ${accessToken("account-a")}`]);
   });
 
   test("names missing credentials instead of a generic rejection", async () => {
@@ -125,7 +156,7 @@ describe("session event pages", () => {
 
     expect(failure).toBeInstanceOf(RemoteApiError);
     expect((failure as RemoteApiError).code).toBe("unauthorized");
-    expect((failure as RemoteApiError).message).toBe("CLI is not paired — run /remote pair");
+    expect((failure as RemoteApiError).message).toBe("CLI is not linked — run /remote to link it");
     expect(requests).toBe(0);
   });
 });

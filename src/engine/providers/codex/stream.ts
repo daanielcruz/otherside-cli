@@ -1,8 +1,13 @@
+import { sessionQuotaAccount } from "@/engine/accounts/quota-account.ts";
+import type { ProviderRequest } from "@/engine/contract/types.ts";
+import {
+  readResponseEvents,
+  responseTextDelta,
+} from "@/engine/providers/_shared/response-events.ts";
 import { streamErrorToHttpError } from "@/engine/providers/_shared/retry.ts";
 import { toolArgumentsObject } from "@/engine/providers/_shared/streaming-json-repair.ts";
 import { usageFromOpenAi } from "@/engine/providers/_shared/usage.ts";
 import { parseCodexUsage } from "@/engine/providers/codex/usage.ts";
-import { parseSse } from "@/kernel/std/stream/sse.ts";
 import type { ProviderEvent } from "@/kernel/std/types/events.ts";
 
 const CODEX_REASONING_PLACEHOLDER = "<!-- -->";
@@ -43,7 +48,14 @@ interface CodexWebSearchStart {
 
 export async function* translateResponseCodex(
   raw: AsyncIterable<Uint8Array>,
+  request?: ProviderRequest,
 ): AsyncIterable<ProviderEvent> {
+  const errorProvider =
+    request?.ctx.provider && request.ctx.provider !== "codex"
+      ? request.ctx.provider
+      : "codex/responses";
+  // This attempt's own signer: a later attempt puts another on the context.
+  const signer = request?.ctx.signer ?? { account: sessionQuotaAccount(request?.ctx, "codex") };
   const tools = new Map<string, CodexToolBuf>();
   const webSearches = new Map<string, CodexWebSearchStart>();
   let stopReason = "stop";
@@ -56,20 +68,20 @@ export async function* translateResponseCodex(
   const itemSawText = new Set<string>();
   const itemSawReasoning = new Set<string>();
 
-  for await (const ev of parseSse(raw)) {
-    if (!ev.data) continue;
-    let data: Record<string, unknown>;
-    try {
-      data = JSON.parse(ev.data) as Record<string, unknown>;
-    } catch {
-      continue;
+  for await (const ev of readResponseEvents(raw)) {
+    const data = ev.data;
+    if (
+      ev.itemId !== undefined &&
+      ev.phase !== undefined &&
+      (ev.name === "response.output_item.added" || ev.name === "response.output_item.done")
+    ) {
+      yield { kind: "text_phase", itemId: ev.itemId, phase: ev.phase };
     }
-    const eventName = ev.event || (typeof data.type === "string" ? data.type : "");
-
-    switch (eventName) {
+    switch (ev.name) {
       case "codex.rate_limits": {
         const usage = parseCodexUsage(data);
-        if (usage) yield { kind: "usage_limits", provider: "codex", usage };
+        if (usage)
+          yield { kind: "usage_limits", provider: "codex", usage, account: signer.account };
         break;
       }
       case "response.created":
@@ -160,7 +172,7 @@ export async function* translateResponseCodex(
         if (text) {
           const itemId = String(data.item_id ?? "");
           if (itemId) itemSawText.add(itemId);
-          yield { kind: "text_delta", text };
+          yield responseTextDelta(ev, text);
         }
         break;
       }
@@ -175,10 +187,11 @@ export async function* translateResponseCodex(
               if (typeof block !== "object" || block === null) continue;
               const b = block as Record<string, unknown>;
               if (b.type === "output_text" && typeof b.text === "string" && b.text.length > 0) {
-                yield { kind: "text_delta", text: b.text };
+                yield responseTextDelta(ev, b.text);
               }
             }
           }
+          if (itemId) itemSawText.add(itemId);
           break;
         }
         if (itype === "function_call") {
@@ -270,7 +283,7 @@ export async function* translateResponseCodex(
         sawTerminal = true;
         const incompleteReason = typeof reason === "string" ? reason : "length";
         throw streamErrorToHttpError({
-          provider: "codex/responses",
+          provider: errorProvider,
           rawBody: JSON.stringify({
             error: {
               type: "api_error",
@@ -287,11 +300,11 @@ export async function* translateResponseCodex(
           ((data.response as Record<string, unknown> | undefined)?.error as
             | Record<string, unknown>
             | undefined) ?? (data.error as Record<string, unknown> | undefined);
-        const rawBody = errObj ? JSON.stringify({ error: errObj }) : ev.data;
+        const rawBody = errObj ? JSON.stringify({ error: errObj }) : ev.rawData;
         // A WebSocket error frame carries the HTTP status and headers of the failure.
         const frameHeaders = stringHeaders(data.headers);
         throw streamErrorToHttpError({
-          provider: "codex/responses",
+          provider: errorProvider,
           rawBody,
           ...(typeof data.status === "number" ? { fallbackStatus: data.status } : {}),
           ...(frameHeaders !== undefined ? { headers: frameHeaders } : {}),
@@ -309,7 +322,7 @@ export async function* translateResponseCodex(
 
   if (!sawTerminal) {
     throw streamErrorToHttpError({
-      provider: "codex/responses",
+      provider: errorProvider,
       rawBody: JSON.stringify({
         error: {
           type: "api_error",

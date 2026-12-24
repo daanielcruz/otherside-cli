@@ -27,6 +27,24 @@ describe("agent inbox addressing", () => {
     expect(dequeue("session-1")?.message).toBe("from id");
   });
 
+  test("delivers main-directed messages through its registered wake handler", () => {
+    const received: string[] = [];
+    const unregister = registerMainAgent("session-1", (message) => {
+      received.push(addressedMessageText(message));
+    });
+
+    expect(enqueue("main", "review ready", "msg-parent", "worker-1").delivered).toBe(true);
+    expect(enqueue("session-1", "more detail", undefined, "worker-2").delivered).toBe(true);
+    expect(received).toEqual([
+      "[From worker-1 · Reply to msg-parent]\nreview ready",
+      "[From worker-2]\nmore detail",
+    ]);
+    expect(dequeue("session-1")).toBeNull();
+
+    unregister();
+    expect(enqueue("main", "too late").delivered).toBe(false);
+  });
+
   test("delivers running-agent messages through its turn-boundary handler", () => {
     const delivered: string[] = [];
     const unregister = registerAgent("worker-1", (message) => {

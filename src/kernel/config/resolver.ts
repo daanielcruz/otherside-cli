@@ -1,6 +1,7 @@
 import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { loadConfigSync, type UserConfig } from "@/kernel/config/config.ts";
+import { heldSettingsFiles } from "@/kernel/config/project-trust.ts";
 import { SETTING_REGISTRY } from "@/kernel/config/registry.ts";
 import {
   projectSettingsPath,
@@ -49,7 +50,9 @@ export class ManagedPolicyError extends Error {
  * later scopes override (or set-union) earlier ones, and `policy` is a read-only
  * ceiling because it sits last in SCOPE_PRECEDENCE. The user base is already
  * normalized + migrated by loadConfigSync; project/local/session values are
- * validated per-key, while managed policy failures stop resolution.
+ * validated per-key, while managed policy failures stop resolution. While the
+ * folder is untrusted, its own files set only what each descriptor's
+ * `beforeTrust` lets through.
  */
 export function resolveConfig(cwd: string, sessionOverride?: Partial<UserConfig>): UserConfig {
   const result = { ...loadConfigSync() };
@@ -60,6 +63,7 @@ export function resolveConfig(cwd: string, sessionOverride?: Partial<UserConfig>
     session: (sessionOverride ?? {}) as Record<string, unknown>,
     policy: readPolicyRaw(),
   };
+  const heldScopes: ReadonlySet<SettingScope> = new Set(heldSettingsFiles(cwd));
 
   for (const scope of SCOPE_PRECEDENCE) {
     if (scope === "user") continue;
@@ -70,7 +74,11 @@ export function resolveConfig(cwd: string, sessionOverride?: Partial<UserConfig>
       if (!desc.scopes.includes(scope)) continue;
       const rawVal = raw[desc.key];
       if (rawVal === undefined) continue;
-      const validated = desc.validate ? desc.validate(rawVal) : rawVal;
+      const checked = desc.validate ? desc.validate(rawVal) : rawVal;
+      const validated =
+        heldScopes.has(scope) && checked !== undefined && desc.beforeTrust
+          ? desc.beforeTrust(checked)
+          : checked;
       if (validated === undefined) continue;
 
       const target = result as Record<string, unknown>;
@@ -121,7 +129,7 @@ export function policySettingsSources(): { file: string; dropDir: string }[] {
 const MANAGED_SETTINGS_FILE = "managed-settings.json";
 const MANAGED_SETTINGS_DROP_DIR = "managed-settings.d";
 
-function readPolicyRaw(): Record<string, unknown> {
+export function readPolicyRaw(): Record<string, unknown> {
   const out: Record<string, unknown> = {};
   for (const source of policySettingsSources()) {
     mergeJsonFile(out, source.file);

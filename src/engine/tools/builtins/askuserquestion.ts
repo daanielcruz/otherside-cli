@@ -3,6 +3,7 @@ import { AskUserQuestionSchema } from "@/engine/tools/dynamic/AskUserQuestion.ts
 import { askGroup, type GroupQuestion, type QuestionOption } from "@/kernel/channels/ask.ts";
 import type { ToolCall, ToolResult, ToolResultMeta } from "@/kernel/std/types/message.ts";
 import type { RequestContext } from "@/kernel/std/types/request.ts";
+import { armDialogNotification } from "@/terminal-runtime";
 
 interface InputQuestion {
   question?: unknown;
@@ -74,7 +75,12 @@ export const AskUserQuestion: ToolHandler = {
       return err(call.id, "no valid questions provided");
     }
 
-    const result = await askGroup(questions);
+    const cancelNotification = armDialogNotification({
+      hook_event_name: "Notification",
+      message: "Otherside needs your permission",
+      notification_type: "permission_prompt",
+    });
+    const result = await askGroup(questions).finally(cancelNotification);
     if (result.declined) {
       if (result.reason === "chat") {
         return ok(

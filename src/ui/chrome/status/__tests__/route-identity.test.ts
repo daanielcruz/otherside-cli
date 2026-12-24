@@ -8,11 +8,11 @@ registerAllProviders();
 
 const MIRRORED: BrokerState = {
   provider: "codex",
-  model: "gpt-5.6-terra",
+  model: "gpt-6.1-terra",
   effort: "high",
   fastMode: false,
   permissionMode: "default",
-  orchestrationMode: "disabled",
+  multiProvider: false,
 };
 
 const LIVE: BrokerState = {
@@ -24,7 +24,7 @@ const LIVE: BrokerState = {
 describe("chrome route identity", () => {
   it("answers from the live broker, not the store mirror it may be ahead of", () => {
     dispatch({ type: "engine/setSlice", key: "broker", value: MIRRORED });
-    expect(readStringViewBrokerState().model).toBe("gpt-5.6-terra");
+    expect(readStringViewBrokerState().model).toBe("gpt-6.1-terra");
 
     const live = new Broker(LIVE, {
       findModel: (route) => ({ provider: route.provider }),
@@ -42,6 +42,6 @@ describe("chrome route identity", () => {
     expect(readStringViewBrokerState().permissionMode).not.toBe(MIRRORED.permissionMode);
 
     live.release();
-    expect(readStringViewBrokerState().model).toBe("gpt-5.6-terra");
+    expect(readStringViewBrokerState().model).toBe("gpt-6.1-terra");
   });
 });

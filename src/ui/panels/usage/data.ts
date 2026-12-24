@@ -1,3 +1,5 @@
+import { sessionQuotaAccount } from "@/engine/accounts/quota-account.ts";
+import type { SessionSignInRef } from "@/engine/accounts/session-sign-in.ts";
 import { listProviderConfigs } from "@/engine/contract/registry.ts";
 import type {
   AnthropicRateLimitUsage,
@@ -7,7 +9,20 @@ import type { AntigravityUsage } from "@/engine/providers/antigravity/usage.ts";
 import type { CodexUsage } from "@/engine/providers/codex/usage.ts";
 import type { DeepseekBalance } from "@/engine/providers/deepseek/usage.ts";
 import { type KimiUsage, type KimiUsageRow } from "@/engine/providers/kimi/usage.ts";
-import type { RoutingUsageSnapshot } from "@/engine/session/usage/limits.ts";
+import type { LoadState } from "@/engine/session/usage/account.ts";
+
+export {
+  beginUsageLoad,
+  type LoadState,
+  restartUsageLoad,
+} from "@/engine/session/usage/account.ts";
+
+import { mapWindowOrFamilyLabel } from "@/engine/session/usage/format.ts";
+import {
+  isRoutingStateBlocking,
+  type RoutingUsageSnapshot,
+  type RoutingUsageState,
+} from "@/engine/session/usage/limits.ts";
 import type { PlanQuotaData } from "@/engine/session/usage/plan-quota.ts";
 import {
   emptyProviderUsage,
@@ -16,20 +31,17 @@ import {
   type UsageByProvider,
 } from "@/engine/session/usage/provider.ts";
 import type { ProviderCooldownRecord } from "@/engine/session/usage/provider-health.ts";
+import { confirmedQuotaScopes } from "@/engine/session/usage/provider-routeability.ts";
+import { isRoutingUsageExpired } from "@/engine/session/usage/routing-usage-normalize.ts";
 import { QUOTA_BLOCK_PCT } from "@/engine/session/usage/thresholds.ts";
 import { type ProviderId, providerDisplayName } from "@/kernel/std/types/provider-ids.ts";
 
 import { type HintAction, hintChord, hintFor, type PanelHint } from "@/ui/chrome/panel-hints.ts";
 import { Color, type ColorValue } from "@/ui/theme/theme.ts";
 
-export type UsageTab = "general" | ProviderId;
-export type UsageInitialTab = "general" | "per_provider" | "current" | ProviderId;
-
-export type LoadState<T> =
-  | { status: "idle"; data: T | null }
-  | { status: "loading"; data: T | null }
-  | { status: "loaded"; data: T | null }
-  | { status: "error"; data: T | null; message: string };
+type BaseTab = "general" | "history" | ProviderId;
+export type UsageTab = BaseTab | `${ProviderId}:${string}`;
+export type UsageInitialTab = BaseTab | "per_provider" | "current";
 
 export type AnthropicUsageLoadState = LoadState<AnthropicUsage>;
 export type CodexUsageLoadState = LoadState<CodexUsage>;
@@ -37,18 +49,6 @@ export type AntigravityUsageLoadState = LoadState<AntigravityUsage>;
 export type PlanQuotaLoadState = LoadState<PlanQuotaData>;
 export type KimiUsageLoadState = LoadState<KimiUsage>;
 export type DeepseekBalanceLoadState = LoadState<DeepseekBalance>;
-
-export function restartUsageLoad<T>(current: LoadState<T>): LoadState<T> {
-  return { status: "idle", data: current.data };
-}
-
-export function beginUsageLoad<T>(current: LoadState<T>): LoadState<T> {
-  return { status: "loading", data: current.data };
-}
-
-export function failUsageLoad<T>(current: LoadState<T>, message: string): LoadState<T> {
-  return { status: "error", data: current.data, message };
-}
 
 const XAI_QUOTA_DISPLAY_PCT = 95;
 
@@ -69,11 +69,14 @@ export function activityRows(usage: ProviderUsageTotals): UsageRow[] {
   ];
 }
 
-export function providerRows(current: UsageByProvider, allTime: UsageByProvider): UsageRow[] {
-  const ids = listProviderConfigs()
+export function usageProviderIds(): ProviderId[] {
+  return listProviderConfigs()
     .map((c) => c.provider.id)
     .filter((id) => id !== "openai");
-  return ids.map((provider) => {
+}
+
+export function providerRows(current: UsageByProvider, allTime: UsageByProvider): UsageRow[] {
+  return usageProviderIds().map((provider) => {
     const currentUsage = current[provider] ?? emptyProviderUsage();
     const allTimeUsage = allTime[provider] ?? emptyProviderUsage();
     return {
@@ -95,45 +98,64 @@ export function cooldownRows(cooldowns: ProviderCooldownRecord[]): UsageRow[] {
   ];
 }
 
-export function blockedRoutingRows(snapshot: RoutingUsageSnapshot): UsageRow[] {
-  const blocks: string[] = [];
-  const warnings: string[] = [];
-  for (const [providerId, state] of Object.entries(snapshot.byProvider)) {
-    if (!state) continue;
-    const label = providerDisplayName(providerId as ProviderId);
-    if (state.balanceStatus === "exhausted") {
-      blocks.push(`${label} balance exhausted`);
-      continue;
-    }
-    const tracked = state.trackingStatus === "tracked" || state.trackingStatus === "partial";
-    const utilization = state.utilizationPct;
-    const isRoutingBlock =
-      tracked &&
-      state.balanceStatus !== "available" &&
-      utilization !== undefined &&
-      utilization >= QUOTA_BLOCK_PCT;
-    if (isRoutingBlock) {
-      blocks.push(`${label} ${Math.floor(utilization)}%`);
-      continue;
+/** What blocks routing in the snapshot taken for `session`. */
+export function blockedRoutingRows(
+  snapshot: RoutingUsageSnapshot,
+  session?: SessionSignInRef | null,
+): UsageRow[] {
+  const blocks = new Set<string>();
+  const warnings = new Set<string>();
+  function observe(provider: ProviderId, label: string, state: RoutingUsageState): void {
+    const pct = state.utilizationPct;
+    if (isRoutingStateBlocking(state)) {
+      const detail =
+        pct !== undefined && pct >= QUOTA_BLOCK_PCT ? `${Math.floor(pct)}%` : "limit reached";
+      blocks.add(`${label} ${detail}`);
+      return;
     }
     if (
-      providerId === "xai" &&
-      tracked &&
-      utilization !== undefined &&
-      utilization >= XAI_QUOTA_DISPLAY_PCT &&
-      utilization < QUOTA_BLOCK_PCT
-    ) {
-      warnings.push(`${label} ${Math.floor(utilization)}%`);
+      provider === "xai" &&
+      (state.trackingStatus === "tracked" || state.trackingStatus === "partial") &&
+      pct !== undefined &&
+      pct >= XAI_QUOTA_DISPLAY_PCT &&
+      pct < QUOTA_BLOCK_PCT
+    )
+      warnings.add(`${label} ${Math.floor(pct)}%`);
+  }
+
+  for (const provider of Object.keys(snapshot.byProvider) as ProviderId[]) {
+    const name = providerDisplayName(provider);
+    const scopes = snapshot.byProviderScope?.[provider];
+    if (!scopes) {
+      const state = snapshot.byProvider[provider];
+      if (state) observe(provider, name, state);
+      continue;
+    }
+    for (const { applicability, routing } of confirmedQuotaScopes(
+      sessionQuotaAccount(session, provider),
+      Object.values(scopes),
+    )) {
+      if (!routing || applicability.type === "informational" || isRoutingUsageExpired(routing))
+        continue;
+      let label = name;
+      if (applicability.type === "family")
+        label += ` · ${mapWindowOrFamilyLabel(applicability.id)}`;
+      if (applicability.type === "model") label += ` · ${applicability.id}`;
+      observe(provider, label, routing);
     }
   }
-  const rows: UsageRow[] = [];
-  if (blocks.length > 0) {
-    rows.push({ label: "Quota blocks", value: blocks.join(" · "), valueColor: Color.error });
-  }
-  if (warnings.length > 0) {
-    rows.push({ label: "Quota warnings", value: warnings.join(" · "), valueColor: Color.warning });
-  }
-  return rows;
+  return [
+    ...Array.from(blocks, (value, index) => ({
+      label: index === 0 ? "Quota blocks" : "",
+      value,
+      valueColor: Color.error,
+    })),
+    ...Array.from(warnings, (value, index) => ({
+      label: index === 0 ? "Quota warnings" : "",
+      value,
+      valueColor: Color.warning,
+    })),
+  ];
 }
 
 function formatCooldownRecord(record: ProviderCooldownRecord): string {
@@ -170,7 +192,7 @@ export function formatUsageResetText(
   const minutes = date.getMinutes();
   const hoursUntilReset = (date.getTime() - now.getTime()) / 3_600_000;
   const timeZone = getShortTimeZone(date);
-  if (hoursUntilReset > 24) {
+  if (hoursUntilReset > 24 || date.toDateString() !== now.toDateString()) {
     const resetText = showTime
       ? formatResetDateTime(date, now, minutes)
       : formatResetDate(date, now);
@@ -211,7 +233,7 @@ export function withTimezone(value: string, showTimezone: boolean, timeZone: str
 
 import { getShortTimeZone } from "@/kernel/std/intl.ts";
 
-export function initialUsageTab(initialTab: UsageInitialTab, current: ProviderId): UsageTab {
+export function initialUsageTab(initialTab: UsageInitialTab, current: ProviderId): BaseTab {
   return initialTab === "per_provider" || initialTab === "current" ? current : initialTab;
 }
 
@@ -251,6 +273,24 @@ export function formatTokenCount(value: number): string {
 /** Footer hints from the shared dictionary, so /usage phrases actions like every panel. */
 export function usageFooterHints({ canRefresh }: { canRefresh: boolean }): [string, string][] {
   const hints: HintAction[] = ["switch", ...(canRefresh ? (["refresh"] as const) : []), "close"];
+  return hints.map((action) => hintPair(hintFor(action)));
+}
+
+/** The history tab's hints: from the tabs, down reaches the period; on it, the value changes. */
+export function historyFooterHints({
+  periodFocused,
+  paged,
+}: {
+  periodFocused: boolean;
+  paged: boolean;
+}): [string, string][] {
+  const focusHints: HintAction[] = periodFocused ? ["change", "tabs"] : ["switch", "return"];
+  const hints: HintAction[] = [
+    ...focusHints,
+    ...(paged ? (["pageScroll"] as const) : []),
+    "refresh",
+    "close",
+  ];
   return hints.map((action) => hintPair(hintFor(action)));
 }
 

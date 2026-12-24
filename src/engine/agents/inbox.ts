@@ -1,3 +1,6 @@
+import { escapeXml } from "@/engine/background/tasks/notification.ts";
+import { decodeTaskNoticeXml } from "@/engine/session/transcript/record-format.ts";
+
 export interface InboxMessage {
   id: string;
   to: string;
@@ -8,19 +11,67 @@ export interface InboxMessage {
   delivered: boolean;
 }
 
+/** A message with the sender and the message it answers, as its addressed text names them. */
+export interface AddressedMessage {
+  message: string;
+  from?: string | undefined;
+  replyTo?: string | undefined;
+}
+
+const FROM_MARK = "From ";
+const REPLY_MARK = "Reply to ";
+const MARK_SEPARATOR = " · ";
+const MARKS_OPEN = "[";
+const MARKS_CLOSE = "]\n";
+
 /**
  * How a delivered message reads to the agent receiving it. An agent that cannot tell
  * who wrote to it cannot answer them, so the sender leads whenever one is known.
  */
-export function addressedMessageText(message: {
-  message: string;
-  from?: string | undefined;
-  replyTo?: string | undefined;
-}): string {
+export function addressedMessageText(message: AddressedMessage): string {
   const marks: string[] = [];
-  if (message.from !== undefined) marks.push(`From ${message.from}`);
-  if (message.replyTo !== undefined) marks.push(`Reply to ${message.replyTo}`);
-  return marks.length === 0 ? message.message : `[${marks.join(" · ")}]\n${message.message}`;
+  if (message.from !== undefined) marks.push(`${FROM_MARK}${message.from}`);
+  if (message.replyTo !== undefined) marks.push(`${REPLY_MARK}${message.replyTo}`);
+  return marks.length === 0
+    ? message.message
+    : `${MARKS_OPEN}${marks.join(MARK_SEPARATOR)}${MARKS_CLOSE}${message.message}`;
+}
+
+/**
+ * The inverse of `addressedMessageText`, for text known to have been addressed by it.
+ * Text that opens with no marks reads as a message from no one in particular.
+ */
+export function readAddressedMessageText(text: string): AddressedMessage {
+  const close = text.indexOf(MARKS_CLOSE);
+  if (!text.startsWith(MARKS_OPEN) || close === -1) return { message: text };
+  const read: AddressedMessage = { message: text.slice(close + MARKS_CLOSE.length) };
+  for (const mark of text.slice(MARKS_OPEN.length, close).split(MARK_SEPARATOR)) {
+    if (mark.startsWith(FROM_MARK)) read.from = mark.slice(FROM_MARK.length);
+    else if (mark.startsWith(REPLY_MARK)) read.replyTo = mark.slice(REPLY_MARK.length);
+    else return { message: text };
+  }
+  return read;
+}
+
+export function inboxMessageNotification(message: InboxMessage): string {
+  return [
+    "<agent-message>",
+    `<message-id>${escapeXml(message.id)}</message-id>`,
+    `<summary>${escapeXml(addressedMessageText(message))}</summary>`,
+    "</agent-message>",
+  ].join("\n");
+}
+
+const INBOX_NOTIFICATION =
+  /^<agent-message>\n<message-id>[^<]*<\/message-id>\n<summary>([\s\S]*)<\/summary>\n<\/agent-message>$/;
+
+/**
+ * The inverse of `inboxMessageNotification`: the addressed text the notification
+ * delivered, or null when it delivered no message.
+ */
+export function readInboxMessageNotification(notification: string): string | null {
+  const summary = INBOX_NOTIFICATION.exec(notification)?.[1];
+  return summary === undefined ? null : (decodeTaskNoticeXml(summary) ?? "");
 }
 
 export type InboxFailureCode = "unknown_recipient" | "inbox_unavailable";
@@ -33,7 +84,7 @@ type DeliveryHandler = (message: InboxMessage) => void;
 
 // Addressing is id-only. "main" is the one reserved address — the standing
 // channel to the main conversation, not an agent name.
-const MAIN_ADDRESS = "main";
+export const MAIN_ADDRESS = "main";
 const queues = new Map<string, InboxMessage[]>();
 const deliveryHandlers = new Map<string, DeliveryHandler>();
 let mainAgentId: string | null = null;
@@ -44,10 +95,9 @@ function nextId(): string {
   return `msg_${Date.now()}_${counter.toString(36)}`;
 }
 
-export function registerMainAgent(agentId: string): () => void {
-  if (!queues.has(agentId)) queues.set(agentId, []);
+export function registerMainAgent(agentId: string, onMessage?: DeliveryHandler): () => void {
   mainAgentId = agentId;
-  return () => unregisterAgent(agentId);
+  return registerAgent(agentId, onMessage);
 }
 
 export function registerAgent(agentId: string, onMessage?: DeliveryHandler): () => void {

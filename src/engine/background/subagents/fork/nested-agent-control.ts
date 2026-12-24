@@ -21,6 +21,7 @@ export function createNestedBackgroundController(
   callId: string,
   run: TaskRunRef,
   parentSignal: AbortSignal | undefined,
+  ownerId: string,
 ): NestedControllerRegistration {
   let backgrounded = false;
   let resolve: (() => void) | undefined;
@@ -46,6 +47,7 @@ export function createNestedBackgroundController(
       resolve?.();
     },
     isBackgrounded: () => backgrounded,
+    ownerId,
     abort: () => abortController.abort(new AbortError()),
     taskId: run.taskId,
     signaled,

@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, jest } from "bun:test";
 import {
   type PromptCacheDiagnosticRecord,
   resetPromptCacheDiagnosticsForTests,
@@ -7,11 +7,13 @@ import {
 import { registerProviderConfig, unregisterProviderConfig } from "@/engine/contract/registry.ts";
 import type { ProviderConfig, RetryDecision } from "@/engine/contract/types.ts";
 import { isRetryableNetworkError } from "@/engine/providers/_shared/retry.ts";
+import { clearRoutingUsage } from "@/engine/session/usage/limits.ts";
 import {
   clearProviderCooldowns,
   DEFAULT_PROVIDER_COOLDOWN_MS,
   getProviderCooldown,
 } from "@/engine/session/usage/provider-health.ts";
+import { providerRouteability } from "@/engine/session/usage/provider-routeability.ts";
 import { classifyProviderError } from "@/engine/transport/_infra/classify/classify.ts";
 import { StreamSilenceError } from "@/kernel/std/stream/idle-timeout.ts";
 import { ProviderHttpError } from "@/kernel/std/types/error-meta.ts";
@@ -23,10 +25,39 @@ import {
   DEFAULT_RETRY_BUDGET_MS,
   isContentEvent,
   retryBudgetExhausted,
+  STARTED_REPLY_MAX_ATTEMPTS,
   STREAM_SILENCE_MIN_ATTEMPTS,
   type StreamRunner,
   streamWithRetry,
 } from "../retry.ts";
+
+it("preserves the exhausted request's structured classification and cause", async () => {
+  const original = new ProviderHttpError({
+    provider: "anthropic",
+    status: 503,
+    body: JSON.stringify({ error: { type: "api_error", message: "fixture unavailable" } }),
+  });
+  const runner = createRetryRunner({
+    events: async function* () {
+      yield { kind: "message_start" as const };
+      throw original;
+    },
+    recoverableError: () => ({ kind: "retry", delayMs: 0 }),
+  });
+  const request = { provider: "anthropic", model: "fixture-model" } as RequestContext;
+  const failure = await collect(streamWithRetry(request, runner, {}, { maxAttempts: 1 })).then(
+    () => null,
+    (error: unknown) => error,
+  );
+  expect(failure).toMatchObject({
+    cause: original,
+    meta: {
+      errorClass: "api-retryable-exhausted",
+      rawDetail: "fixture unavailable",
+      providerContext: { provider: "anthropic", model: "fixture-model", status: 503, attempt: 1 },
+    },
+  });
+});
 
 const originalPromptCacheDiagnostics = process.env.OTHERSIDE_PROMPT_CACHE_DIAG;
 
@@ -79,6 +110,34 @@ async function collect(it: AsyncIterable<ProviderEvent>): Promise<ProviderEvent[
   const out: ProviderEvent[] = [];
   for await (const ev of it) out.push(ev);
   return out;
+}
+
+/**
+ * Runs `run` on a fake clock: whenever it has gone as far as it can, the clock
+ * moves to its next timer, such as the second a silent stream waits before it
+ * is retried.
+ */
+async function onFakeClock<T>(run: () => Promise<T>): Promise<T> {
+  jest.useFakeTimers();
+  try {
+    let settled = false;
+    const outcome = run();
+    const settle = (): void => {
+      settled = true;
+    };
+    outcome.then(settle, settle);
+    while (!settled) {
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      if (!settled && jest.getTimerCount() > 0) jest.advanceTimersToNextTimer();
+    }
+    return await outcome;
+  } finally {
+    jest.useRealTimers();
+  }
+}
+
+function collectOnFakeClock(it: AsyncIterable<ProviderEvent>): Promise<ProviderEvent[]> {
+  return onFakeClock(() => collect(it));
 }
 
 function errorWithCode(message: string, code: string): Error & { code: string } {
@@ -196,7 +255,7 @@ describe("streamWithRetry resume policy", () => {
     expect(events.filter((e) => e.kind === "text_delta").length).toBe(1);
   });
 
-  it("exhausts retries on repeated mid-content failures — one stream_reset per attempt, then throws", async () => {
+  it("exhausts a lower attempt limit on repeated mid-content failures — one stream_reset per attempt, then throws", async () => {
     let calls = 0;
     const provider = createRetryRunner({
       events: async function* (): AsyncIterable<ProviderEvent> {
@@ -210,19 +269,19 @@ describe("streamWithRetry resume policy", () => {
     let thrown: unknown = null;
     try {
       for await (const ev of streamWithRetry(ctx, provider, () => ({}), {
-        maxAttempts: 3,
+        maxAttempts: 2,
       })) {
         events.push(ev);
       }
     } catch (err) {
       thrown = err;
     }
-    expect(calls).toBe(3);
+    expect(calls).toBe(2);
     // Terminal exhaustion throws (caught by the dispatch-loop error modal);
     // it must NOT yield a soft error event on top of the throw.
     expect(thrown).toBeInstanceOf(Error);
-    expect(events.filter((e) => e.kind === "stream_reset").length).toBe(3);
-    expect(events.filter((e) => e.kind === "retry_status").length).toBe(2);
+    expect(events.filter((e) => e.kind === "stream_reset").length).toBe(2);
+    expect(events.filter((e) => e.kind === "retry_status").length).toBe(1);
     expect(events.some((e) => e.kind === "error")).toBe(false);
   });
 
@@ -349,6 +408,28 @@ describe("rate-limit (429/529) classification and exhaustion", () => {
     expect(cooldown!.untilEpochMs - cooldown!.observedAtEpochMs).toBe(DEFAULT_PROVIDER_COOLDOWN_MS);
   });
 
+  it("a provider's lower attempt bound on 429 ends through the same rate-limit exhaustion", async () => {
+    let calls = 0;
+    const provider = createRetryRunner({
+      // biome-ignore lint/correctness/useYield: throws before any yield
+      events: async function* (): AsyncIterable<ProviderEvent> {
+        calls += 1;
+        throw http429();
+      },
+      recoverableError: (err, requestCtx, attempt) => {
+        const decision = classifyWithoutDelay(err, requestCtx, attempt);
+        return decision.kind === "retry" ? { ...decision, maxAttempts: 2 } : decision;
+      },
+    });
+    const events = await collect(streamWithRetry(ctx, provider, () => ({}), { baseDelayMs: 0 }));
+    expect(calls).toBe(2);
+    expect(events.filter((event) => event.kind === "retry_status")).toMatchObject([
+      { attempt: 1, maxAttempts: 2 },
+    ]);
+    expect(events.at(-1)).toMatchObject({ kind: "quota_exhausted", reason: "rate_limited" });
+    expect(getProviderCooldown(ctx.provider, ctx.model)?.reason).toBe("rate_limited");
+  });
+
   it("hard quota 429: ProviderHttpError with quotaExhausted:true and quotaResetEpochMs does not mark cooldown", async () => {
     const resetEpochMs = Date.now() + 26 * 60 * 60 * 1000;
     const provider = createRetryRunner({
@@ -375,6 +456,71 @@ describe("rate-limit (429/529) classification and exhaustion", () => {
     expect((last as { reason?: string }).reason).toBe("quota");
     expect((last as { resetEpochMs?: number }).resetEpochMs).toBe(resetEpochMs);
     expect(getProviderCooldown(ctx.provider, ctx.model)).toBeNull();
+  });
+
+  it("hard quota 429 with a reset keeps the refused model exhausted for the routes that read quota", async () => {
+    const refused = { provider: "codex", model: "gpt-6-astra" } as RequestContext;
+    const provider = createRetryRunner({
+      // biome-ignore lint/correctness/useYield: throws before any yield
+      events: async function* (): AsyncIterable<ProviderEvent> {
+        throw new ProviderHttpError({
+          provider: "/v1/responses",
+          status: 429,
+          body: rateLimitBody,
+          quotaExhausted: true,
+          quotaResetEpochMs: Date.now() + 60 * 60 * 1000,
+        });
+      },
+      recoverableError: classifyWithoutDelay,
+    });
+    try {
+      expect(providerRouteability("codex", undefined, refused.model).quotaBlocked).toBe(false);
+      await collect(streamWithRetry(refused, provider, () => ({}), { maxAttempts: 1 }));
+
+      expect(providerRouteability("codex", undefined, refused.model).quotaBlocked).toBe(true);
+      expect(providerRouteability("codex", undefined, "gpt-6.2-sol").quotaBlocked).toBe(false);
+    } finally {
+      clearRoutingUsage("codex");
+    }
+  });
+
+  it("exhausting retries on an overloaded model cools down only that model", async () => {
+    const provider = createRetryRunner({
+      // biome-ignore lint/correctness/useYield: throws before any yield
+      events: async function* (): AsyncIterable<ProviderEvent> {
+        throw new ProviderHttpError({
+          provider: "/v1/messages",
+          status: 529,
+          body: '{"error":{"type":"overloaded_error","message":"Overloaded"}}',
+        });
+      },
+      recoverableError: classifyWithoutDelay,
+    });
+    const events = await collect(
+      streamWithRetry(ctx, provider, () => ({}), { maxAttempts: 2, baseDelayMs: 0 }),
+    );
+    expect(events.at(-1)).toMatchObject({ kind: "quota_exhausted", reason: "rate_limited" });
+    expect(getProviderCooldown(ctx.provider, ctx.model)?.model).toBe(ctx.model);
+    expect(getProviderCooldown(ctx.provider, "other-model")).toBeNull();
+  });
+
+  it("an overload whose wait outlasts the retries cools down only that model", async () => {
+    const provider = createRetryRunner({
+      // biome-ignore lint/correctness/useYield: throws before any yield
+      events: async function* (): AsyncIterable<ProviderEvent> {
+        throw new ProviderHttpError({
+          provider: "/v1/messages",
+          status: 529,
+          body: '{"error":{"type":"overloaded_error","message":"Overloaded"}}',
+          retryAfterHeader: "120",
+        });
+      },
+      recoverableError: classifyWithoutDelay,
+    });
+    const events = await collect(streamWithRetry(ctx, provider, () => ({})));
+    expect(events.at(-1)).toMatchObject({ kind: "quota_exhausted", reason: "rate_limited" });
+    expect(getProviderCooldown(ctx.provider, ctx.model)?.model).toBe(ctx.model);
+    expect(getProviderCooldown(ctx.provider, "other-model")).toBeNull();
   });
 
   it("exhausting the retry budget on a non-429 error still throws raw", async () => {
@@ -500,16 +646,25 @@ describe("StreamSilenceError classification", () => {
     expect(decision.reason).toContain("content stream idle 180000ms — reconnecting");
   });
 
-  it("fails content-level idle timeouts when transport keepalives prove the socket is alive", () => {
+  it("reconnects once, then fails content-level idle timeouts when the request's keepalives prove the socket is alive", () => {
     const providerId = "keepalive-classifier-test" as ProviderId;
     registerKeepaliveClassifierProvider(providerId);
 
     try {
-      const decision = classifyProviderError(new StreamSilenceError(600_000, "content"), {
+      const first = classifyProviderError(new StreamSilenceError(600_000, "content", true), {
         provider: providerId,
+        attempt: 1,
       });
-      expect(decision.kind).toBe("fail");
-      expect(decision.reason).toBe(
+      expect(first.kind).toBe("retry");
+      expect(first.reason).toBe(
+        "content stream idle 600000ms — reconnecting on a fresh connection",
+      );
+      const second = classifyProviderError(new StreamSilenceError(600_000, "content", true), {
+        provider: providerId,
+        attempt: 2,
+      });
+      expect(second.kind).toBe("fail");
+      expect(second.reason).toBe(
         "content stream idle 600000ms — aborting (live connection, no model output)",
       );
     } finally {
@@ -531,7 +686,7 @@ describe("StreamSilenceError classification", () => {
           return {
             next: async (): Promise<IteratorResult<ProviderEvent>> => {
               calls += 1;
-              throw new StreamSilenceError(600_000, "content");
+              throw new StreamSilenceError(600_000, "content", true);
             },
           };
         },
@@ -547,10 +702,11 @@ describe("StreamSilenceError classification", () => {
     });
 
     try {
-      const events = await collect(streamWithRetry(localCtx, provider, {}));
-      expect(calls).toBe(1);
-      expect(events).toHaveLength(1);
-      expect(events[0]).toMatchObject({
+      const events = await collectOnFakeClock(streamWithRetry(localCtx, provider, {}));
+      expect(calls).toBe(2);
+      expect(localCtx.freshConnection).toBe(true);
+      expect(events.filter((event) => event.kind === "error")).toHaveLength(1);
+      expect(events.at(-1)).toMatchObject({
         kind: "error",
         error: "content stream idle 600000ms — aborting (live connection, no model output)",
         meta: {
@@ -561,7 +717,7 @@ describe("StreamSilenceError classification", () => {
           providerContext: {
             provider: providerId,
             model: "keepalive-test-model",
-            attempt: 1,
+            attempt: 2,
           },
         },
       });
@@ -578,7 +734,7 @@ describe("streamWithRetry surfaced guidance", () => {
       status: 409,
       body: '{"error":{"message":"session is not active"}}',
     }),
-    Object.assign(new Error("Cloud initialize timed out"), { name: "TimeoutError" }),
+    Object.assign(new Error("Connection initialize timed out"), { name: "TimeoutError" }),
   ]) {
     it(`shows the provider's guidance for ${failure.name}`, async () => {
       const guidance = "The session stopped. Send a new message to continue.";
@@ -643,10 +799,76 @@ describe("streamWithRetry fresh-connection marking", () => {
       },
       recoverableError: classifyWithoutDelay,
     });
-    await collect(streamWithRetry(localCtx, provider, () => ({}), { baseDelayMs: 0 }));
+    await collectOnFakeClock(streamWithRetry(localCtx, provider, () => ({}), { baseDelayMs: 0 }));
     expect(seen[0]).toBeUndefined();
     expect(seen[1]).toBe(true);
     expect(localCtx.freshConnection).toBe(true);
+  });
+
+  function timedOutOpenings() {
+    const request: RequestContext = {
+      provider: "codex",
+      model: "gpt-6.3-astra",
+      sessionId: "opening-timeout",
+      cwd: "/workspace",
+      effort: null,
+      permissionMode: "default",
+    };
+    const fresh: Array<boolean | undefined> = [];
+    const provider = createRetryRunner({
+      onStart: (attempt) => fresh.push(attempt.freshConnection),
+      events: async function* (): AsyncIterable<ProviderEvent> {
+        if (fresh.length <= 2) throw new Error("Opening handshake has timed out");
+        yield { kind: "text_delta", text: "recovered" };
+      },
+      recoverableError: classifyWithoutDelay,
+    });
+    return { fresh, provider, request };
+  }
+
+  it("reconnects after repeated WebSocket opening timeouts without replaying output", async () => {
+    const { fresh, provider, request } = timedOutOpenings();
+    const events = await collect(streamWithRetry(request, provider, {}));
+    expect(fresh).toEqual([undefined, true, true]);
+    expect(events.map((event) => event.kind)).toEqual([
+      "retry_status",
+      "retry_status",
+      "text_delta",
+    ]);
+    expect(events[0]).toMatchObject({ message: "The connection timed out." });
+    expect(JSON.stringify(events)).not.toContain("handshake");
+  });
+
+  it("keeps WebSocket opening timeouts bounded and explains the failure", async () => {
+    const { fresh, provider, request } = timedOutOpenings();
+    await expect(
+      collect(streamWithRetry(request, provider, {}, { maxAttempts: 2 })),
+    ).rejects.toThrow("The connection timed out.");
+    expect(fresh).toEqual([undefined, true]);
+  });
+
+  it("marks ctx.freshConnection after a pooled socket closed under the request", async () => {
+    const localCtx = {
+      provider: "test",
+      model: "test-model",
+    } as unknown as RequestContext;
+    let calls = 0;
+    const seen: Array<boolean | undefined> = [];
+    const provider = createRetryRunner({
+      onStart: (requestCtx) => seen.push(requestCtx.freshConnection),
+      events: async function* (): AsyncIterable<ProviderEvent> {
+        calls += 1;
+        if (calls === 1) {
+          throw Object.assign(new Error("The socket connection was closed unexpectedly."), {
+            code: "ConnectionClosed",
+          });
+        }
+        yield { kind: "text_delta", text: "ok" } as ProviderEvent;
+      },
+      recoverableError: () => ({ kind: "retry" as const, delayMs: 0 }),
+    });
+    await collect(streamWithRetry(localCtx, provider, () => ({}), { baseDelayMs: 0 }));
+    expect(seen).toEqual([undefined, true]);
   });
 
   it("does not mark ctx.freshConnection for non-idle retryable errors", async () => {
@@ -807,7 +1029,7 @@ describe("stream-silence retry floor", () => {
       },
       recoverableError: classifyWithoutDelay,
     });
-    const events = await collect(
+    const events = await collectOnFakeClock(
       // maxElapsedMs 0: every elapsed check is already over budget, so only
       // the silence floor can admit the retry.
       streamWithRetry(ctx, provider, () => ({}), { maxAttempts: 5, maxElapsedMs: 0 }),
@@ -815,6 +1037,24 @@ describe("stream-silence retry floor", () => {
     expect(starts).toBe(2);
     expect(events.some((ev) => ev.kind === "text_delta")).toBe(true);
     expect(events.some((ev) => ev.kind === "retry_status")).toBe(true);
+  }, 10_000);
+
+  it("surfaces exhausted content silence as a network failure, never unknown", async () => {
+    let starts = 0;
+    const provider = createRetryRunner({
+      // biome-ignore lint/correctness/useYield: throws before any yield
+      events: async function* (): AsyncIterable<ProviderEvent> {
+        starts += 1;
+        throw new StreamSilenceError(180_000, "content");
+      },
+      recoverableError: classifyWithoutDelay,
+    });
+    await expect(
+      collectOnFakeClock(streamWithRetry(ctx, provider, () => ({}), { maxElapsedMs: 0 })),
+    ).rejects.toThrow(
+      /^network \(test\/test-model\): stream idle: no parsed content events for 180000ms .* — 2 retries over /,
+    );
+    expect(starts).toBe(STREAM_SILENCE_MIN_ATTEMPTS);
   }, 10_000);
 
   it("a non-silence error over budget still fails without the floor", async () => {
@@ -828,5 +1068,99 @@ describe("stream-silence retry floor", () => {
     await expect(
       collect(streamWithRetry(ctx, provider, () => ({}), { maxAttempts: 5, maxElapsedMs: 0 })),
     ).rejects.toThrow("mid-stream 500");
+  });
+});
+
+describe("a reply that keeps failing the same way after it had started", () => {
+  function startedThenFailing(failures: readonly Error[]): {
+    provider: StreamRunner;
+    starts: () => number;
+  } {
+    let starts = 0;
+    const provider = createRetryRunner({
+      events: async function* (): AsyncIterable<ProviderEvent> {
+        const failure = failures[starts];
+        starts += 1;
+        yield { kind: "thinking_delta", text: "partial" } as ProviderEvent;
+        if (failure === undefined) {
+          yield { kind: "message_stop", stop_reason: "stop" } as ProviderEvent;
+          return;
+        }
+        throw failure;
+      },
+      recoverableError: classifyWithoutDelay,
+    });
+    return { provider, starts: () => starts };
+  }
+
+  function serverError(message: string, status = 500): ProviderHttpError {
+    return new ProviderHttpError({
+      provider: "test",
+      status,
+      body: JSON.stringify({ error: { type: "api_error", message } }),
+    });
+  }
+
+  it("is resent twice, then ends with one error that says it was cut off, for any provider", async () => {
+    const { provider, starts } = startedThenFailing(Array(10).fill(serverError("cut")));
+    const events = await collect(streamWithRetry(ctx, provider, () => ({})));
+    expect(starts()).toBe(STARTED_REPLY_MAX_ATTEMPTS);
+    expect(events.flatMap((ev) => (ev.kind === "retry_status" ? [ev.maxAttempts] : []))).toEqual([
+      3, 3,
+    ]);
+    expect(events.filter((ev) => ev.kind === "turn_notice")).toHaveLength(2);
+    expect(events.filter((ev) => ev.kind === "error")).toMatchObject([
+      {
+        error:
+          "The reply was cut off 3 times after it had started, each time the same way (server (test/test-model): cut). It was not sent again; send a message to try again.",
+        meta: { retryable: false, providerContext: { failure: "rejected" } },
+      },
+    ]);
+  });
+
+  it("starts over when a resent reply fails another way", async () => {
+    const { provider, starts } = startedThenFailing([
+      serverError("first"),
+      serverError("first"),
+      serverError("second"),
+    ]);
+    const events = await collect(streamWithRetry(ctx, provider, () => ({})));
+    expect(starts()).toBe(4);
+    expect(events.some((ev) => ev.kind === "error")).toBe(false);
+  });
+
+  it("keeps a throttle's own exhaustion surface, now after three started attempts", async () => {
+    const { provider, starts } = startedThenFailing(Array(10).fill(serverError("slow down", 429)));
+    const events = await collect(streamWithRetry(ctx, provider, () => ({})));
+    expect(starts()).toBe(STARTED_REPLY_MAX_ATTEMPTS);
+    expect(events.at(-1)).toMatchObject({ kind: "quota_exhausted", reason: "rate_limited" });
+  });
+
+  it("reports a silent stream's retries against the attempts it really gets", async () => {
+    const provider = createRetryRunner({
+      // biome-ignore lint/correctness/useYield: throws before any yield
+      events: async function* (): AsyncIterable<ProviderEvent> {
+        throw new StreamSilenceError(300_000);
+      },
+      recoverableError: classifyWithoutDelay,
+    });
+    const events: ProviderEvent[] = [];
+    let thrown: unknown;
+    try {
+      await onFakeClock(async () => {
+        for await (const ev of streamWithRetry(ctx, provider, () => ({}))) {
+          events.push(ev);
+          // Each silent attempt spends its whole deadline; the fake clock owns Date.now.
+          jest.setSystemTime(new Date(Date.now() + 300_000));
+        }
+      });
+    } catch (err) {
+      thrown = err;
+    }
+    expect(thrown).toBeInstanceOf(Error);
+    expect(events.flatMap((ev) => (ev.kind === "retry_status" ? [ev.maxAttempts] : []))).toEqual([
+      STREAM_SILENCE_MIN_ATTEMPTS,
+      STREAM_SILENCE_MIN_ATTEMPTS,
+    ]);
   });
 });

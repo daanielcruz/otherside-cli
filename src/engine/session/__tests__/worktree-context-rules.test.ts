@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, writeFileSync } from "node:fs";
 import { realpath } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -10,6 +10,7 @@ import {
   enterSessionWorktree,
   exitSessionWorktree,
 } from "@/engine/session/worktree.ts";
+import { removeScratch } from "@/kernel/std/testing/remove-scratch.ts";
 import type { RequestContext } from "@/kernel/std/types/request.ts";
 
 function git(cwd: string, args: string[]): void {
@@ -61,7 +62,7 @@ beforeAll(() => {
 
 afterAll(() => {
   for (const sessionId of attachedSessions) detachSessionWorktreeHost(sessionId);
-  rmSync(repoRoot, { recursive: true, force: true });
+  removeScratch(repoRoot);
 });
 
 describe("worktree agent-context rules", () => {

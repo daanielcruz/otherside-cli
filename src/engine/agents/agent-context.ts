@@ -17,6 +17,19 @@ export function runWithPermissionResolver<T>(resolver: PermissionResolver, fn: (
   return permissionResolverStorage.run(resolver, fn);
 }
 
+/** Answers whether a call would run without anyone being asked, and never asks. */
+export type PermissionProbe = (call: ToolCall) => Promise<boolean>;
+
+const permissionProbeStorage = new AsyncLocalStorage<PermissionProbe>();
+
+export function getPermissionProbe(): PermissionProbe | undefined {
+  return permissionProbeStorage.getStore();
+}
+
+export function runWithPermissionProbe<T>(probe: PermissionProbe, fn: () => T): T {
+  return permissionProbeStorage.run(probe, fn);
+}
+
 export interface AgentContext {
   agentId: string;
   parentAgentId?: string;
@@ -41,4 +54,17 @@ export function currentSpawnedAgentScope(): AgentContext | undefined {
 
 export function withSpawnedAgentScope<T>(context: AgentContext, fn: () => T): T {
   return storage.run(context, fn);
+}
+
+export function runAsMainAgent<T>(fn: () => T): T {
+  return storage.exit(fn);
+}
+
+// A live yolo or accept-edits beats a mode pinned at spawn; otherwise the pinned mode governs.
+export function agentPermissionMode(
+  live: PermissionMode,
+  agent: AgentContext | undefined,
+): PermissionMode {
+  if (live === "yolo" || live === "accept-edits") return live;
+  return agent?.permissionModeOverride ?? live;
 }

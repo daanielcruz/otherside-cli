@@ -1,4 +1,4 @@
-import { StreamSilenceError } from "@/kernel/std/stream/idle-timeout.ts";
+import { firstResponseWindowMs, StreamSilenceError } from "@/kernel/std/stream/idle-timeout.ts";
 import type { ProviderEvent } from "@/kernel/std/types/events.ts";
 
 // Anthropic's edge sends an `event: ping` SSE frame roughly every 25s to keep the
@@ -66,23 +66,39 @@ export function isContentProgressEvent(ev: ProviderEvent): boolean {
   return CONTENT_PROGRESS_KIND_SET.has(ev.kind);
 }
 
+// A parsed wire frame proves the model is generating even when it carries
+// nothing a ProviderEvent describes (a usage-only frame, an empty candidate).
+// Translators yield this mark for every parsed frame; it re-arms the content
+// deadline and never travels past the wrapper below.
+export const PARSED_FRAME = { kind: "parsed_frame" } as const;
+export type ParsedFrame = typeof PARSED_FRAME;
+export type TranslatedEvent = ProviderEvent | ParsedFrame;
+
 /**
  * Wraps a parsed ProviderEvent iterable with an independent idle deadline that
- * only re-arms on semantic progress (see CONTENT_PROGRESS_KINDS). Throws
+ * only re-arms on semantic progress (see CONTENT_PROGRESS_KINDS) or a parsed
+ * frame mark, which it consumes. Throws
  * StreamSilenceError("content") on expiry. The shared classifier retries
  * without keepalive proof and fails terminally when keepalives prove liveness.
+ *
+ * uploadBytes is the request body size: until the first progress arrives the
+ * deadline is widened by the same upload allowance the byte watchdog grants,
+ * then it falls back to timeoutMs.
  *
  * checkIntervalMs is exposed only so tests can use a fast tick; production
  * call sites should leave it at the default.
  */
 export interface ContentIdleTimeoutOptions {
   timeoutMs?: number;
+  uploadBytes?: number;
   checkIntervalMs?: number;
+  /** The request's transport sends keepalives; the timeout error says so. */
+  keepaliveProven?: boolean;
   onTimeout?: (error: StreamSilenceError) => void;
 }
 
 export async function* wrapProviderEventsWithContentIdleTimeout(
-  events: AsyncIterable<ProviderEvent>,
+  events: AsyncIterable<TranslatedEvent>,
   options: ContentIdleTimeoutOptions = {},
 ): AsyncIterable<ProviderEvent> {
   const timeoutMs = options.timeoutMs ?? getContentIdleTimeoutMs();
@@ -92,6 +108,8 @@ export async function* wrapProviderEventsWithContentIdleTimeout(
   let waiting = false;
   let waitingSinceMs: number | null = null;
   let accumulatedIdleMs = 0;
+  /** The current deadline: the first-response window until progress arrives, then timeoutMs. */
+  let windowMs = firstResponseWindowMs(timeoutMs, options.uploadBytes ?? 0);
   let deadlineExpired = false;
   let rejectDeadline: (reason?: unknown) => void = () => {};
 
@@ -106,16 +124,21 @@ export async function* wrapProviderEventsWithContentIdleTimeout(
   const expireDeadline = (): void => {
     if (deadlineExpired) return;
     deadlineExpired = true;
-    const error = new StreamSilenceError(timeoutMs, "content");
+    const error = new StreamSilenceError(windowMs, "content", options.keepaliveProven === true);
     rejectDeadline(error);
     try {
       options.onTimeout?.(error);
     } catch {}
   };
 
+  const observeProgress = (): void => {
+    accumulatedIdleMs = 0;
+    windowMs = timeoutMs;
+  };
+
   const tick = setInterval(() => {
     const currentOutstanding = waiting && waitingSinceMs !== null ? Date.now() - waitingSinceMs : 0;
-    if (accumulatedIdleMs + currentOutstanding >= timeoutMs) expireDeadline();
+    if (accumulatedIdleMs + currentOutstanding >= windowMs) expireDeadline();
   }, checkIntervalMs);
   // The tick stays ref'd on purpose: with every other handle idle (upstream
   // parked on a never-settling promise), an unref'd interval stops firing on
@@ -126,7 +149,7 @@ export async function* wrapProviderEventsWithContentIdleTimeout(
     while (true) {
       waiting = true;
       waitingSinceMs = Date.now();
-      let result: IteratorResult<ProviderEvent>;
+      let result: IteratorResult<TranslatedEvent>;
       try {
         result = await Promise.race([it.next(), deadline]);
       } finally {
@@ -136,13 +159,18 @@ export async function* wrapProviderEventsWithContentIdleTimeout(
       waitingSinceMs = null;
 
       if (result.done) return;
-      if (isContentProgressEvent(result.value)) {
-        accumulatedIdleMs = 0;
+      const event = result.value;
+      if (event.kind === "parsed_frame") {
+        observeProgress();
+        continue;
+      }
+      if (isContentProgressEvent(event)) {
+        observeProgress();
       } else {
         accumulatedIdleMs += upstreamWaitMs;
-        if (accumulatedIdleMs >= timeoutMs) expireDeadline();
+        if (accumulatedIdleMs >= windowMs) expireDeadline();
       }
-      yield result.value;
+      yield event;
     }
   } finally {
     clearInterval(tick);

@@ -13,14 +13,12 @@ export type EventEnvelope = { v: 1; c: number; n: string; ct: string };
 
 const ENC = new TextEncoder();
 
-const INFO_PAIR_CONFIRM = ENC.encode("otherside/pair-confirm/v2");
 const INFO_SESSION_KEY_WRAP = ENC.encode("otherside/session-key-wrap/v1");
 const INFO_ENV_BROADCAST = ENC.encode("otherside/env-broadcast/v1");
-const INFO_DESIGN_CONFIRM = ENC.encode("otherside/design-confirm/v1");
 const RATCHET_PREFIX = ENC.encode("otherside/ratchet/v1/");
 
-const KEY_LEN = 32;
-const NONCE_LEN = 24;
+export const KEY_LEN = 32;
+export const NONCE_LEN = 24;
 
 function uint16BE(n: number): Bytes {
   if (n < 0 || n > 0xffff) throw new Error("uint16 overflow");
@@ -37,7 +35,7 @@ function uint32BE(n: number): Bytes {
   return b;
 }
 
-function concat(...parts: Bytes[]): Bytes {
+export function concat(...parts: Bytes[]): Bytes {
   let total = 0;
   for (const p of parts) total += p.length;
   const out = new Uint8Array(total);
@@ -49,8 +47,12 @@ function concat(...parts: Bytes[]): Bytes {
   return out;
 }
 
+const HEX_PATTERN = /^(?:[0-9a-fA-F]{2})*$/;
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+const B64U_PATTERN = /^[A-Za-z0-9_-]*$/;
+
 export function hexToBytes(hex: string): Bytes {
-  if (hex.length % 2 !== 0) throw new Error("invalid hex");
+  if (!HEX_PATTERN.test(hex)) throw new Error("invalid hex");
   const out = new Uint8Array(hex.length / 2);
   for (let i = 0; i < out.length; i += 1) {
     const byte = Number.parseInt(hex.slice(i * 2, i * 2 + 2), 16);
@@ -75,33 +77,53 @@ export function b64uDecode(s: string): Bytes {
   return out;
 }
 
-function randomBytes(n: number): Bytes {
+/**
+ * Decodes untrusted base64url: unpadded, canonical and exactly `length` bytes,
+ * so two different strings can never stand for the same bytes.
+ */
+export function b64uDecodeStrict(value: string, length: number): Bytes {
+  if (!B64U_PATTERN.test(value) || value.length % 4 === 1) throw new Error("invalid base64url");
+  const bytes = b64uDecode(value);
+  if (bytes.length !== length || b64uEncode(bytes) !== value) throw new Error("invalid base64url");
+  return bytes;
+}
+
+export function randomBytes(n: number): Bytes {
   const b = new Uint8Array(n);
   crypto.getRandomValues(b);
   return b;
 }
 
+/**
+ * The 16 bytes of an id in its one canonical spelling, lower-case 8-4-4-4-12,
+ * so every signed statement and binding has a single byte layout per id.
+ */
 export function uuidBytes(uuid: string): Bytes {
-  const hex = uuid.replace(/-/g, "");
-  if (hex.length !== 32) throw new Error("invalid uuid");
-  const b = new Uint8Array(16);
-  for (let i = 0; i < 16; i++) {
-    const byte = Number.parseInt(hex.slice(i * 2, i * 2 + 2), 16);
-    if (Number.isNaN(byte)) throw new Error("invalid uuid hex");
-    b[i] = byte;
-  }
-  return b;
+  if (!UUID_PATTERN.test(uuid)) throw new Error("invalid uuid");
+  return hexToBytes(uuid.replaceAll("-", ""));
 }
 
-function assertLen(name: string, b: Bytes, n: number): void {
+export function assertLen(name: string, b: Bytes, n: number): void {
   if (b.length !== n) throw new Error(`${name} must be ${n} bytes, got ${b.length}`);
 }
 
-function ctEq(a: Bytes, b: Bytes): boolean {
+export function constantTimeEqual(a: Bytes, b: Bytes): boolean {
   if (a.length !== b.length) return false;
   let diff = 0;
   for (let i = 0; i < a.length; i++) diff |= (a[i] as number) ^ (b[i] as number);
   return diff === 0;
+}
+
+/**
+ * X25519 agreement that refuses a low-order public key: an all-zero shared
+ * secret would let anyone derive the same key.
+ */
+export function x25519SharedSecret(priv: Bytes, pub: Bytes): Bytes {
+  assertLen("x25519 priv", priv, KEY_LEN);
+  assertLen("x25519 pub", pub, KEY_LEN);
+  const shared = x25519.getSharedSecret(priv, pub);
+  if (shared.every((byte) => byte === 0)) throw new Error("x25519: low-order public key");
+  return shared;
 }
 
 export function generateDeviceKeyPair(): DeviceKeyPair {
@@ -116,60 +138,6 @@ export function generateSessionKey(): Bytes {
 
 export function generatePairNonce(): Bytes {
   return randomBytes(KEY_LEN);
-}
-
-export function pairConfirmToken(args: {
-  myPriv: Bytes;
-  theirPub: Bytes;
-  nonce: Bytes;
-  cliFingerprint: Bytes;
-}): Bytes {
-  assertLen("myPriv", args.myPriv, 32);
-  assertLen("theirPub", args.theirPub, 32);
-  assertLen("nonce", args.nonce, 32);
-  const shared = x25519.getSharedSecret(args.myPriv, args.theirPub);
-  return hkdf(sha256, shared, args.nonce, concat(INFO_PAIR_CONFIRM, args.cliFingerprint), KEY_LEN);
-}
-
-export function verifyPairConfirmToken(args: {
-  myPriv: Bytes;
-  theirPub: Bytes;
-  nonce: Bytes;
-  cliFingerprint: Bytes;
-  expected: Bytes;
-}): boolean {
-  const tok = pairConfirmToken({
-    myPriv: args.myPriv,
-    theirPub: args.theirPub,
-    nonce: args.nonce,
-    cliFingerprint: args.cliFingerprint,
-  });
-  return ctEq(tok, args.expected);
-}
-
-export function designConfirmToken(args: {
-  myPriv: Bytes;
-  theirPub: Bytes;
-  sessionId: string;
-}): Bytes {
-  assertLen("myPriv", args.myPriv, 32);
-  assertLen("theirPub", args.theirPub, 32);
-  const shared = x25519.getSharedSecret(args.myPriv, args.theirPub);
-  return hkdf(sha256, shared, uuidBytes(args.sessionId), INFO_DESIGN_CONFIRM, KEY_LEN);
-}
-
-export function verifyDesignConfirmToken(args: {
-  myPriv: Bytes;
-  theirPub: Bytes;
-  sessionId: string;
-  expected: Bytes;
-}): boolean {
-  const tok = designConfirmToken({
-    myPriv: args.myPriv,
-    theirPub: args.theirPub,
-    sessionId: args.sessionId,
-  });
-  return ctEq(tok, args.expected);
 }
 
 function sessionWrapKey(args: { shared: Bytes; sessionId: string; senderDeviceId: string }): Bytes {
@@ -189,7 +157,7 @@ export function wrapSessionKey(args: {
   assertLen("senderPriv", args.senderPriv, 32);
   assertLen("peerPub", args.peerPub, 32);
   assertLen("sessionKey", args.sessionKey, KEY_LEN);
-  const shared = x25519.getSharedSecret(args.senderPriv, args.peerPub);
+  const shared = x25519SharedSecret(args.senderPriv, args.peerPub);
   const wrapKey = sessionWrapKey({
     shared,
     sessionId: args.sessionId,
@@ -213,7 +181,7 @@ export function unwrapSessionKey(args: {
   if (args.wrapped.v !== 1) throw new Error("unsupported wrap version");
   assertLen("receiverPriv", args.receiverPriv, 32);
   assertLen("senderPub", args.senderPub, 32);
-  const shared = x25519.getSharedSecret(args.receiverPriv, args.senderPub);
+  const shared = x25519SharedSecret(args.receiverPriv, args.senderPub);
   const wrapKey = sessionWrapKey({
     shared,
     sessionId: args.sessionId,
@@ -237,7 +205,7 @@ export function wrapEnvBroadcast(args: {
   assertLen("senderPriv", args.senderPriv, 32);
   assertLen("recipientPub", args.recipientPub, 32);
   assertLen("salt", args.salt, 32);
-  const shared = x25519.getSharedSecret(args.senderPriv, args.recipientPub);
+  const shared = x25519SharedSecret(args.senderPriv, args.recipientPub);
   const wrapKey = hkdf(sha256, shared, args.salt, INFO_ENV_BROADCAST, KEY_LEN);
   const nonce = args.nonce ?? randomBytes(NONCE_LEN);
   assertLen("nonce", nonce, NONCE_LEN);
@@ -258,7 +226,7 @@ export function unwrapEnvBroadcast(args: {
   assertLen("recipientPriv", args.recipientPriv, 32);
   assertLen("senderPub", args.senderPub, 32);
   assertLen("salt", args.salt, 32);
-  const shared = x25519.getSharedSecret(args.recipientPriv, args.senderPub);
+  const shared = x25519SharedSecret(args.recipientPriv, args.senderPub);
   const wrapKey = hkdf(sha256, shared, args.salt, INFO_ENV_BROADCAST, KEY_LEN);
   const nonce = b64uDecode(args.wrapped.n);
   const ct = b64uDecode(args.wrapped.ct);

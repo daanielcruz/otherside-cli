@@ -42,18 +42,21 @@ function context(overrides: Partial<RequestContext> = {}): RequestContext {
 function requestBody(
   options: {
     messages?: string[];
+    ttl?: "5m" | "1h";
     system?: string;
     toolDescription?: string;
     model?: string;
     secret?: string;
   } = {},
 ): Record<string, unknown> {
+  const cacheControl =
+    options.ttl === "5m" ? { type: "ephemeral" } : { type: "ephemeral", ttl: "1h" };
   const messages: Array<{
     role: string;
     content: Array<{
       type: string;
       text: string;
-      cache_control?: { type: string; ttl: string };
+      cache_control?: typeof cacheControl;
     }>;
   }> = (options.messages ?? ["first-fixture-turn"]).map((text, index) => ({
     role: index % 2 === 0 ? "user" : "assistant",
@@ -62,7 +65,7 @@ function requestBody(
   const lastMessage = messages.at(-1);
   const lastBlock = lastMessage?.content[0];
   if (lastMessage?.role === "user" && lastBlock) {
-    lastBlock.cache_control = { type: "ephemeral", ttl: "1h" };
+    lastBlock.cache_control = cacheControl;
   }
   return {
     model: options.model ?? "fixture-model",
@@ -71,7 +74,7 @@ function requestBody(
       {
         type: "text",
         text: options.system ?? "stable-system-fixture",
-        cache_control: { type: "ephemeral", ttl: "1h" },
+        cache_control: cacheControl,
       },
     ],
     tools: [
@@ -100,6 +103,7 @@ function complete(options: {
   input?: number;
   output?: number;
   nowMs: number;
+  durationMs?: number;
   attempt?: number;
   resumed?: boolean;
   stopReason?: string;
@@ -129,7 +133,8 @@ function complete(options: {
     kind: "message_stop",
     stop_reason: options.stopReason ?? "stop",
   });
-  finishPromptCacheAttempt(attempt, options.outcome ?? "completed", options.nowMs);
+  const finishedAtMs = options.nowMs + (options.durationMs ?? 0);
+  finishPromptCacheAttempt(attempt, options.outcome ?? "completed", finishedAtMs);
   const record = records.at(-1);
   if (!record) throw new Error("missing prompt-cache diagnostic record");
   return record;
@@ -211,6 +216,36 @@ describe("prompt-cache diagnostics", () => {
     expect(healthy.comparison.commonMessagePrefix).toBe(1);
   });
 
+  it("keeps creation by TTL across output deltas without counting it twice", () => {
+    const attempt = beginPromptCacheAttempt({
+      ctx: context(),
+      body: requestBody(),
+      attempt: 1,
+      resumed: false,
+      nowMs: 1_000,
+    });
+    recordPromptCacheEvent(attempt, {
+      kind: "usage",
+      cacheReadInputTokens: 0,
+      cacheCreationInputTokens: 26_000,
+      cacheCreation5mInputTokens: 6_000,
+      cacheCreation1hInputTokens: 20_000,
+    });
+    recordPromptCacheEvent(attempt, { kind: "usage", outputTokens: 20 });
+    recordPromptCacheEvent(attempt, { kind: "message_stop", stop_reason: "stop" });
+    finishPromptCacheAttempt(attempt, "completed", 1_500);
+
+    expect(records[0]?.response).toMatchObject({
+      cacheCreationInputTokens: 26_000,
+      cacheCreation5mInputTokens: 6_000,
+      cacheCreation1hInputTokens: 20_000,
+      outputTokens: 20,
+    });
+    const next = complete({ nowMs: 2_000, read: 26_000 });
+    expect(next.comparison.expectedCacheReadTokens).toBe(26_000);
+    expect(next.classification).toBe("healthy");
+  });
+
   it("flags the observed Fable-shaped failed reuse", () => {
     establishAnthropicBaseline();
     const suspect = complete({
@@ -245,6 +280,21 @@ describe("prompt-cache diagnostics", () => {
     expect(smallDrop.classification).toBe("healthy");
   });
 
+  it("records the listed models so list changes can be counted", () => {
+    const record = complete({
+      nowMs: 1_000,
+      body: requestBody({
+        system:
+          "Choose from # Available models for delegated calls.\n\n# Available models\nModels.\n\n## alpha\n### Default\n- alpha-one (Alpha One)\n\n## beta\n- beta-two\n\n# Next section",
+      }),
+      read: 0,
+      creation: 26_000,
+    });
+    expect(record.request.availableModels).toEqual(["alpha/alpha-one", "beta/beta-two"]);
+    expect(record.request.availableModelsHash).toMatch(/^[0-9a-f]+$/);
+    expect(establishAnthropicBaseline(2_000).request.availableModelsHash).toBeNull();
+  });
+
   it("explains changes to system, tools, model, and the message prefix", () => {
     const cases: Array<{
       reason: string;
@@ -254,6 +304,13 @@ describe("prompt-cache diagnostics", () => {
       {
         reason: "system_changed",
         nextBody: requestBody({ system: "changed-system-fixture" }),
+      },
+      {
+        reason: "available_models_changed",
+        nextBody: requestBody({
+          system:
+            "stable-system-fixture\n\n# Available models\n\n## fixture-provider\n- fixture-model-b",
+        }),
       },
       {
         reason: "tools_changed",
@@ -286,17 +343,96 @@ describe("prompt-cache diagnostics", () => {
     }
   });
 
-  it("explains a stable-prefix miss after the one-hour TTL", () => {
-    establishAnthropicBaseline();
-    const expired = complete({
-      nowMs: 1_000 + 60 * 60 * 1_000 + 1,
-      read: 0,
-      creation: 26_000,
-      body: requestBody({ messages: ["first-fixture-turn", "reply"] }),
+  for (const [ttl, ttlMs] of [
+    ["5m", 5 * 60 * 1_000],
+    ["1h", 60 * 60 * 1_000],
+  ] as const) {
+    it(`expires Anthropic cache exactly ${ttl} after the write starts`, () => {
+      const body = requestBody({ ttl });
+      complete({ body, nowMs: 0, read: 0, creation: 26_000 });
+      const expired = complete({ body, nowMs: ttlMs, read: 0 });
+
+      expect(expired.comparison.cacheTtlMs).toBe(ttlMs);
+      expect(expired.classification).toBe("explained_break");
+      expect(expired.reasonCodes).toEqual(["cache_ttl_expired"]);
     });
 
-    expect(expired.classification).toBe("explained_break");
-    expect(expired.reasonCodes).toContain("cache_ttl_expired");
+    it(`counts the previous long Anthropic response toward the ${ttl} TTL`, () => {
+      const body = requestBody({ ttl });
+      complete({ body, nowMs: 0, durationMs: 120_000, read: 26_000 });
+      const expired = complete({ body, nowMs: ttlMs + 1, read: 0 });
+
+      expect(expired.comparison.gapMs).toBe(ttlMs + 1);
+      expect(expired.classification).toBe("explained_break");
+      expect(expired.reasonCodes).toEqual(["cache_ttl_expired"]);
+    });
+
+    it(`ignores the current long Anthropic response when checking the ${ttl} TTL`, () => {
+      const body = requestBody({ ttl });
+      complete({ body, nowMs: 0, read: 0, creation: 26_000 });
+      const suspect = complete({ body, nowMs: ttlMs - 1, durationMs: 120_000, read: 0 });
+
+      expect(suspect.comparison.gapMs).toBe(ttlMs - 1);
+      expect(suspect.classification).toBe("suspected_break");
+      expect(suspect.reasonCodes).toEqual(["stable_prefix_cache_drop"]);
+    });
+  }
+
+  for (const secondStartMs of [10_000, 0]) {
+    it(`ignores a late Anthropic write that started ${secondStartMs} ms before the baseline`, () => {
+      const first = beginPromptCacheAttempt({
+        ctx: context(),
+        body: requestBody(),
+        attempt: 1,
+        resumed: false,
+        nowMs: 0,
+      });
+      const second = complete({
+        nowMs: secondStartMs,
+        durationMs: 20_000 - secondStartMs,
+        read: 0,
+        creation: 26_000,
+      });
+      recordPromptCacheEvent(first, {
+        kind: "usage",
+        cacheReadInputTokens: 0,
+        cacheCreationInputTokens: 52_000,
+      });
+      recordPromptCacheEvent(first, { kind: "message_stop", stop_reason: "stop" });
+      finishPromptCacheAttempt(first, "completed", 330_000);
+      const late = records.at(-1);
+      const third = complete({ nowMs: 340_000, read: 26_000 });
+
+      expect(late?.classification).toBe("excluded");
+      expect(late?.reasonCodes).toEqual(["out_of_order_attempt"]);
+      expect(late?.comparison.previousSequence).toBeUndefined();
+      expect(late?.comparison.gapMs).toBeUndefined();
+      expect(third.comparison.previousSequence).toBe(second.sequence);
+      expect(third.comparison.expectedCacheReadTokens).toBe(26_000);
+      expect(third.comparison.gapMs).toBe(340_000 - secondStartMs);
+      expect(third.classification).toBe("healthy");
+    });
+  }
+
+  it("excludes an Anthropic start timestamp that moved backwards", () => {
+    const baseline = establishAnthropicBaseline(1_000);
+    const older = complete({ nowMs: 999, read: 0, creation: 52_000 });
+    const next = complete({ nowMs: 2_000, read: 26_000 });
+
+    expect(older.classification).toBe("excluded");
+    expect(older.reasonCodes).toEqual(["out_of_order_attempt"]);
+    expect(next.comparison.previousSequence).toBe(baseline.sequence);
+  });
+
+  it("keeps the finish-to-finish gap and strict TTL boundary for Codex", () => {
+    const ctx = context({ provider: "codex" });
+    const body = { input: ["fixture"] };
+    const ttlMs = 5 * 60 * 1_000;
+    complete({ ctx, body, nowMs: 0, durationMs: 120_000, read: 26_000 });
+    const suspect = complete({ ctx, body, nowMs: ttlMs + 60_000, durationMs: 60_000, read: 0 });
+
+    expect(suspect.comparison.gapMs).toBe(ttlMs);
+    expect(suspect.classification).toBe("suspected_break");
   });
 
   it("excludes refusals and resumed attempts without replacing the baseline", () => {

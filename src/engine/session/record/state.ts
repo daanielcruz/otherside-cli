@@ -1,7 +1,8 @@
 import { OTHERSIDE_VERSION } from "@/boot/version.ts";
 import type { PreservedImageLedger } from "@/engine/session/compact/preserved-image-ledger.ts";
-import type { SystemInjectionEntry } from "@/engine/session/system-injection-store.ts";
+import type { SystemInjectionEvent } from "@/engine/session/system-injection-store.ts";
 import type { SessionWorktreeState } from "@/engine/session/worktree.ts";
+import { TranscriptWriterHealth } from "@/engine/session/write-failure.ts";
 import type { Message } from "@/kernel/std/types/message.ts";
 import type { ToolOutputArchive } from "@/kernel/std/types/request.ts";
 import type {
@@ -12,7 +13,7 @@ import type {
   UsageRecord,
 } from "./schema.ts";
 
-// Cap on hook events held in memory. Hook events (goal_set/met/cleared, goal_not_met, goal_paused_bg, etc.) accumulate per turn in workflows with active goals, so keep a capped FIFO array on the session rather than in records[].
+// Cap on hook events held in memory. Hook events accumulate per turn in long-running workflows, so keep a capped FIFO array on the session rather than in records[].
 // 200 is comfortably above the deepest single-goal iteration count we have seen.
 const MAX_IN_MEMORY_HOOK_EVENTS = 200;
 // Cap on per-call usage records held in memory. Only fork/estimated usage goes
@@ -21,6 +22,12 @@ const MAX_IN_MEMORY_HOOK_EVENTS = 200;
 // only to support requestUsageFromRecord on the live session. Usage records DO
 // persist to the transcript jsonl; the cap only bounds the live in-memory store.
 const MAX_IN_MEMORY_USAGE_RECORDS = 1000;
+
+/** One serialized transcript line and the uuid its record carries, if any. */
+export interface TranscriptLine {
+  readonly text: string;
+  readonly uuid: string | null;
+}
 
 export class SessionChain {
   headUuid: string | null = null;
@@ -31,6 +38,7 @@ export class SessionChain {
 }
 
 export class Session {
+  historyOrigin: "new" | "cold_resume" | "cleared" = "new";
   id: string;
   /**
    * Mutable active cwd seen by the model/tools. Switched by session worktree
@@ -45,6 +53,9 @@ export class Session {
    */
   storageCwd: string;
   gitBranch?: string;
+  clientContext?: string;
+  /** The extra sign-in fixed for each provider when the session was created; one is let go only once it is no longer stored. */
+  signIns: Readonly<Record<string, string>> = {};
   /** Main-session worktree controller state (subagents use a separate map). */
   worktree: SessionWorktreeState | null = null;
   readonly records: SessionRecord[] = [];
@@ -52,10 +63,12 @@ export class Session {
   readonly events: { ts: number; kind: string; payload: unknown }[] = [];
   readonly hookEvents: HookEventRecord[] = [];
   readonly usageRecords: UsageRecord[] = [];
-  readonly systemInjections: SystemInjectionEntry[] = [];
+  readonly systemInjections: SystemInjectionEvent[] = [];
   readonly additionalWorkingDirectories = new Set<string>();
+  endedByModel = false;
   eventSeq = 0;
   readonly chain = new SessionChain();
+  readonly transcriptWriterHealth = new TranscriptWriterHealth();
   /**
    * Images already stored in full on a persisted compaction mark. Later marks
    * carrying the same image serialize a reference instead of the payload.
@@ -68,6 +81,13 @@ export class Session {
    */
   recordsArePartial = false;
   pendingMeta: SessionMetaRecord | null = null;
+  /**
+   * Lines of a new session that are not in its file yet: the file starts with the
+   * first conversation turn, so a run that never records one leaves no file. Null
+   * once the file is written to, and for a session continued from a stored file.
+   */
+  heldLines: TranscriptLine[] | null = null;
+  pendingUserSubmissionId: string | null = null;
   toolOutputArchive?: ToolOutputArchive;
 
   constructor(id: string, cwd: string = process.cwd()) {
@@ -111,13 +131,21 @@ export class Session {
     }
   }
 
-  pushSystemInjection(r: SystemInjectionEntry): void {
+  pushSystemInjection(r: SystemInjectionEvent): void {
     this.systemInjections.push(r);
   }
 
   pushRecord(r: SessionRecord): void {
     // A session_meta cwd names the storage home at write time; replaying it
     // never moves the active cwd, which only /cd and worktrees own.
+    if (r.type === "session_meta") {
+      if (r.clientContext !== undefined) this.clientContext = r.clientContext;
+      this.restoreSignIns(r);
+    }
     this.records.push(r);
+  }
+
+  restoreSignIns(meta: SessionMetaRecord | undefined): void {
+    this.signIns = meta?.signIns ?? {};
   }
 }

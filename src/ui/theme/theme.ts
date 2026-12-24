@@ -14,7 +14,7 @@ export { THEME_NAMES, THEME_SETTINGS };
 export interface ThemeRecord {
   primary: TerminalColor;
   primaryGlow: TerminalColor;
-  /** The one accent every overlay panel wears: titles, rules, selection, pills. */
+  /** Accent color for overlay panel focus states: selected tabs, row markers, and active controls. */
   panelAccent: TerminalColor;
   /** The product's warm signature hue: long-running product work in progress. */
   brand: TerminalColor;
@@ -32,13 +32,11 @@ export interface ThemeRecord {
   userText: TerminalColor;
   badgePrefix: TerminalColor;
   queueText: TerminalColor;
-  queueBackground: TerminalColor;
   tabSelectedText: TerminalColor;
   assistant: TerminalColor;
   system: TerminalColor;
   modeYolo: TerminalColor;
   modeAccept: TerminalColor;
-  designSession: TerminalColor;
   bashMode: TerminalColor;
   bashInputBg: TerminalColor;
   steel: TerminalColor;
@@ -69,11 +67,9 @@ const SHARED_TUI: Pick<
   ThemeRecord,
   | "primary"
   | "primaryGlow"
-  | "panelAccent"
   | "highlight"
   | "modeYolo"
   | "modeAccept"
-  | "designSession"
   | "bashMode"
   | "bashInputBg"
   | "fastMode"
@@ -82,8 +78,6 @@ const SHARED_TUI: Pick<
   | "border"
   | "badgePrefix"
   | "queueText"
-  | "queueBackground"
-  | "tabSelectedText"
   | "syntaxKeyword"
   | "syntaxString"
   | "syntaxNumber"
@@ -93,11 +87,9 @@ const SHARED_TUI: Pick<
 > = {
   primary: "#3EA0C3",
   primaryGlow: "#B1B9F9",
-  panelAccent: "#00CCCC",
   highlight: "#B1B9F9",
   modeYolo: "#FF6B80",
   modeAccept: "#48AAAA",
-  designSession: "#4EBA65",
   bashMode: "#FD5DB1",
   bashInputBg: "#413C41",
   fastMode: "#D96F7D",
@@ -106,8 +98,6 @@ const SHARED_TUI: Pick<
   border: "#888888",
   badgePrefix: "#4E4E4E",
   queueText: "#FFFFFF",
-  queueBackground: "#3A3A3A",
-  tabSelectedText: "#000000",
   syntaxKeyword: "ansi:blue",
   syntaxString: "ansi:red",
   syntaxNumber: "ansi:green",
@@ -118,7 +108,9 @@ const SHARED_TUI: Pick<
 
 const DARK: ThemeRecord = {
   ...SHARED_TUI,
-  brand: "#D77757",
+  panelAccent: "#B1B9F9",
+  tabSelectedText: "#000000",
+  brand: "#af87ff",
   accentWarm: "#af87ff",
   text: "#D4D4D4",
   textStrong: "#FFFFFF",
@@ -148,14 +140,15 @@ const DARK: ThemeRecord = {
 
 const LIGHT: ThemeRecord = {
   ...SHARED_TUI,
-  brand: "#FF9933",
+  panelAccent: "#5769F7",
+  tabSelectedText: "#FFFFFF",
+  brand: "#8700ff",
   accentWarm: "#8700ff",
   text: "#000000",
   textStrong: "#000000",
   muted: "#666666",
   subtle: "#AFAFAF",
   success: "#2C7A39",
-  designSession: "#2C7A39",
   error: "#AB2B3F",
   warning: "#966C1E",
   steel: "#6A9BCC",
@@ -179,6 +172,8 @@ const LIGHT: ThemeRecord = {
 
 const DARK_DALTONIZED: ThemeRecord = {
   ...DARK,
+  panelAccent: "#99CCFF",
+  tabSelectedText: "#000000",
   accentWarm: "#af87ff",
   diffAddBg: "#001B29",
   diffAddHighlightBg: "#003047",
@@ -189,6 +184,8 @@ const DARK_DALTONIZED: ThemeRecord = {
 
 const LIGHT_DALTONIZED: ThemeRecord = {
   ...LIGHT,
+  panelAccent: "#3366FF",
+  tabSelectedText: "#FFFFFF",
   accentWarm: "#8700ff",
   diffAddBg: "#DBEDFF",
   diffAddHighlightBg: "#B3D9FF",
@@ -199,7 +196,9 @@ const LIGHT_DALTONIZED: ThemeRecord = {
 
 const DARK_ANSI: ThemeRecord = {
   ...DARK,
-  brand: "ansi:redBright",
+  panelAccent: "ansi:blueBright",
+  tabSelectedText: "ansi:black",
+  brand: "ansi:magentaBright",
   accentWarm: "ansi:magentaBright",
   diffAddBg: undefined,
   diffAddHighlightBg: undefined,
@@ -215,7 +214,9 @@ const DARK_ANSI: ThemeRecord = {
 
 const LIGHT_ANSI: ThemeRecord = {
   ...LIGHT,
-  brand: "ansi:redBright",
+  panelAccent: "ansi:blue",
+  tabSelectedText: "ansi:white",
+  brand: "ansi:magenta",
   accentWarm: "ansi:magenta",
   diffAddBg: undefined,
   diffAddHighlightBg: undefined,
@@ -355,6 +356,9 @@ export const Glyph = {
   arrowDown: "↓",
   arrowLeft: "←",
   arrowRight: "→",
+  angleQuoteLeft: "‹",
+  angleQuoteRight: "›",
+  ellipsis: "…",
   barFilled: "▰",
   barEmpty: "▱",
   block: "█",
@@ -363,6 +367,7 @@ export const Glyph = {
   blockThreeEighths: "▍",
   blockQuarter: "▎",
   therefore: "∴",
+  sineWave: "∿",
   boxTopLeft: "╭",
   boxTopRight: "╮",
   boxBottomLeft: "╰",
@@ -375,6 +380,8 @@ export const Glyph = {
   boxRightTee: "┤",
   boxCross: "┼",
   boxPipe: "│",
+  /** A heavy vertical on the cell's centre line, so it meets a box corner above or below it. */
+  boxPipeHeavy: "┃",
   boxHLine: "─",
   /** Lighter rule than `boxHLine`, for a divider inside a panel rather than around it. */
   boxHLineDashed: "╌",

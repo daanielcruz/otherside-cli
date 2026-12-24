@@ -1,6 +1,11 @@
 import { WebSocket as WsClient } from "ws";
 import { providerEndpoint } from "@/devtools/config.ts";
-import type { VoiceTranscriber, VoiceTranscriberCallbacks } from "@/engine/voice/index.ts";
+import { resolveSessionSignIn } from "@/engine/accounts/session-sign-in.ts";
+import type {
+  VoiceConnectOptions,
+  VoiceTranscriber,
+  VoiceTranscriberCallbacks,
+} from "@/engine/voice/index.ts";
 import { currentTokens } from "./auth.ts";
 import { GROK_CLIENT_IDENTIFIER, userAgent } from "./fingerprint.ts";
 
@@ -9,9 +14,10 @@ const VOICE_URL = providerEndpoint("xai", "voice", "wss://api.x.ai/v1/stt");
 export async function connectVoice(
   callbacks: VoiceTranscriberCallbacks,
   signal?: AbortSignal,
-  options?: { language?: string | null },
+  options?: VoiceConnectOptions,
 ): Promise<VoiceTranscriber> {
-  const tokens = await currentTokens();
+  const signIn = resolveSessionSignIn(options?.session, "xai");
+  const tokens = await currentTokens(signIn);
   // language is a query param on the STT WebSocket; never send "auto".
   const requestedLanguage = options?.language?.trim();
   const language =

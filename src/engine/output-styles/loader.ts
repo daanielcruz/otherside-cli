@@ -80,16 +80,17 @@ function readStylesDir(
 /**
  * Custom styles by precedence, lowest first: a plugin ships one, the reader
  * overrides it, the project overrides that, and managed policy overrides all of
- * them — an administrator's style is not one a checkout gets to replace.
+ * them — an administrator's style is not one a checkout gets to replace. Without
+ * a project directory there is no project tier.
  */
-function customOutputStyles(cwd: string): Map<string, OutputStyleRecord> {
+function customOutputStyles(cwd: string | null): Map<string, OutputStyleRecord> {
   const byName = new Map<string, OutputStyleRecord>();
   const tiers = [
     pluginOutputStyleDirs().flatMap(({ plugin, dir }) =>
       readStylesDir(dir, "plugin", pluginStyleName(plugin, "")),
     ),
     readStylesDir(join(configRoot(), "output-styles"), "user"),
-    readStylesDir(join(cwd, PROJECT_STYLES_DIR, "output-styles"), "project"),
+    cwd === null ? [] : readStylesDir(join(cwd, PROJECT_STYLES_DIR, "output-styles"), "project"),
     readStylesDir(join(systemPolicyDir(), "output-styles"), "policy"),
   ];
   for (const tier of tiers) for (const record of tier) byName.set(record.name, record);
@@ -121,8 +122,8 @@ export interface OutputStyleOption {
   description: string;
 }
 
-/** Roster for the picker and wire listings: built-ins first, then customs. */
-export function listOutputStyles(cwd: string): OutputStyleOption[] {
+/** Roster for the picker and wire listings: built-ins first, then customs; null lists no project's. */
+export function listOutputStyles(cwd: string | null): OutputStyleOption[] {
   const options: OutputStyleOption[] = [];
   const seen = new Set<string>();
   for (const [value, record] of Object.entries(BUILT_IN_OUTPUT_STYLES)) {

@@ -19,8 +19,8 @@ describe("canSendNatively", () => {
     expect(canSendNatively("antigravity")).toBe(true);
     expect(canSendNatively("codex")).toBe(true);
     expect(canSendNatively("kimi")).toBe(true);
-    expect(canSendNatively("glm", "glm-5.2")).toBe(true);
-    expect(canSendNatively("glm", "glm-5-turbo")).toBe(false);
+    expect(canSendNatively("zai", "glm-5.2")).toBe(true);
+    expect(canSendNatively("zai", "glm-5-turbo")).toBe(false);
   });
 
   it("follows the model on a provider where only some models read images", () => {
@@ -33,8 +33,17 @@ describe("canSendNatively", () => {
     expect(canSendNatively("openai", "anything")).toBe(false);
   });
 
-  it("returns false for hybrid parser providers because they do not receive image blocks directly", () => {
-    expect(canSendNatively("minimax", "minimax-m3")).toBe(false);
+  it.each([
+    "minimax-m3.1-flash",
+    "minimax-m3.1-flash[1m]",
+    "minimax-m3.1-flash-preview",
+    "minimax-m3.1-flash-preview[1m]",
+  ])("sends MiniMax images natively on %s without parsing", (model) => {
+    expect(canSendNatively("minimax", model)).toBe(true);
+  });
+
+  it("sends images natively on supported hybrid models only when the provider accepts images", () => {
+    expect(canSendNatively("minimax", "minimax-m3")).toBe(true);
     expect(canSendNatively("minimax", "minimax-m2.7")).toBe(false);
     expect(canSendNatively("xai", "grok-4.6")).toBe(false);
     expect(canSendNatively("xai", "grok-composer-2.5-fast")).toBe(false);
@@ -68,7 +77,7 @@ describe("autoRoutesNonVision", () => {
 
   it("returns false for vision and none providers", () => {
     expect(autoRoutesNonVision("anthropic")).toBe(false);
-    expect(autoRoutesNonVision("glm")).toBe(false);
+    expect(autoRoutesNonVision("zai")).toBe(false);
     expect(autoRoutesNonVision("deepseek")).toBe(false);
   });
 });
@@ -81,7 +90,7 @@ describe("visionCapableProviderIds", () => {
   it("does not contain providers that fail canSendNatively", () => {
     const ids = visionCapableProviderIds();
     expect(ids).not.toContain("openai");
-    expect(ids).toContain("glm");
+    expect(ids).toContain("zai");
     expect(ids).toContain("deepseek");
     expect(ids).not.toContain("minimax");
     expect(ids).not.toContain("xai");

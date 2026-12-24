@@ -33,7 +33,7 @@ afterEach(() => {
   clearRoutingUsage();
   clearUsageLimits();
   setExtraUsageWarning("codex", null);
-  setExtraUsageWarning("glm", null);
+  setExtraUsageWarning("zai", null);
   setExtraUsageWarning("deepseek", null);
   stopUsageSweepTimerForTests();
 });
@@ -88,13 +88,13 @@ describe("setRoutingUsage / getRoutingUsage", () => {
   it("stores normalized routing usage per provider", () => {
     // reset must be in the future: pure reads treat past resets as expired.
     const futureResetSec = Math.floor(Date.now() / 1000) + 3_600;
-    setRoutingUsage("glm", {
+    setRoutingUsage("zai", {
       trackingStatus: "tracked",
       utilization: 0.96,
       resetEpochMs: futureResetSec,
       balanceStatus: "available",
     });
-    const usage = getRoutingUsage("glm");
+    const usage = getRoutingUsage("zai");
     expect(usage).not.toBeNull();
     expect(usage?.trackingStatus).toBe("tracked");
     expect(usage?.utilizationPct).toBe(96);
@@ -203,7 +203,7 @@ describe("pure reads + sweepExpiredRoutingUsage", () => {
     expect(isRoutingUsageExpired(older, now)).toBe(true);
     expect(isRoutingUsageExpired(younger, now)).toBe(false);
 
-    setRoutingUsage("glm", {
+    setRoutingUsage("zai", {
       trackingStatus: "tracked",
       utilizationPct: 50,
       observedAtEpochMs: now - EPOCHLESS_ROUTING_TTL_MS - 1,
@@ -215,7 +215,7 @@ describe("pure reads + sweepExpiredRoutingUsage", () => {
       observedAtEpochMs: now - 1_000,
       balanceStatus: "available",
     });
-    expect(getRoutingUsage("glm")).toBeNull();
+    expect(getRoutingUsage("zai")).toBeNull();
     expect(getRoutingUsage("deepseek")).not.toBeNull();
     expect(sweepExpiredRoutingUsage(now)).toBe(true);
     expect(getRoutingUsage("deepseek")).not.toBeNull();
@@ -230,11 +230,11 @@ describe("pure reads + sweepExpiredRoutingUsage", () => {
       balanceStatus: "unknown" as const,
     };
     expect(isRoutingUsageExpired(unknownOld, now)).toBe(false);
-    setRoutingUsage("glm", {
+    setRoutingUsage("zai", {
       trackingStatus: "unknown",
       observedAtEpochMs: now - EPOCHLESS_ROUTING_TTL_MS * 10,
     });
-    expect(getRoutingUsage("glm")).not.toBeNull();
+    expect(getRoutingUsage("zai")).not.toBeNull();
     expect(sweepExpiredRoutingUsage(now)).toBe(false);
   });
 
@@ -245,13 +245,13 @@ describe("pure reads + sweepExpiredRoutingUsage", () => {
       utilizationPct: 99,
       resetsAtEpochMs: past,
     });
-    setRoutingUsage("glm", {
+    setRoutingUsage("zai", {
       trackingStatus: "tracked",
       utilizationPct: 99,
       resetsAtEpochMs: past,
     });
     setExtraUsageWarning("codex", { message: "a", severity: "warning" });
-    setExtraUsageWarning("glm", { message: "b", severity: "warning" });
+    setExtraUsageWarning("zai", { message: "b", severity: "warning" });
 
     let emissions = 0;
     const unsub = subscribe(() => {
@@ -301,8 +301,8 @@ describe("worstProviderWarning", () => {
 
   it("prefers an error over a warning across providers", () => {
     setExtraUsageWarning("codex", { message: "codex 80%", severity: "warning" });
-    setExtraUsageWarning("glm", { message: "glm reached", severity: "error" });
-    expect(worstProviderWarning()).toEqual({ message: "glm reached", severity: "error" });
+    setExtraUsageWarning("zai", { message: "zai reached", severity: "error" });
+    expect(worstProviderWarning()).toEqual({ message: "zai reached", severity: "error" });
   });
 
   it("prefers the highest-utilization warning at the same severity", () => {
@@ -310,17 +310,17 @@ describe("worstProviderWarning", () => {
       warning: { message: "codex 71%", severity: "warning" },
       routing: { trackingStatus: "tracked", utilizationPct: 71 },
     });
-    setProviderQuotaObservation("glm", {
-      warning: { message: "glm 95%", severity: "warning" },
+    setProviderQuotaObservation("zai", {
+      warning: { message: "zai 95%", severity: "warning" },
       routing: { trackingStatus: "tracked", utilizationPct: 95 },
     });
-    expect(worstProviderWarning()).toEqual({ message: "glm 95%", severity: "warning" });
+    expect(worstProviderWarning()).toEqual({ message: "zai 95%", severity: "warning" });
   });
 
   it("skips a provider whose routing entry has expired", () => {
     setExtraUsageWarning("codex", { message: "codex 80%", severity: "warning" });
-    setExtraUsageWarning("glm", { message: "glm 96%", severity: "error" });
-    setRoutingUsage("glm", {
+    setExtraUsageWarning("zai", { message: "zai 96%", severity: "error" });
+    setRoutingUsage("zai", {
       trackingStatus: "tracked",
       utilizationPct: 96,
       resetsAtEpochMs: Date.now() - 1000,
@@ -358,18 +358,18 @@ describe("worstProviderWarning allocation scoping", () => {
 
   it("suppresses warnings for providers outside the live allocation set", () => {
     setExtraUsageWarning("codex", { message: "codex reached", severity: "error" });
-    setProviderAllocationsSource(() => [{ provider: "glm" }]);
+    setProviderAllocationsSource(() => [{ provider: "zai" }]);
     // Codex quota was observed (e.g. /usage tab) but nothing allocates codex.
     expect(worstProviderWarning()).toBeNull();
   });
 
   it("surfaces warnings for the active provider and running delegated agents", () => {
     setExtraUsageWarning("codex", { message: "codex reached", severity: "error" });
-    setExtraUsageWarning("glm", { message: "glm 80%", severity: "warning" });
-    setProviderAllocationsSource(() => [{ provider: "glm" }]);
-    expect(worstProviderWarning()).toEqual({ message: "glm 80%", severity: "warning" });
+    setExtraUsageWarning("zai", { message: "zai 80%", severity: "warning" });
+    setProviderAllocationsSource(() => [{ provider: "zai" }]);
+    expect(worstProviderWarning()).toEqual({ message: "zai 80%", severity: "warning" });
     // A running codex-pinned agent joins the allocation → codex may surface.
-    setProviderAllocationsSource(() => [{ provider: "glm" }, { provider: "codex" }]);
+    setProviderAllocationsSource(() => [{ provider: "zai" }, { provider: "codex" }]);
     expect(worstProviderWarning()).toEqual({ message: "codex reached", severity: "error" });
   });
 
@@ -398,7 +398,7 @@ describe("worstProviderWarning allocation scoping", () => {
 
   it("full-roster reads (warningForProvider) stay unscoped for explicit surfaces", () => {
     setExtraUsageWarning("codex", { message: "codex reached", severity: "error" });
-    setProviderAllocationsSource(() => [{ provider: "glm" }]);
+    setProviderAllocationsSource(() => [{ provider: "zai" }]);
     expect(warningForProvider("codex")?.message).toBe("codex reached");
   });
 });

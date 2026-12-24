@@ -15,7 +15,7 @@ export interface CatalogModel {
 
 export interface CatalogProviderConfig {
   provider?: { label?: string };
-  modelAvailable?: (model: string) => boolean;
+  modelAvailable?: (model: string, ctx: null) => boolean;
 }
 
 export interface ModelCatalogProvider {

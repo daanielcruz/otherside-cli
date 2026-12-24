@@ -3,6 +3,10 @@ import { buildAnthropicMessages } from "@/engine/providers/anthropic/translate.t
 import { translateRequestGrok, translateResponseGrok } from "@/engine/providers/xai/translate.ts";
 import type { SessionRecord } from "@/engine/session/record/schema.ts";
 import { sessionRecordsToMessages } from "@/engine/session/transcript/to-messages.ts";
+import {
+  classifyProviderError,
+  isContextWindowExceeded,
+} from "@/engine/transport/_infra/classify/classify.ts";
 import type { ProviderEvent } from "@/kernel/std/types/events.ts";
 import type { Message } from "@/kernel/std/types/message.ts";
 import type { RequestContext } from "@/kernel/std/types/request.ts";
@@ -55,7 +59,7 @@ describe("translateRequestGrok", () => {
     expect(body.model).toBe("grok-4.6");
     expect(body.stream).toBe(true);
     expect(body.store).toBe(false);
-    expect(body.include).toEqual(["reasoning.encrypted_content"]);
+    expect(body.include).toEqual(["reasoning.encrypted_content", "no_inline_citations"]);
     expect(body.reasoning).toEqual({ summary: "concise", effort: "high" });
     expect(body.tool_choice).toBe("auto");
     expect(body.tools).toEqual([
@@ -66,6 +70,7 @@ describe("translateRequestGrok", () => {
         description: "read a file",
       },
       { type: "web_search" },
+      { type: "x_search" },
     ]);
     expect(body.input).toEqual([
       { type: "message", role: "system", content: "You are Grok." },
@@ -218,7 +223,7 @@ describe("translateRequestGrok", () => {
     expect(body.reasoning).toEqual({ effort: "low" });
   });
 
-  test("injects one hosted web_search tool and drops both client aliases", () => {
+  test("injects hosted search tools and drops client aliases", () => {
     const messages: Message[] = [{ role: "user", content: [{ type: "text", text: "hi" }] }];
     const tools = [
       { name: "Read", input_schema: { type: "object", properties: {} } },
@@ -229,10 +234,11 @@ describe("translateRequestGrok", () => {
     expect(body.tools).toEqual([
       { type: "function", name: "Read", parameters: { type: "object", properties: {} } },
       { type: "web_search" },
+      { type: "x_search" },
     ]);
   });
 
-  test("drops server-handled WebSearch calls and results from replayed history", () => {
+  test("suppresses hosted function echoes while preserving result text", () => {
     const messages: Message[] = [
       { role: "user", content: [{ type: "text", text: "find docs" }] },
       {
@@ -254,6 +260,7 @@ describe("translateRequestGrok", () => {
     ]) as { input: Array<Record<string, unknown>> };
     expect(body.input.some((i) => i.type === "function_call")).toBe(false);
     expect(body.input.some((i) => i.type === "function_call_output")).toBe(false);
+    expect(JSON.stringify(body.input)).toContain("https://x.ai");
   });
 
   test("omits reasoning and include for a non-reasoning model (composer)", () => {
@@ -326,11 +333,16 @@ describe("translateResponseGrok", () => {
     for await (const ev of translateResponseGrok(sseStream(events))) out.push(ev);
 
     expect(out.map((e) => e.kind)).toContain("message_start");
+    expect(out.find((e) => e.kind === "usage")).not.toHaveProperty("contextTokens");
     expect(out.find((e) => e.kind === "thinking_delta")).toEqual({
       kind: "thinking_delta",
       text: "thinking...",
     });
-    expect(out.find((e) => e.kind === "text_delta")).toEqual({ kind: "text_delta", text: "Hello" });
+    expect(out.find((e) => e.kind === "text_delta")).toEqual({
+      kind: "text_delta",
+      text: "Hello",
+      itemId: "m1",
+    });
     expect(out.find((e) => e.kind === "tool_call_start")).toEqual({
       kind: "tool_call_start",
       id: "call_9",
@@ -418,7 +430,7 @@ describe("translateResponseGrok", () => {
     const out: ProviderEvent[] = [];
     for await (const ev of translateResponseGrok(sseStream(events))) out.push(ev);
 
-    expect(out.find((e) => e.kind === "tool_call_start")).toEqual({
+    expect(out.find((e) => e.kind === "tool_call_start")).toMatchObject({
       kind: "tool_call_start",
       id: "ws_1",
       name: "WebSearch",
@@ -480,6 +492,214 @@ describe("translateResponseGrok", () => {
       kind: "message_stop",
       stop_reason: "tool_calls",
     });
+  });
+
+  test.each([
+    "response.completed",
+    "response.done",
+    "response.incomplete",
+  ])("%s keeps live context separate from hosted search usage", async (type) => {
+    const usage = {
+      input_tokens: 106_553,
+      output_tokens: 417,
+      input_tokens_details: { cached_tokens: 67_840 },
+      output_tokens_details: { reasoning_tokens: 253 },
+      total_tokens: 106_970,
+      num_server_side_tools_used: 4,
+      context_details: { input_tokens: 39_802, output_tokens: 101 },
+    };
+    const events = sseStream([{ type, response: { usage } }]);
+    const out = await Array.fromAsync(translateResponseGrok(events));
+    expect(out.find((event) => event.kind === "usage")).toEqual({
+      kind: "usage",
+      inputTokens: 38_713,
+      outputTokens: 417,
+      cacheReadInputTokens: 67_840,
+      thoughtTokens: 253,
+      contextTokens: 39_903,
+    });
+  });
+
+  test("partial context details do not replace usage or set occupancy", async () => {
+    const usage = {
+      input_tokens: 3200,
+      output_tokens: 85,
+      input_tokens_details: { cached_tokens: 2000 },
+      context_details: { input_tokens: 800 },
+    };
+    const events = sseStream([{ type: "response.completed", response: { usage } }]);
+    const out = await Array.fromAsync(translateResponseGrok(events));
+    expect(out.find((event) => event.kind === "usage")).toEqual({
+      kind: "usage",
+      inputTokens: 1200,
+      outputTokens: 85,
+      cacheReadInputTokens: 2000,
+    });
+  });
+
+  test.each([
+    ["max_output_tokens", "length"],
+    ["max_time_limit", "length"],
+    ["content_filter", "refusal"],
+    ["unknown_reason", "length"],
+    [undefined, "length"],
+  ])("maps incomplete reason %s to %s", async (reason, expected) => {
+    const events = sseStream([
+      {
+        type: "response.incomplete",
+        response: { incomplete_details: { reason }, usage: { input_tokens: 10, output_tokens: 2 } },
+      },
+    ]);
+    const out = await Array.fromAsync(translateResponseGrok(events));
+    expect(out.find((event) => event.kind === "usage")).toMatchObject({
+      inputTokens: 10,
+      outputTokens: 2,
+    });
+    expect(out.at(-1)).toEqual({ kind: "message_stop", stop_reason: expected });
+  });
+
+  test("maps incomplete prompt exhaustion to a context-full error", async () => {
+    const events = sseStream([
+      {
+        type: "response.incomplete",
+        response: { incomplete_details: { reason: "max_prompt_tokens" } },
+      },
+    ]);
+    let failure: unknown;
+    try {
+      await Array.fromAsync(translateResponseGrok(events));
+    } catch (error) {
+      failure = error;
+    }
+    expect(isContextWindowExceeded(failure)).toBe(true);
+    expect(classifyProviderError(failure, { provider: "xai" })).toMatchObject({
+      failure: "context_full",
+    });
+  });
+
+  test.each([
+    "max_output_tokens",
+    "max_prompt_tokens",
+    "content_filter",
+  ])("keeps completed tools executable when incomplete reason is %s", async (reason) => {
+    const out = await Array.fromAsync(
+      translateResponseGrok(
+        sseStream([
+          {
+            type: "response.output_item.done",
+            item: {
+              type: "function_call",
+              id: "fc1",
+              call_id: "call1",
+              name: "Read",
+              arguments: '{"path":"/fixture"}',
+            },
+          },
+          { type: "response.incomplete", response: { incomplete_details: { reason } } },
+        ]),
+      ),
+    );
+    expect(out).toContainEqual({
+      kind: "tool_call_complete",
+      id: "call1",
+      name: "Read",
+      input: { path: "/fixture" },
+    });
+    expect(out.at(-1)).toEqual({ kind: "message_stop", stop_reason: "tool_calls" });
+  });
+
+  test.each([
+    "response.reasoning_text.delta",
+    "response.reasoning_summary_text.delta",
+  ])("separates reasoning items for %s without part events", async (type) => {
+    const out = await Array.fromAsync(
+      translateResponseGrok(
+        sseStream([
+          { type, item_id: "first", delta: "One" },
+          { type, item_id: "second", delta: "Two" },
+          { type: "response.completed", response: {} },
+        ]),
+      ),
+    );
+    expect(
+      out
+        .filter((event) => event.kind === "thinking_delta")
+        .map((event) => event.text)
+        .join(""),
+    ).toBe("One\n\nTwo");
+  });
+
+  test("separates reasoning items, sources and summary parts exactly once", async () => {
+    const out = await Array.fromAsync(
+      translateResponseGrok(
+        sseStream([
+          { type: "response.reasoning_text.delta", item_id: "r1", delta: "Think" },
+          { type: "response.reasoning_text.delta", item_id: "r1", delta: "ing" },
+          { type: "response.reasoning_summary_part.added", item_id: "r1", summary_index: 0 },
+          {
+            type: "response.reasoning_summary_text.delta",
+            item_id: "r1",
+            summary_index: 0,
+            delta: "First",
+          },
+          { type: "response.reasoning_summary_part.added", item_id: "r1", summary_index: 1 },
+          {
+            type: "response.reasoning_summary_text.delta",
+            item_id: "r1",
+            summary_index: 1,
+            delta: "Second",
+          },
+          { type: "response.reasoning_summary_part.added", item_id: "r2", summary_index: 0 },
+          {
+            type: "response.reasoning_summary_text.delta",
+            item_id: "r2",
+            summary_index: 0,
+            delta: "Other",
+          },
+          { type: "response.reasoning_text.delta", item_id: "r2", delta: "Details" },
+          { type: "response.completed", response: {} },
+        ]),
+      ),
+    );
+    expect(
+      out
+        .filter((event) => event.kind === "thinking_delta")
+        .map((event) => event.text)
+        .join(""),
+    ).toBe("Thinking\n\nFirst\n\nSecond\n\nOther\n\nDetails");
+  });
+
+  test("separates done-only reasoning items without duplicating streamed summaries", async () => {
+    const out = await Array.fromAsync(
+      translateResponseGrok(
+        sseStream([
+          { type: "response.reasoning_summary_text.delta", item_id: "r1", delta: "Streamed" },
+          {
+            type: "response.output_item.done",
+            item: {
+              type: "reasoning",
+              id: "r1",
+              summary: [{ type: "summary_text", text: "Streamed" }],
+            },
+          },
+          {
+            type: "response.output_item.done",
+            item: {
+              type: "reasoning",
+              id: "r2",
+              summary: [{ type: "summary_text", text: "Fallback" }],
+            },
+          },
+          { type: "response.completed", response: {} },
+        ]),
+      ),
+    );
+    expect(
+      out
+        .filter((event) => event.kind === "thinking_delta")
+        .map((event) => event.text)
+        .join(""),
+    ).toBe("Streamed\n\nFallback");
   });
 
   test("throws when the stream closes before a terminal event", async () => {

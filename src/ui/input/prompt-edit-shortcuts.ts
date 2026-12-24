@@ -19,12 +19,11 @@ import {
 import { lookupKey } from "@/ui/keys/resolver.ts";
 
 export type PromptEditShortcut =
-  | { kind: "edit"; edit: PromptEdit | null; keepHistoryRun?: true }
+  | { kind: "edit"; edit: PromptEdit | null }
   | { kind: "kill"; edit: PromptEdit | null }
   | { kind: "move"; caret: number }
   | { kind: "history-up" }
   | { kind: "history-down" }
-  | { kind: "toggle-keyword" }
   | { kind: "bubble" };
 
 export function effectivePromptKeyName(key: KeyEventData): string | undefined {
@@ -71,7 +70,7 @@ export function promptEditShortcut(input: {
     case "edit:yank":
       return { kind: "edit", edit: yankEdit(text, caret) };
     case "edit:yankPop":
-      return { kind: "edit", edit: yankPopEdit(text), keepHistoryRun: true };
+      return { kind: "edit", edit: yankPopEdit(text) };
     case "edit:deleteNextChar":
       // An empty prompt lets the key bubble: there it means leaving the session,
       // which is the one editing chord that stops being an edit.
@@ -90,8 +89,6 @@ export function promptEditShortcut(input: {
       return { kind: "move", caret: prevGraphemeBoundary(text, caret) };
     case "edit:moveNextChar":
       return { kind: "move", caret: nextGraphemeBoundary(text, caret) };
-    case "prompt:toggleKeyword":
-      return { kind: "toggle-keyword" };
     default:
       return null;
   }

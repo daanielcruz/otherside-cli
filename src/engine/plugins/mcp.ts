@@ -5,11 +5,19 @@ import * as plugins from "@/engine/plugins/registry.ts";
 import type { McpServerConfig as RuntimeMcpServerConfig } from "@/kernel/mcp/protocol/types.ts";
 import { configRoot } from "@/kernel/std/fs/paths.ts";
 import { expandPluginRoot, PLUGIN_ROOT_ENV } from "@/kernel/std/fs/plugin-root.ts";
+import { substitutePluginConfiguration } from "./configuration.ts";
+import type { PluginId } from "./identity.ts";
 import { encodePluginPathSegment } from "./installations.ts";
 import {
   type McpServerConfig as ManifestMcpServerConfig,
   McpServerConfigSchema,
 } from "./manifest.ts";
+import {
+  type PartNameTable,
+  type PluginNameOwner,
+  pluginPartName,
+  pluginServerName,
+} from "./part-names.ts";
 
 function resolveMaybePath(
   value: string,
@@ -108,12 +116,25 @@ function pluginServerRecords(
   return records;
 }
 
+function configuredValue(value: unknown, pluginId: string): unknown {
+  if (typeof value === "string") return substitutePluginConfiguration(value, pluginId, true);
+  if (Array.isArray(value)) return value.map((item) => configuredValue(item, pluginId));
+  if (value !== null && typeof value === "object")
+    return Object.fromEntries(
+      Object.entries(value).map(([key, item]) => [key, configuredValue(item, pluginId)]),
+    );
+  return value;
+}
+
 function adaptServer(
-  server: ManifestMcpServerConfig,
+  input: ManifestMcpServerConfig,
   pluginDir: string,
   pluginId: string,
   existsSyncFn: (path: string) => boolean,
 ): RuntimeMcpServerConfig | null {
+  const configured = McpServerConfigSchema.safeParse(configuredValue(input, pluginId));
+  if (!configured.success) return null;
+  const server = configured.data;
   if (
     (server.type === undefined || server.type === "stdio") &&
     typeof server.command === "string"
@@ -137,31 +158,86 @@ function adaptServer(
     typeof server.url === "string"
   ) {
     const headers = expandHeaders(server.headers, pluginDir);
-    const oauthScopes = server.oauth?.scope;
+    const oauthScopes = server.oauth?.scope ?? server.oauth?.scopes?.join(" ");
     return {
       type: server.type === "sse" ? "sse" : "http",
       url: expandPluginRoot(server.url, pluginDir),
       ...(headers ? { headers } : {}),
       ...(oauthScopes ? { oauthScopes } : {}),
+      ...(server.oauth?.clientId || server.oauth?.callbackPort || server.oauth?.scopes
+        ? {
+            oauth: {
+              ...(server.oauth.clientId ? { clientId: server.oauth.clientId } : {}),
+              ...(server.oauth.callbackPort ? { callbackPort: server.oauth.callbackPort } : {}),
+              ...(server.oauth.scope ? { scope: server.oauth.scope } : {}),
+              ...(server.oauth.scopes ? { scopes: server.oauth.scopes.join(" ") } : {}),
+            },
+          }
+        : {}),
     };
   }
   return null;
 }
 
-export function gatherPluginMcpServers(options?: {
-  existsSync?: (path: string) => boolean;
-  entries?: readonly PluginRegistryEntry[];
-}): Record<string, RuntimeMcpServerConfig> {
+/** One MCP server a loaded plugin brings, under the name its plugin's naming gives it. */
+export interface PluginMcpServer {
+  /** The configured name: `plugin:<plugin>:<server>`, or the full form when overridden. */
+  readonly name: string;
+  readonly pluginId: PluginId;
+  readonly server: string;
+  readonly config: RuntimeMcpServerConfig;
+  /** Another plugin holds the short name: this server is listed, never connected. */
+  readonly overriddenBy?: PluginNameOwner;
+}
+
+export interface PluginMcpServerOptions {
+  readonly existsSync?: (path: string) => boolean;
+  readonly entries?: readonly PluginRegistryEntry[];
+  readonly names?: PartNameTable;
+}
+
+/** Every server the enabled plugins bring, overridden ones included. */
+export function listPluginMcpServers(options?: PluginMcpServerOptions): PluginMcpServer[] {
   const existsSyncFn = options?.existsSync ?? existsSync;
-  const out: Record<string, RuntimeMcpServerConfig> = {};
+  const servers: PluginMcpServer[] = [];
   const entries = options?.entries ?? plugins.list();
   for (const { pluginId, plugin } of entries) {
     if (!options?.entries && !plugins.isRuntimeEnabled(pluginId)) continue;
     const records = pluginServerRecords(plugin.path, plugin.manifest.mcpServers);
-    for (const [serverName, server] of Object.entries(records)) {
-      const adapted = adaptServer(server, plugin.path, pluginId, existsSyncFn);
-      if (adapted) out[`plugin:${pluginId}:${serverName}`] = adapted;
+    for (const [server, record] of Object.entries(records)) {
+      const config = adaptServer(record, plugin.path, pluginId, existsSyncFn);
+      if (!config) continue;
+      const { overriddenBy } = pluginPartName(pluginId, server, options?.names);
+      servers.push({
+        name: pluginServerName(pluginId, server, options?.names),
+        pluginId,
+        server,
+        config,
+        ...(overriddenBy ? { overriddenBy } : {}),
+      });
     }
   }
+  return servers;
+}
+
+/** The servers that connect: every plugin server whose name its plugin owns. */
+export function gatherPluginMcpServers(
+  options?: PluginMcpServerOptions,
+): Record<string, RuntimeMcpServerConfig> {
+  const out: Record<string, RuntimeMcpServerConfig> = {};
+  for (const server of listPluginMcpServers(options)) {
+    if (!server.overriddenBy) out[server.name] = server.config;
+  }
   return out;
+}
+
+export type OverriddenPluginMcpServer = PluginMcpServer & {
+  readonly overriddenBy: PluginNameOwner;
+};
+
+/** The plugin servers that do not connect because another plugin holds their short name. */
+export function listOverriddenPluginMcpServers(): OverriddenPluginMcpServer[] {
+  return listPluginMcpServers().filter(
+    (server): server is OverriddenPluginMcpServer => server.overriddenBy !== undefined,
+  );
 }

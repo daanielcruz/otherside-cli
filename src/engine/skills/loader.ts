@@ -1,7 +1,8 @@
 import { readdirSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { parseFrontmatter } from "@/engine/agents/frontmatter.ts";
-import { register, type Skill } from "./registry.ts";
+import { parseArgumentNames } from "./arguments.ts";
+import { isSkillForkStart, register, type Skill } from "./registry.ts";
 
 export function loadSkillFromMarkdown(
   name: string,
@@ -19,6 +20,8 @@ export function loadSkillFromMarkdown(
   const modelInvocable =
     modelInvocableField === undefined ? ctx !== "fork" : modelInvocableField !== "false";
   const argumentHint = parsed.fields.argumentHint?.trim() || null;
+  const argumentNames = parseArgumentNames(parsed.fields.arguments);
+  const forkStart = ctx === "fork" ? parsed.fields.forkFrom?.trim() : undefined;
   const skill: Skill = {
     name: parsed.fields.name ?? name,
     aliases,
@@ -28,10 +31,12 @@ export function loadSkillFromMarkdown(
     userInvocable,
     modelInvocable,
     context: ctx,
+    ...(isSkillForkStart(forkStart) ? { forkStart } : {}),
     body: parsed.body,
     builtin,
     source: source ?? (builtin ? "builtin" : "user"),
     ...(skillRoot ? { skillRoot } : {}),
+    ...(argumentNames.length > 0 ? { argumentNames } : {}),
     authorModelLock: modelInvocableField === "false",
   };
   return skill;
@@ -103,7 +108,11 @@ export function loadProjectCommandsFromDirectory(dir: string, fs: LoaderFS = def
   return count;
 }
 
-export function readSkillsFromDir(dir: string, source: "user" | "project" = "user"): number {
+export function readSkillsFromDir(
+  dir: string,
+  source: "user" | "project" = "user",
+  acceptDirectory: (path: string) => boolean = () => true,
+): number {
   let entries: string[];
   try {
     entries = readdirSync(dir);
@@ -120,6 +129,7 @@ export function readSkillsFromDir(dir: string, source: "user" | "project" = "use
       continue;
     }
     if (stat.isDirectory()) {
+      if (!acceptDirectory(path)) continue;
       const skillFile = join(path, "SKILL.md");
       try {
         const content = readFileSync(skillFile, "utf8");

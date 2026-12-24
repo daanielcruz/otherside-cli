@@ -1,8 +1,9 @@
 import { afterAll, afterEach, beforeEach, describe, expect, it, mock } from "bun:test";
 import * as childProcessModule from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { removeScratch } from "@/kernel/std/testing/remove-scratch.ts";
 
 const originalChildProcess = { ...childProcessModule };
 mock.module("node:child_process", () => ({
@@ -15,20 +16,21 @@ mock.module("node:child_process", () => ({
   ) => callback(null, "", ""),
 }));
 
-import { subscribe as subscribeVisibleTasks } from "@/engine/background/tasks/index.ts";
+import { Agent } from "@/engine/queue/index.ts";
 import { sessionPathForCwd } from "@/engine/session/paths.ts";
 import { appendRecord, loadSessionForResume } from "@/engine/session/persist.ts";
 import type { SessionRecord } from "@/engine/session/record/index.ts";
 import { Session } from "@/engine/session/record/state.ts";
 import type { TranscriptEntry } from "@/engine/session/record/types.ts";
 import { loadSystemInjectionsForSession } from "@/engine/session/system-injection-store.ts";
+import { DEFAULT_CONFIG } from "@/kernel/config/config.ts";
 import { setActivePasteStore } from "@/kernel/std/paste/registry.ts";
 import type { PasteStore } from "@/kernel/std/types/paste.ts";
 import {
   createResumeSession,
   hydrateSessionFromRecords,
   type ResumeSessionDeps,
-  replayInjectionsFromRecords,
+  replaySystemInjectionsFromRecords,
 } from "../resume.ts";
 
 afterAll(() => {
@@ -133,7 +135,7 @@ describe("resume cwd guard", () => {
   afterEach(() => {
     if (savedConfigDir === undefined) delete process.env.OTHERSIDE_CONFIG_DIR;
     else process.env.OTHERSIDE_CONFIG_DIR = savedConfigDir;
-    rmSync(base, { recursive: true, force: true });
+    removeScratch(base);
   });
 
   it("matches canonical paths when the current cwd is a symlink", async () => {
@@ -150,59 +152,6 @@ describe("resume cwd guard", () => {
 
     const loaded = await loadSessionForResume(persisted.id, linkedCwd);
     expect(loaded.records).toHaveLength(1);
-  });
-
-  it("wakes visible-task subscribers after rebinding the resumed session", async () => {
-    const persisted = new Session("tasklist-wake-resume", process.cwd());
-    await appendRecord(persisted, {
-      type: "user_message",
-      ts: "2026-06-23T00:00:00.000Z",
-      content: "hello",
-    });
-
-    let wakes = 0;
-    const unsubscribe = subscribeVisibleTasks(() => {
-      wakes += 1;
-    });
-    const noop = (): void => {};
-    const current = new Session("current-session", process.cwd());
-    const resume = createResumeSession({
-      session: current,
-      broker: {
-        read: () => ({
-          provider: "anthropic",
-          model: "test-model",
-          effort: "high",
-          fastMode: false,
-          permissionMode: "default",
-          ultracode: false,
-        }),
-        dispatch: noop,
-      },
-      agent: { resetSessionScopedPermissions: noop, injections: { drain: () => [] } },
-      sessionTitle: { setTitle: noop, setAttempted: noop, reset: noop },
-      createPasteStore: () => ({ clear: noop }),
-      recordsToTranscript: () => [],
-      getRuntimeConfig: () => ({}),
-      setTranscript: noop,
-      setMainLastContext: noop,
-      setUsageByProvider: noop,
-      setMainTokenTotals: noop,
-      pasteStoreRef: { current: { clear: noop } },
-      suppressBrokerPersistenceRef: { current: false },
-      persistedSessionBrokerStateRef: { current: "" },
-      nextTranscriptId: (prefix: string) => `${prefix}_test`,
-      transcriptBatch: { flushNow: noop },
-      runSessionFinalizers: noop,
-      resetRenderSurface: noop,
-    } as unknown as ResumeSessionDeps);
-
-    try {
-      await resume(persisted.id);
-      expect(wakes).toBeGreaterThan(0);
-    } finally {
-      unsubscribe();
-    }
   });
 
   it("keeps title generation closed when a resumed session has no title", async () => {
@@ -230,7 +179,11 @@ describe("resume cwd guard", () => {
         }),
         dispatch: noop,
       },
-      agent: { resetSessionScopedPermissions: noop, injections: { drain: () => [] } },
+      agent: {
+        resetSessionScopedPermissions: noop,
+        rebindSessionIdentity: noop,
+        discardInjections: noop,
+      },
       sessionTitle: {
         setTitle: (title: string | null) => {
           titles.push(title);
@@ -292,7 +245,11 @@ describe("resume cwd guard", () => {
         }),
         dispatch: noop,
       },
-      agent: { resetSessionScopedPermissions: noop, injections: { drain: () => [] } },
+      agent: {
+        resetSessionScopedPermissions: noop,
+        rebindSessionIdentity: noop,
+        discardInjections: noop,
+      },
       sessionTitle: { setTitle: noop, setAttempted: noop, reset: noop },
       createPasteStore: () => ({ clear: noop }),
       recordsToTranscript: () => [{ id: "resumed-entry", kind: "user", text: "resumed message" }],
@@ -319,6 +276,68 @@ describe("resume cwd guard", () => {
     expect(currentEntries).toEqual([
       { id: "resumed-entry", kind: "user", text: "resumed message" },
     ]);
+  });
+
+  it("leaves input the session still had queued unsent and replays only the system's injections", async () => {
+    const persisted = new Session("closed-with-queued-input", process.cwd());
+    await appendRecord(persisted, {
+      type: "user_message",
+      ts: "2026-07-20T00:00:00.000Z",
+      content: "fixture prompt the session answered",
+    });
+    await appendRecord(persisted, {
+      type: "injection_queued",
+      ts: "2026-07-20T00:00:01.000Z",
+      text: "fixture input still queued when the session closed",
+      source: "user",
+      queueId: "queued-at-close",
+    });
+    await appendRecord(persisted, {
+      type: "injection_queued",
+      ts: "2026-07-20T00:00:02.000Z",
+      text: "fixture system reminder",
+      source: "system",
+    });
+
+    const noop = (): void => {};
+    const current = new Session("current-session", process.cwd());
+    const broker = {
+      read: () => ({
+        provider: "anthropic",
+        model: "test-model",
+        effort: "high",
+        fastMode: false,
+        permissionMode: "default",
+        ultracode: false,
+      }),
+      dispatch: noop,
+    } as unknown as ResumeSessionDeps["broker"];
+    const agent = new Agent({ session: current, config: DEFAULT_CONFIG, broker });
+    const resume = createResumeSession({
+      session: current,
+      broker,
+      agent,
+      sessionTitle: { setTitle: noop, setAttempted: noop, reset: noop },
+      createPasteStore: () => ({ clear: noop }),
+      recordsToTranscript: () => [],
+      getRuntimeConfig: () => ({}),
+      setTranscript: noop,
+      setMainLastContext: noop,
+      setUsageByProvider: noop,
+      setMainTokenTotals: noop,
+      pasteStoreRef: { current: { clear: noop } },
+      suppressBrokerPersistenceRef: { current: false },
+      persistedSessionBrokerStateRef: { current: "" },
+      nextTranscriptId: (prefix: string) => `${prefix}_test`,
+      transcriptBatch: { flushNow: noop },
+      runSessionFinalizers: noop,
+      resetRenderSurface: noop,
+    } as unknown as ResumeSessionDeps);
+
+    await resume(persisted.id);
+
+    expect(agent.injections.peek()).toEqual(["fixture system reminder"]);
+    expect(agent.pendingUserInputDrainer).toBeNull();
   });
 
   it("refuses the panel callback before mutating session state", async () => {
@@ -394,7 +413,7 @@ describe("system injection side store", () => {
     } else {
       process.env.OTHERSIDE_TOOL_RESULTS_DIR = savedToolResultsDir;
     }
-    rmSync(base, { recursive: true, force: true });
+    removeScratch(base);
   });
 
   it("keeps new system injections out of records and replays them from the side store", async () => {
@@ -409,27 +428,29 @@ describe("system injection side store", () => {
     expect(session.records).toHaveLength(0);
     expect(session.systemInjections).toEqual([
       {
+        kind: "queued",
         ts: "2026-06-23T00:00:00.000Z",
         text: "system reminder",
-        virtualIndex: 0,
+        afterUuid: null,
       },
     ]);
     const stored = loadSystemInjectionsForSession(session.id, session.cwd);
     expect(stored).toEqual(session.systemInjections);
 
     const replayed: string[] = [];
-    replayInjectionsFromRecords(
+    replaySystemInjectionsFromRecords(
       [],
       {
-        injections: { drain: () => [] },
+        discardInjections: () => {},
         pushInjectionInMemoryOnly: (text: string) => replayed.push(text),
+        restorePersistedInjection: (text: string) => replayed.push(text),
       } as never,
       stored,
     );
     expect(replayed).toEqual(["system reminder"]);
 
     const afterCompact: string[] = [];
-    replayInjectionsFromRecords(
+    replaySystemInjectionsFromRecords(
       [
         {
           type: "compaction_mark",
@@ -438,12 +459,53 @@ describe("system injection side store", () => {
         },
       ],
       {
-        injections: { drain: () => [] },
+        discardInjections: () => {},
         pushInjectionInMemoryOnly: (text: string) => afterCompact.push(text),
+        restorePersistedInjection: (text: string) => afterCompact.push(text),
       } as never,
       stored,
     );
     expect(afterCompact).toEqual([]);
+  });
+
+  it("rejects a persisted receipt without publishing it or damaging the next append", async () => {
+    const session = new Session("rejected-receipt", base);
+    await appendRecord(session, {
+      type: "injection_queued",
+      ts: "2026-07-20T00:00:00.000Z",
+      text: "pending",
+      source: "user",
+      queueId: "q",
+    });
+    const before = session.chain.headUuid;
+    let decisions = 0;
+    await appendRecord(
+      session,
+      { type: "user_message", ts: "2026-07-20T00:00:01.000Z", content: "pending", queueId: "q" },
+      {
+        accept: () => {
+          decisions += 1;
+          return false;
+        },
+      },
+    );
+    expect(decisions).toBe(1);
+    expect(session.chain.headUuid).toBe(before);
+    expect(session.records.filter((record) => record.type === "user_message")).toHaveLength(0);
+    await appendRecord(session, {
+      type: "injection_queued",
+      ts: "2026-07-20T00:00:02.000Z",
+      text: "new arrival",
+      source: "user",
+      queueId: "new",
+    });
+    const loaded = await loadSessionForResume(session.id, base);
+    expect(loaded.records.filter((record) => record.type === "user_message")).toHaveLength(0);
+    expect(
+      loaded.records
+        .filter((record) => record.type === "injection_queued")
+        .map((record) => record.text),
+    ).toEqual(["pending", "new arrival"]);
   });
 
   it("keeps user injections in records for sync", async () => {
@@ -458,203 +520,6 @@ describe("system injection side store", () => {
     expect(session.systemInjections).toHaveLength(0);
     expect(session.records).toHaveLength(1);
     expect(session.records[0]?.type).toBe("injection_queued");
-  });
-
-  it("replays only undelivered user injections", () => {
-    const replayed: string[] = [];
-    const agent = {
-      injections: { drain: () => [] },
-      pushInjectionInMemoryOnly: (text: string) => replayed.push(text),
-    } as never;
-    replayInjectionsFromRecords(
-      [
-        {
-          type: "injection_queued",
-          ts: "2026-07-20T00:00:00.000Z",
-          text: "answered",
-          source: "user",
-        },
-        { type: "user_message", ts: "2026-07-20T00:00:01.000Z", content: "answered" },
-        {
-          type: "injection_queued",
-          ts: "2026-07-20T00:00:02.000Z",
-          text: "pending",
-          source: "user",
-        },
-      ],
-      agent,
-      [],
-    );
-    expect(replayed).toEqual(["pending"]);
-  });
-
-  it("consumes one delivery per queued copy of the same text", () => {
-    const replayed: string[] = [];
-    const agent = {
-      injections: { drain: () => [] },
-      pushInjectionInMemoryOnly: (text: string) => replayed.push(text),
-    } as never;
-    replayInjectionsFromRecords(
-      [
-        { type: "injection_queued", ts: "2026-07-20T00:00:00.000Z", text: "again", source: "user" },
-        { type: "user_message", ts: "2026-07-20T00:00:01.000Z", content: "again" },
-        { type: "injection_queued", ts: "2026-07-20T00:00:02.000Z", text: "again", source: "user" },
-      ],
-      agent,
-      [],
-    );
-    expect(replayed).toEqual(["again"]);
-  });
-
-  it("never replays a queued injection consumed by a dequeue marker", () => {
-    const replayed: string[] = [];
-    const agent = {
-      injections: { drain: () => [] },
-      pushInjectionInMemoryOnly: (text: string) => replayed.push(text),
-    } as never;
-    replayInjectionsFromRecords(
-      [
-        {
-          type: "injection_queued",
-          ts: "2026-07-20T00:00:00.000Z",
-          text: "restored to prompt",
-          source: "user",
-        },
-        {
-          type: "injection_queued",
-          ts: "2026-07-20T00:00:01.000Z",
-          text: "still pending",
-          source: "user",
-        },
-        { type: "injection_dequeued", ts: "2026-07-20T00:00:02.000Z", text: "restored to prompt" },
-      ],
-      agent,
-      [],
-    );
-    expect(replayed).toEqual(["still pending"]);
-  });
-
-  it("never replays queued slash commands as model text", () => {
-    const replayed: string[] = [];
-    const agent = {
-      injections: { drain: () => [] },
-      pushInjectionInMemoryOnly: (text: string) => replayed.push(text),
-    } as never;
-    replayInjectionsFromRecords(
-      [
-        {
-          type: "injection_queued",
-          ts: "2026-07-20T00:00:00.000Z",
-          text: "/compact",
-          source: "user",
-        },
-        {
-          type: "injection_queued",
-          ts: "2026-07-20T00:00:01.000Z",
-          text: "keep me",
-          source: "user",
-        },
-      ],
-      agent,
-      [],
-    );
-    expect(replayed).toEqual(["keep me"]);
-  });
-
-  it("never lets an earlier user message consume a later queued injection", () => {
-    const replayed: string[] = [];
-    const agent = {
-      injections: { drain: () => [] },
-      pushInjectionInMemoryOnly: (text: string) => replayed.push(text),
-    } as never;
-    replayInjectionsFromRecords(
-      [
-        { type: "user_message", ts: "2026-07-20T00:00:00.000Z", content: "typed idle" },
-        {
-          type: "injection_queued",
-          ts: "2026-07-20T00:00:01.000Z",
-          text: "typed idle",
-          source: "user",
-        },
-      ],
-      agent,
-      [],
-    );
-    expect(replayed).toEqual(["typed idle"]);
-  });
-
-  it("consumes every queued entry delivered as one combined user message", () => {
-    const replayed: string[] = [];
-    const agent = {
-      injections: { drain: () => [] },
-      pushInjectionInMemoryOnly: (text: string) => replayed.push(text),
-    } as never;
-    replayInjectionsFromRecords(
-      [
-        { type: "injection_queued", ts: "2026-07-20T00:00:00.000Z", text: "first", source: "user" },
-        {
-          type: "injection_queued",
-          ts: "2026-07-20T00:00:01.000Z",
-          text: "second",
-          source: "user",
-        },
-        { type: "user_message", ts: "2026-07-20T00:00:02.000Z", content: "first\n\nsecond" },
-      ],
-      agent,
-      [],
-    );
-    expect(replayed).toEqual([]);
-  });
-
-  it("combined consumption skips entries absent from the combined delivery", () => {
-    const replayed: string[] = [];
-    const agent = {
-      injections: { drain: () => [] },
-      pushInjectionInMemoryOnly: (text: string) => replayed.push(text),
-    } as never;
-    replayInjectionsFromRecords(
-      [
-        { type: "injection_queued", ts: "2026-07-20T00:00:00.000Z", text: "first", source: "user" },
-        {
-          type: "injection_queued",
-          ts: "2026-07-20T00:00:01.000Z",
-          text: "taken back",
-          source: "user",
-        },
-        {
-          type: "injection_queued",
-          ts: "2026-07-20T00:00:02.000Z",
-          text: "second",
-          source: "user",
-        },
-        { type: "user_message", ts: "2026-07-20T00:00:03.000Z", content: "first\n\nsecond" },
-      ],
-      agent,
-      [],
-    );
-    expect(replayed).toEqual(["taken back"]);
-  });
-
-  it("never lets a combined delivery consume an unrelated superstring entry", () => {
-    const replayed: string[] = [];
-    const agent = {
-      injections: { drain: () => [] },
-      pushInjectionInMemoryOnly: (text: string) => replayed.push(text),
-    } as never;
-    replayInjectionsFromRecords(
-      [
-        {
-          type: "injection_queued",
-          ts: "2026-07-20T00:00:00.000Z",
-          text: "first\n\nsecond extended",
-          source: "user",
-        },
-        { type: "user_message", ts: "2026-07-20T00:00:01.000Z", content: "first\n\nsecond" },
-      ],
-      agent,
-      [],
-    );
-    expect(replayed).toEqual(["first\n\nsecond extended"]);
   });
 
   it("spills compaction summaries in memory while keeping the transcript inline", async () => {

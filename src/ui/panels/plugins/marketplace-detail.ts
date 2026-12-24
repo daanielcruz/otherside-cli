@@ -43,18 +43,16 @@ export function marketplaceDetailView(input: {
   }
 
   if (view === "confirm-remove") {
+    const warn = { color: Color.warning, bold: true };
     return {
       body: [
-        renderTextWithStyles(`Remove marketplace ${marketplace.name}?`, {
-          color: Color.warning,
-          bold: true,
-        }),
+        renderTextWithStyles("Remove marketplace ", warn) +
+          renderTextWithStyles(marketplace.name, { ...warn, italic: true }) +
+          renderTextWithStyles("?", warn),
         "",
-        renderTextWithStyles("This removes the marketplace from the configured list.", {
-          color: Color.warning,
-        }),
+        `Press ${renderTextWithStyles("y", { bold: true })} to confirm or ${renderTextWithStyles("n", { bold: true })} to cancel`,
       ],
-      footerHints: footerHintsFor("marketplaces", "confirm-remove"),
+      footerHints: [],
     };
   }
 

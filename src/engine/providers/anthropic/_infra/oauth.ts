@@ -1,5 +1,5 @@
+import { signInGuidance } from "@/engine/accounts/sign-in-guidance.ts";
 import type { AuthStrategy } from "@/engine/contract/types.ts";
-import { buildOauthAuthStrategy } from "@/engine/providers/_shared/oauth/auth-strategy.ts";
 import {
   generateState,
   type PkceFlowHandle,
@@ -9,18 +9,28 @@ import { generatePkce } from "@/engine/providers/_shared/pkce.ts";
 import { openBrowser } from "@/kernel/std/browser.ts";
 import { ProviderHttpError } from "@/kernel/std/types/error-meta.ts";
 import { providerDisplayName } from "@/kernel/std/types/provider-ids.ts";
-import { type AnthropicTokens, loadFor, saveFor } from "@/kernel/storage/credentials.ts";
+import {
+  type AnthropicTokens,
+  isAnthropicOAuthCredential,
+  loadFor,
+  saveAnthropicSignIn,
+  saveFor,
+} from "@/kernel/storage/credentials.ts";
 import {
   CLIENT_ID,
+  KEPT_SCOPES,
   LOGIN_SCOPES,
   OAUTH_AUTHORIZE_URL,
   OAUTH_REDIRECT_URI,
   OAUTH_TOKEN_URL,
   REFRESH_SCOPES,
   UA_AXIOS,
+  VOICE_SCOPE,
 } from "./fingerprint.ts";
 
 const REFRESH_SAFETY_MARGIN_MS = 60_000;
+const PROVIDER_ID = "anthropic";
+const INFERENCE_SCOPE = "user:inference";
 
 interface TokenResponse {
   token_type: string;
@@ -34,6 +44,35 @@ interface TokenResponse {
 }
 
 export type AnthropicLoginHandle = PkceFlowHandle<AnthropicTokens>;
+
+/** Where a completed browser sign-in stores its tokens. */
+export type AnthropicTokenStore = (tokens: AnthropicTokens, signal?: AbortSignal) => Promise<void>;
+
+const storeStandardSignIn: AnthropicTokenStore = (tokens, signal) =>
+  saveAnthropicSignIn({ lane: "oauth", credential: tokens }, signal);
+
+/** Where one sign-in's tokens are read and its renewals written. */
+export interface AnthropicTokenSlot {
+  read(): Promise<AnthropicTokens | null>;
+  /** Stores renewed tokens; `spent` is the refresh token they replace. */
+  save(tokens: AnthropicTokens, spent: string): Promise<void>;
+  /** The failure when the slot holds no tokens. */
+  missing(): Error;
+  /** The failure when the token service refused the refresh token and no other flow renewed it. */
+  refused(responseText: string): Error;
+  /** Options every request of this sign-in's renewal carries. */
+  requestInit?: RequestInit;
+}
+
+const standardSlot: AnthropicTokenSlot = {
+  read: async () => {
+    const credential = await loadFor(PROVIDER_ID);
+    return isAnthropicOAuthCredential(credential) ? credential : null;
+  },
+  save: (tokens) => saveFor(PROVIDER_ID, tokens),
+  missing: () => new Error(`no ${PROVIDER_ID} credentials — ${signInGuidance(PROVIDER_ID)}`),
+  refused: (body) => new ProviderHttpError({ provider: PROVIDER_ID, status: 401, body }),
+};
 
 function buildAuthorizeUrl(challenge: string, state: string, redirectUri: string): string {
   const u = new URL(OAUTH_AUTHORIZE_URL);
@@ -65,8 +104,15 @@ function tokensFromResponse(resp: TokenResponse): AnthropicTokens {
   };
 }
 
-async function postJson(url: string, body: unknown): Promise<Response> {
+async function postJson(
+  url: string,
+  body: unknown,
+  signal?: AbortSignal,
+  init?: RequestInit,
+): Promise<Response> {
   return fetch(url, {
+    ...init,
+    ...(signal ? { signal } : {}),
     method: "POST",
     headers: {
       "Content-Type": "application/json",
@@ -85,6 +131,23 @@ class RefreshExchangeError extends Error {
   }
 }
 
+/** The refresh set followed by the kept scopes this token already carries. */
+function refreshScopesFor(tokens: AnthropicTokens, extra: readonly string[] = []): string[] {
+  const kept = KEPT_SCOPES.filter((scope) => tokens.scopes?.includes(scope) === true);
+  return [...new Set([...REFRESH_SCOPES, ...kept, ...extra])];
+}
+
+function grants(tokens: AnthropicTokens, scope: string): boolean {
+  return tokens.scopes?.includes(scope) === true;
+}
+
+/** The token service renewed the sign-in without granting a scope the call asked for. */
+export class ScopeNotGrantedError extends Error {
+  constructor(readonly scope: string) {
+    super(`The sign-in was not granted ${scope}.`);
+  }
+}
+
 function tokensChanged(current: AnthropicTokens, prior: AnthropicTokens): boolean {
   return current.accessToken !== prior.accessToken || current.refreshToken !== prior.refreshToken;
 }
@@ -97,46 +160,81 @@ function isInvalidGrantError(err: unknown): err is RefreshExchangeError {
   );
 }
 
-export function createAnthropicOAuth(providerId: "anthropic" | "anthropic-cloud") {
-  let activeRefreshPromise: Promise<AnthropicTokens> | null = null;
+function isInvalidScopeError(err: unknown): err is RefreshExchangeError {
+  return (
+    err instanceof RefreshExchangeError &&
+    err.status === 400 &&
+    /\binvalid_scope\b/i.test(err.responseText)
+  );
+}
 
-  async function exchangeCode(
-    code: string,
-    state: string,
-    verifier: string,
-    redirectUri: string,
-  ): Promise<AnthropicTokens> {
-    const resp = await postJson(OAUTH_TOKEN_URL, {
-      grant_type: "authorization_code",
-      code,
-      redirect_uri: redirectUri,
-      client_id: CLIENT_ID,
-      code_verifier: verifier,
-      state,
-    });
-    if (!resp.ok) {
-      const text = await resp.text().catch(() => "");
-      throw new Error(`token exchange failed: HTTP ${resp.status}: ${text}`);
-    }
+async function settled(work: Promise<unknown> | null): Promise<void> {
+  await work?.catch(() => {});
+}
+
+export function createAnthropicOAuth(slot: AnthropicTokenSlot = standardSlot) {
+  // A refresh token is spent once, so a refresh and a voice grant take turns. Neither
+  // answers for the other: a refused voice scope must not fail an ordinary request.
+  let activeRefresh: Promise<AnthropicTokens> | null = null;
+  let activeVoiceGrant: Promise<AnthropicTokens> | null = null;
+
+  function storedTokens(): Promise<AnthropicTokens | null> {
+    return slot.read();
+  }
+
+  async function exchangeCode(input: {
+    code: string;
+    state: string;
+    verifier: string;
+    redirectUri: string;
+    signal?: AbortSignal;
+    store: AnthropicTokenStore;
+    init?: RequestInit;
+  }): Promise<AnthropicTokens> {
+    const { code, state, verifier, redirectUri, signal, store, init } = input;
+    const resp = await postJson(
+      OAUTH_TOKEN_URL,
+      {
+        grant_type: "authorization_code",
+        code,
+        redirect_uri: redirectUri,
+        client_id: CLIENT_ID,
+        code_verifier: verifier,
+        state,
+      },
+      signal,
+      init,
+    );
+    if (!resp.ok) throw new Error("Token exchange failed.");
     const tokens = tokensFromResponse((await resp.json()) as TokenResponse);
-    await saveFor(providerId, tokens);
+    await store(tokens, signal);
     return tokens;
   }
 
-  async function refreshTokens(refreshToken: string): Promise<AnthropicTokens> {
-    const resp = await postJson(OAUTH_TOKEN_URL, {
-      grant_type: "refresh_token",
-      refresh_token: refreshToken,
-      client_id: CLIENT_ID,
-      scope: REFRESH_SCOPES.join(" "),
-    });
+  async function refreshTokens(
+    refreshToken: string,
+    scopes: readonly string[],
+  ): Promise<AnthropicTokens> {
+    const resp = await postJson(
+      OAUTH_TOKEN_URL,
+      {
+        grant_type: "refresh_token",
+        refresh_token: refreshToken,
+        client_id: CLIENT_ID,
+        scope: scopes.join(" "),
+      },
+      undefined,
+      slot.requestInit,
+    );
     if (!resp.ok) {
       const text = await resp.text().catch(() => "");
       throw new RefreshExchangeError(resp.status, text);
     }
     const fresh = tokensFromResponse((await resp.json()) as TokenResponse);
     // Refresh grants can omit identity fields; retain this namespace's stored identity.
-    const prior = await loadFor(providerId);
+    const prior = await storedTokens();
+    if (!prior) throw new Error(`${PROVIDER_ID} credentials changed during OAuth refresh`);
+    if (prior.refreshToken !== refreshToken) return prior;
     const tokens: AnthropicTokens = { ...fresh };
     const accountUuid = fresh.accountUuid ?? prior?.accountUuid;
     const accountEmail = fresh.accountEmail ?? prior?.accountEmail;
@@ -146,42 +244,42 @@ export function createAnthropicOAuth(providerId: "anthropic" | "anthropic-cloud"
     if (accountEmail) tokens.accountEmail = accountEmail;
     if (organizationName) tokens.organizationName = organizationName;
     if (organizationUuid) tokens.organizationUuid = organizationUuid;
-    await saveFor(providerId, tokens);
+    await slot.save(tokens, refreshToken);
     return tokens;
+  }
+
+  // A token granted before a scope joined the refresh set can refuse the wider
+  // set; an inference token then refreshes with the scopes it already holds.
+  async function refreshWithGrantedFallback(stored: AnthropicTokens): Promise<AnthropicTokens> {
+    try {
+      return await refreshTokens(stored.refreshToken, refreshScopesFor(stored));
+    } catch (err) {
+      const granted = stored.scopes ?? [];
+      if (!isInvalidScopeError(err) || !granted.includes(INFERENCE_SCOPE)) throw err;
+      return refreshTokens(stored.refreshToken, granted);
+    }
   }
 
   async function executeRefresh(
     prior: AnthropicTokens | undefined,
     opts?: { force?: boolean },
   ): Promise<AnthropicTokens> {
-    try {
-      const stored = await loadFor(providerId);
-      if (!stored) {
-        throw new Error(
-          `no ${providerId} credentials — run \`otherside login --provider ${providerId}\``,
-        );
-      }
-      // Another flow won the rotation race; do not reuse the single-use refresh token.
-      if (prior && tokensChanged(stored, prior)) return stored;
-      if (!opts?.force && stored.expiresAt - REFRESH_SAFETY_MARGIN_MS > Date.now()) return stored;
+    const stored = await storedTokens();
+    if (!stored) throw slot.missing();
+    // Another flow won the rotation race; do not reuse the single-use refresh token.
+    if (prior && tokensChanged(stored, prior)) return stored;
+    if (!opts?.force && stored.expiresAt - REFRESH_SAFETY_MARGIN_MS > Date.now()) return stored;
 
-      try {
-        return await refreshTokens(stored.refreshToken);
-      } catch (err) {
-        // A different process can rotate the token after our read. Adopt its stored winner.
-        if (isInvalidGrantError(err)) {
-          const reloaded = await loadFor(providerId);
-          if (reloaded && tokensChanged(reloaded, stored)) return reloaded;
-          throw new ProviderHttpError({
-            provider: providerId,
-            status: 401,
-            body: err.responseText,
-          });
-        }
-        throw err;
+    try {
+      return await refreshWithGrantedFallback(stored);
+    } catch (err) {
+      // A different process can rotate the token after our read. Adopt its stored winner.
+      if (isInvalidGrantError(err)) {
+        const reloaded = await storedTokens();
+        if (reloaded && tokensChanged(reloaded, stored)) return reloaded;
+        throw slot.refused(err.responseText);
       }
-    } finally {
-      activeRefreshPromise = null;
+      throw err;
     }
   }
 
@@ -189,8 +287,48 @@ export function createAnthropicOAuth(providerId: "anthropic" | "anthropic-cloud"
     prior?: AnthropicTokens,
     opts?: { force?: boolean },
   ): Promise<AnthropicTokens> {
-    if (!activeRefreshPromise) activeRefreshPromise = executeRefresh(prior, opts);
-    return activeRefreshPromise;
+    activeRefresh ??= settled(activeVoiceGrant)
+      .then(() => executeRefresh(prior, opts))
+      .finally(() => {
+        activeRefresh = null;
+      });
+    return activeRefresh;
+  }
+
+  async function executeVoiceGrant(): Promise<AnthropicTokens> {
+    const stored = await storedTokens();
+    if (!stored) throw slot.missing();
+    if (grants(stored, VOICE_SCOPE)) return stored;
+    let renewed: AnthropicTokens;
+    try {
+      renewed = await refreshTokens(stored.refreshToken, refreshScopesFor(stored, [VOICE_SCOPE]));
+    } catch (err) {
+      if (isInvalidScopeError(err)) throw new ScopeNotGrantedError(VOICE_SCOPE);
+      if (isInvalidGrantError(err)) {
+        const reloaded = await storedTokens();
+        if (reloaded && tokensChanged(reloaded, stored)) {
+          if (grants(reloaded, VOICE_SCOPE)) return reloaded;
+          throw new ScopeNotGrantedError(VOICE_SCOPE);
+        }
+        throw slot.refused(err.responseText);
+      }
+      throw err;
+    }
+    if (!grants(renewed, VOICE_SCOPE)) throw new ScopeNotGrantedError(VOICE_SCOPE);
+    return renewed;
+  }
+
+  /** Tokens that carry the voice scope, renewing the sign-in to ask for it when missing. */
+  async function voiceTokens(): Promise<AnthropicTokens> {
+    const stored = await storedTokens();
+    if (!stored) throw slot.missing();
+    if (grants(stored, VOICE_SCOPE)) return currentTokens();
+    activeVoiceGrant ??= settled(activeRefresh)
+      .then(executeVoiceGrant)
+      .finally(() => {
+        activeVoiceGrant = null;
+      });
+    return activeVoiceGrant;
   }
 
   async function login(): Promise<AnthropicTokens> {
@@ -199,17 +337,21 @@ export function createAnthropicOAuth(providerId: "anthropic" | "anthropic-cloud"
     return flow.result;
   }
 
-  async function beginLogin(): Promise<AnthropicLoginHandle> {
+  async function beginLogin(
+    signal?: AbortSignal,
+    store: AnthropicTokenStore = storeStandardSignIn,
+    init?: RequestInit,
+  ): Promise<AnthropicLoginHandle> {
     return runPkceFlow<AnthropicTokens>({
-      providerLabel: providerDisplayName(providerId),
+      signal,
+      providerLabel: providerDisplayName(PROVIDER_ID),
       callbackPath: "/callback",
       portStart: 54545,
       portEnd: 54545 + 64,
       redirectUriHost: "localhost",
       buildAuthorizeUrl: ({ challenge, state, redirectUri }) =>
         buildAuthorizeUrl(challenge, state, redirectUri),
-      exchange: ({ code, verifier, state, redirectUri }) =>
-        exchangeCode(code, state, verifier, redirectUri),
+      exchange: (exchange) => exchangeCode({ ...exchange, store, ...(init ? { init } : {}) }),
     });
   }
 
@@ -228,21 +370,34 @@ export function createAnthropicOAuth(providerId: "anthropic" | "anthropic-cloud"
     if (returnedState !== state) {
       throw new Error(`state mismatch: sent ${state}, got ${returnedState}`);
     }
-    return exchangeCode(code, returnedState, pkce.verifier, OAUTH_REDIRECT_URI);
+    return exchangeCode({
+      code,
+      state: returnedState,
+      verifier: pkce.verifier,
+      redirectUri: OAUTH_REDIRECT_URI,
+      store: storeStandardSignIn,
+    });
   }
 
-  const Auth: AuthStrategy = buildOauthAuthStrategy<AnthropicTokens>({
-    providerId,
-    refresh: (tokens) => runRefresh(tokens),
-  });
+  const Auth: AuthStrategy = {
+    async load() {
+      const tokens = await storedTokens();
+      return tokens ? { kind: "oauth", expiresAt: tokens.expiresAt, raw: tokens } : null;
+    },
+    async refresh(creds) {
+      if (!isAnthropicOAuthCredential(creds.raw))
+        throw new Error(`${PROVIDER_ID} requires OAuth credentials`);
+      const tokens = await runRefresh(creds.raw);
+      return { kind: "oauth", expiresAt: tokens.expiresAt, raw: tokens };
+    },
+    isExpired(creds) {
+      return (creds.expiresAt ?? 0) - REFRESH_SAFETY_MARGIN_MS <= Date.now();
+    },
+  };
 
   async function currentTokens(): Promise<AnthropicTokens> {
-    let tokens = await loadFor(providerId);
-    if (!tokens) {
-      throw new Error(
-        `no ${providerId} credentials — run \`otherside login --provider ${providerId}\``,
-      );
-    }
+    let tokens = await storedTokens();
+    if (!tokens) throw slot.missing();
     if (tokens.expiresAt - REFRESH_SAFETY_MARGIN_MS <= Date.now()) {
       tokens = await runRefresh(tokens);
     }
@@ -265,6 +420,7 @@ export function createAnthropicOAuth(providerId: "anthropic" | "anthropic-cloud"
     login,
     loginManual,
     currentTokens,
+    voiceTokens,
     forceRefreshTokens,
     authorizationHeader,
   };

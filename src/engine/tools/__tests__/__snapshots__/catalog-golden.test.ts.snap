@@ -4,7 +4,7 @@ exports[`tool catalog golden (gates #3 deterministic catalog) base tools — nam
 [
   {
     "name": "Agent",
-    "schema": "19a767ec74fff511",
+    "schema": "bd512fd66469699b",
   },
   {
     "name": "AskUserQuestion",
@@ -12,11 +12,15 @@ exports[`tool catalog golden (gates #3 deterministic catalog) base tools — nam
   },
   {
     "name": "Bash",
-    "schema": "39e0e38e0907dfcd",
+    "schema": "1daebb2efb49ed2b",
   },
   {
     "name": "Edit",
     "schema": "817017bfbd1919c8",
+  },
+  {
+    "name": "ListAgents",
+    "schema": "2697dcda1cf399c3",
   },
   {
     "name": "Read",
@@ -24,11 +28,11 @@ exports[`tool catalog golden (gates #3 deterministic catalog) base tools — nam
   },
   {
     "name": "ReportFindings",
-    "schema": "ed9475255273e907",
+    "schema": "64308b606a3338b1",
   },
   {
     "name": "ScheduleWakeup",
-    "schema": "94a34dab6c5d1b8b",
+    "schema": "9d79080f72177616",
   },
   {
     "name": "Skill",
@@ -36,11 +40,11 @@ exports[`tool catalog golden (gates #3 deterministic catalog) base tools — nam
   },
   {
     "name": "ToolSearch",
-    "schema": "e0269ce0b5147fef",
+    "schema": "0104746fbf226047",
   },
   {
     "name": "Workflow",
-    "schema": "95fd83d6c59fd546",
+    "schema": "b640d984ab47b503",
   },
   {
     "name": "Write",
@@ -73,15 +77,19 @@ exports[`tool catalog golden (gates #3 deterministic catalog) deferred tools —
   },
   {
     "name": "GenerateImage",
-    "schema": "98d698f35428b2bd",
+    "schema": "46731ca027a74716",
   },
   {
     "name": "ListMcpResourcesTool",
     "schema": "7034a197246841ca",
   },
   {
+    "name": "Monitor",
+    "schema": "09f6c69ee33dbf3c",
+  },
+  {
     "name": "NotebookEdit",
-    "schema": "7d4f656adc601204",
+    "schema": "c7b8037fe0d2bb74",
   },
   {
     "name": "ReadMcpResourceDirTool",
@@ -93,43 +101,19 @@ exports[`tool catalog golden (gates #3 deterministic catalog) deferred tools —
   },
   {
     "name": "SendMessage",
-    "schema": "40b54393746f169d",
-  },
-  {
-    "name": "TaskCreate",
-    "schema": "785fd56cc4c3c79e",
-  },
-  {
-    "name": "TaskGet",
-    "schema": "a690b21c5df99a35",
-  },
-  {
-    "name": "TaskList",
-    "schema": "3f4edfbdd90fcb23",
-  },
-  {
-    "name": "TaskOutput",
-    "schema": "d39977cf88488bc9",
+    "schema": "451a057409da3692",
   },
   {
     "name": "TaskStop",
     "schema": "c69fd2f1383ca346",
   },
   {
-    "name": "TaskUpdate",
-    "schema": "303623bf54b06f42",
-  },
-  {
     "name": "WebFetch",
-    "schema": "93123f162507c189",
+    "schema": "0e2b9293f8856a4f",
   },
   {
     "name": "WebSearch",
-    "schema": "1b4c390d14906161",
-  },
-  {
-    "name": "ReadDesign",
-    "schema": "d663d43fbe2590ca",
+    "schema": "48e5ea2a9fea56c6",
   },
 ]
 `;

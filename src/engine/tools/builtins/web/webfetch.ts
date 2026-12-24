@@ -1,18 +1,27 @@
-import { auxiliaryModelFor } from "@/engine/model/tier/tiers.ts";
+import { STATUS_CODES } from "node:http";
+import { findModel } from "@/engine/model/catalog.ts";
+import { INLINE_OUTPUT_CHARACTER_LIMIT } from "@/engine/tool-output-archive/index.ts";
+import { htmlToMarkdown } from "@/engine/tools/builtins/web/html-markdown.ts";
 import type { ToolHandler } from "@/engine/tools/contract.ts";
 import { WebFetchSchema } from "@/engine/tools/dynamic/WebFetch.ts";
-import { queryModel } from "@/engine/transport/_infra/classify/oneshot.ts";
 import { isAbortError } from "@/kernel/std/stream/abort.ts";
 import type { ToolCall, ToolResult } from "@/kernel/std/types/message.ts";
 import type { RequestContext } from "@/kernel/std/types/request.ts";
+import { isRecord } from "@/kernel/std/value-guards.ts";
 
-const MAX_BODY_BYTES = 1_000_000;
+const MAX_BODY_BYTES = 10 * 1024 * 1024;
 const REQUEST_TIMEOUT_MS = 60_000;
-const MAX_REDIRECTS = 5;
-const MAX_MARKDOWN_LENGTH = 100_000;
-
-const WEB_FETCH_GUIDELINES =
-  "Provide a concise response based on the content above. Include relevant details, code examples, and documentation excerpts as needed.";
+const MAX_REDIRECTS = 10;
+const MAX_URL_LENGTH = 2000;
+/** Share of the model's context window one page may fill inline. */
+const INLINE_CONTEXT_SHARE = 0.03;
+const CHARACTERS_PER_TOKEN = 4;
+const CACHE_TTL_MS = 15 * 60_000;
+const CACHE_MAX_ENTRIES = 128;
+const CACHE_MAX_BYTES = 50 * 1024 * 1024;
+/** Doc sites that serve markdown directly skip the HTML conversion. */
+const ACCEPT_HEADER =
+  "text/markdown,text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8";
 
 const REJECTED_CONTENT_TYPE_SUBSTRINGS = [
   "application/octet-stream",
@@ -28,7 +37,23 @@ const REJECTED_CONTENT_TYPE_SUBSTRINGS = [
 
 interface WebFetchInput {
   url?: unknown;
-  prompt?: unknown;
+  offset?: unknown;
+}
+
+interface CachedPage {
+  text: string;
+  meta: NonNullable<ToolResult["meta"]>;
+  storedAt: number;
+  sizeBytes: number;
+}
+
+/** Pages fetched in this process, so a repeat fetch within the TTL skips the network. */
+const pageCache = new Map<string, CachedPage>();
+let pageCacheBytes = 0;
+
+/** HTTP/2 carries no reason phrase, so the code's standard text stands in for it. */
+function statusText(resp: Response): string {
+  return resp.statusText || STATUS_CODES[resp.status] || "";
 }
 
 function err(toolUseId: string, msg: string): ToolResult {
@@ -45,62 +70,129 @@ function isRejectedContentType(ct: string): boolean {
   return REJECTED_CONTENT_TYPE_SUBSTRINGS.some((needle) => lower.includes(needle));
 }
 
-function htmlToMarkdown(html: string): string {
-  let out = html;
-  out = out.replace(/<script[\s\S]*?<\/script>/gi, "");
-  out = out.replace(/<style[\s\S]*?<\/style>/gi, "");
-  out = out.replace(/<noscript[\s\S]*?<\/noscript>/gi, "");
-  out = out.replace(/<!--[\s\S]*?-->/g, "");
-  out = out.replace(/<h([1-6])[^>]*>([\s\S]*?)<\/h\1>/gi, (_m, level: string, inner: string) => {
-    const n = Number.parseInt(level, 10);
-    return `\n${"#".repeat(n)} ${stripTags(inner).trim()}\n\n`;
-  });
-  out = out.replace(
-    /<a\s+[^>]*href=["']([^"']+)["'][^>]*>([\s\S]*?)<\/a>/gi,
-    (_m, href: string, inner: string) => {
-      const text = stripTags(inner).trim();
-      return text ? `[${text}](${href})` : href;
-    },
+/** An inline image's base64 payload is noise to a model; its media type is kept. */
+export function stripBase64DataUris(text: string): string {
+  return text.replace(
+    /(?<![A-Za-z0-9])data:([^;,\s]{1,80});base64,[A-Za-z0-9+/=]{4,}/g,
+    (_m, mime: string) => `[base64 ${mime} data removed]`,
   );
-  out = out.replace(
-    /<(strong|b)[^>]*>([\s\S]*?)<\/\1>/gi,
-    (_m, _t, inner: string) => `**${stripTags(inner)}**`,
-  );
-  out = out.replace(
-    /<(em|i)[^>]*>([\s\S]*?)<\/\1>/gi,
-    (_m, _t, inner: string) => `*${stripTags(inner)}*`,
-  );
-  out = out.replace(
-    /<code[^>]*>([\s\S]*?)<\/code>/gi,
-    (_m, inner: string) => `\`${stripTags(inner)}\``,
-  );
-  out = out.replace(/<br\s*\/?>/gi, "\n");
-  out = out.replace(/<\/p>/gi, "\n\n");
-  out = out.replace(/<\/li>/gi, "\n");
-  out = out.replace(/<li[^>]*>/gi, "- ");
-  out = stripTags(out);
-  out = decodeEntities(out);
-  out = out
-    .replace(/[ \t]+\n/g, "\n")
-    .replace(/\n{3,}/g, "\n\n")
-    .trim();
-  return out;
 }
 
-function stripTags(s: string): string {
-  return s.replace(/<[^>]+>/g, "");
+/** How much of a page goes inline: a share of the model's window, under the archive limit. */
+export function inlineCharacterBudget(ctx: Pick<RequestContext, "provider" | "model">): number {
+  const window = findModel({ provider: ctx.provider, model: ctx.model })?.contextWindow;
+  if (window === undefined) return INLINE_OUTPUT_CHARACTER_LIMIT;
+  const share = Math.floor(window * CHARACTERS_PER_TOKEN * INLINE_CONTEXT_SHARE);
+  return Math.min(share, INLINE_OUTPUT_CHARACTER_LIMIT);
 }
 
-function decodeEntities(s: string): string {
-  return s
-    .replace(/&nbsp;/g, " ")
-    .replace(/&amp;/g, "&")
-    .replace(/&lt;/g, "<")
-    .replace(/&gt;/g, ">")
-    .replace(/&quot;/g, '"')
-    .replace(/&#39;/g, "'")
-    .replace(/&#(\d+);/g, (_m, n: string) => String.fromCharCode(Number.parseInt(n, 10)))
-    .replace(/&#x([0-9a-f]+);/gi, (_m, n: string) => String.fromCharCode(Number.parseInt(n, 16)));
+function pagingFooter(start: number, end: number, total: number): string {
+  return `\n\n[WebFetch note: this page's text is ${total} characters long and the answer above covers only characters ${start} to ${end}; the final ${total - end} were not read — to read on, call WebFetch again with the same url and offset: ${end}.]`;
+}
+
+/** Character offsets address the converted page, not the HTML or a previous result's footer. */
+function boundedContent(text: string, budget: number, offset: number): string {
+  // An arbitrary offset may land on the second code unit of a pair.
+  const code = text.charCodeAt(offset);
+  const start = code >= 0xdc00 && code <= 0xdfff ? offset + 1 : offset;
+  if (offset > 0 && start >= text.length) {
+    return `Nothing left to read from offset ${offset}: this page's text is ${text.length} characters long.`;
+  }
+  if (text.length - start <= budget) return text.slice(start);
+  const footerRoom = pagingFooter(start, start + budget, text.length).length;
+  let end = start + Math.max(0, budget - footerRoom);
+  while (end - start + pagingFooter(start, end, text.length).length > budget) end--;
+  const last = text.charCodeAt(end - 1);
+  if (last >= 0xd800 && last <= 0xdbff) end--;
+  return text.slice(start, end) + pagingFooter(start, end, text.length);
+}
+
+function removeCachedPage(url: string): void {
+  const entry = pageCache.get(url);
+  if (!entry) return;
+  pageCache.delete(url);
+  pageCacheBytes -= entry.sizeBytes;
+}
+
+function cachedPage(url: string): CachedPage | undefined {
+  const entry = pageCache.get(url);
+  if (!entry) return undefined;
+  if (Date.now() - entry.storedAt >= CACHE_TTL_MS) {
+    removeCachedPage(url);
+    return undefined;
+  }
+  // Reading a page makes it most recently used without extending its lifetime.
+  pageCache.delete(url);
+  pageCache.set(url, entry);
+  return entry;
+}
+
+function cachePage(url: string, page: CachedPage): void {
+  if (page.sizeBytes > CACHE_MAX_BYTES) return;
+  removeCachedPage(url);
+  const now = Date.now();
+  for (const [key, entry] of pageCache) {
+    if (now - entry.storedAt >= CACHE_TTL_MS) removeCachedPage(key);
+  }
+  while (pageCache.size >= CACHE_MAX_ENTRIES || pageCacheBytes + page.sizeBytes > CACHE_MAX_BYTES) {
+    const oldest = pageCache.keys().next().value;
+    if (oldest === undefined) break;
+    removeCachedPage(oldest);
+  }
+  pageCache.set(url, page);
+  pageCacheBytes += page.sizeBytes;
+}
+
+export function clearWebFetchCache(): void {
+  pageCache.clear();
+  pageCacheBytes = 0;
+}
+
+/** Reads at most `limit` bytes of a body, and says whether anything was left unread. */
+export async function readCappedBody(
+  resp: Response,
+  limit = MAX_BODY_BYTES,
+): Promise<{ bytes: Uint8Array; truncated: boolean }> {
+  if (!resp.body) return { bytes: new Uint8Array(0), truncated: false };
+  const reader = resp.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  let truncated = false;
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    if (value.byteLength === 0) continue;
+    const room = limit - size;
+    // A body that fills the cap exactly is whole only if nothing follows it, so the
+    // read goes on until a further byte or the end says which.
+    if (room === 0 || value.byteLength > room) {
+      if (room > 0) chunks.push(value.subarray(0, room));
+      size += room;
+      truncated = true;
+      await reader.cancel().catch(() => {});
+      break;
+    }
+    chunks.push(value);
+    size += value.byteLength;
+  }
+  const bytes = new Uint8Array(size);
+  let offset = 0;
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return { bytes, truncated };
+}
+
+/**
+ * Models often add a `prompt` saying what to look for in the page. WebFetch returns
+ * the page itself, so that question has nothing to run on: it is dropped and the
+ * call fetches as usual instead of failing for an undeclared field.
+ */
+function withoutPageQuestion(input: unknown): unknown {
+  if (!isRecord(input) || !("prompt" in input)) return input;
+  const { prompt: _question, ...rest } = input;
+  return rest;
 }
 
 export const WebFetch: ToolHandler = {
@@ -110,10 +202,18 @@ export const WebFetch: ToolHandler = {
     inputSchema: WebFetchSchema.inputSchema,
   },
   isConcurrencySafe: true,
+  coerceInput: withoutPageQuestion,
   async run(call: ToolCall, ctx: RequestContext): Promise<ToolResult> {
     const args = (call.input ?? {}) as WebFetchInput;
     const url = typeof args.url === "string" ? args.url : null;
     if (!url) return err(call.id, "url is required");
+    const offset = args.offset === undefined ? 0 : args.offset;
+    if (typeof offset !== "number" || !Number.isSafeInteger(offset) || offset < 0) {
+      return err(call.id, "offset must be a non-negative safe integer");
+    }
+    if (url.length > MAX_URL_LENGTH) {
+      return err(call.id, `url is longer than ${MAX_URL_LENGTH} characters`);
+    }
 
     let parsed: URL;
     try {
@@ -127,41 +227,43 @@ export const WebFetch: ToolHandler = {
         `unsupported url scheme \`${parsed.protocol.replace(":", "")}\` (only http / https)`,
       );
     }
+    if (parsed.username || parsed.password) {
+      return err(call.id, "url must not carry credentials");
+    }
+    if (parsed.protocol === "http:") parsed.protocol = "https:";
+    const requested = parsed.toString();
 
-    const promptArg = typeof args.prompt === "string" ? args.prompt : "";
+    const cached = cachedPage(requested);
+    if (cached) {
+      return {
+        tool_use_id: call.id,
+        content: boundedContent(cached.text, inlineCharacterBudget(ctx), offset),
+        meta: cached.meta,
+      };
+    }
 
-    const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), REQUEST_TIMEOUT_MS);
+    const deadline = AbortSignal.timeout(REQUEST_TIMEOUT_MS);
+    // A cancelled turn stops the fetch as well as the deadline does.
+    const signal = ctx.abortSignal ? AbortSignal.any([deadline, ctx.abortSignal]) : deadline;
     try {
-      let current = url;
+      let current = requested;
       let resp: Response | null = null;
       let redirects = 0;
       while (true) {
-        resp = await fetch(current, { signal: ctrl.signal, redirect: "manual" });
+        resp = await fetch(current, {
+          signal,
+          redirect: "manual",
+          headers: { Accept: ACCEPT_HEADER },
+        });
         if (resp.status >= 300 && resp.status < 400 && resp.headers.has("location")) {
           const next = new URL(resp.headers.get("location") ?? "", current).toString();
           const fromHost = new URL(current).host;
           const toHost = new URL(next).host;
           if (fromHost !== toHost) {
-            const statusText =
-              resp.status === 301
-                ? "Moved Permanently"
-                : resp.status === 308
-                  ? "Permanent Redirect"
-                  : resp.status === 307
-                    ? "Temporary Redirect"
-                    : "Found";
-            const message = `REDIRECT DETECTED: The URL redirects to a different host.\n\nOriginal URL: ${current}\nRedirect URL: ${next}\nStatus: ${resp.status} ${statusText}\n\nTo complete your request, I need to fetch content from the redirected URL. Please use WebFetch again with these parameters:\n- url: "${next}"\n- prompt: "${promptArg}"`;
             return {
               tool_use_id: call.id,
-              content: JSON.stringify({
-                url: current,
-                redirect_url: next,
-                status: resp.status,
-                code_text: statusText,
-                cross_host_redirect: true,
-                content: message,
-              }),
+              content: `Cross-host redirect from ${fromHost} to ${next}. Make a new WebFetch call with the redirect URL if needed.`,
+              meta: { kind: "fetch", code: resp.status, codeText: statusText(resp), bytes: 0 },
             };
           }
           redirects++;
@@ -181,15 +283,9 @@ export const WebFetch: ToolHandler = {
         const hint = httpErrorHint(resp.status);
         return {
           tool_use_id: call.id,
-          content: JSON.stringify({
-            url: finalUrl,
-            status: resp.status,
-            content_type: contentType,
-            error: `HTTP ${resp.status}${hint ? ` — ${hint}` : ""}`,
-            content: hint
-              ? `Request to ${finalUrl} failed with HTTP ${resp.status}. ${hint}`
-              : `Request to ${finalUrl} failed with HTTP ${resp.status}.`,
-          }),
+          content: hint
+            ? `Request to ${finalUrl} failed with HTTP ${resp.status}. ${hint}`
+            : `Request to ${finalUrl} failed with HTTP ${resp.status}.`,
           is_error: true,
         };
       }
@@ -200,49 +296,37 @@ export const WebFetch: ToolHandler = {
         );
       }
 
-      const buf = await resp.arrayBuffer();
-      const truncated = buf.byteLength > MAX_BODY_BYTES;
-      const slice = truncated ? buf.slice(0, MAX_BODY_BYTES) : buf;
-      const text = new TextDecoder("utf-8", { fatal: false }).decode(slice);
-      const markdown = isHtmlContentType(contentType) ? htmlToMarkdown(text) : text;
-      const started = Date.now();
-      const gateInput =
-        markdown.length > MAX_MARKDOWN_LENGTH
-          ? `${markdown.slice(0, MAX_MARKDOWN_LENGTH)}\n\n[Content truncated due to length...]`
-          : markdown;
-      const question =
-        promptArg.length > 0 ? promptArg : "Summarize the main content of this page concisely.";
-      // Providers without a samurai/daimyo tier resolve to the "inherit" sentinel;
-      // fall back to the active session model so the gate never sends that id.
-      const auxModel = auxiliaryModelFor(ctx.provider);
-      const gateModel = auxModel === "inherit" ? ctx.model : auxModel;
-      const gate = await queryModel(ctx, {
-        model: gateModel,
-        userPrompt: `Web page content:\n---\n${gateInput}\n---\n\n${question}\n\n${WEB_FETCH_GUIDELINES}`,
-        timeoutMs: REQUEST_TIMEOUT_MS,
-      });
-      if ("error" in gate) {
-        return err(call.id, `WebFetch gate failed: ${gate.error}`);
-      }
-
+      const body = await readCappedBody(resp);
+      if (body.truncated)
+        return err(call.id, `maxContentLength size of ${MAX_BODY_BYTES} exceeded`);
+      const text = new TextDecoder("utf-8", { fatal: false }).decode(body.bytes);
+      const page = stripBase64DataUris(
+        isHtmlContentType(contentType) ? await htmlToMarkdown(text) : text,
+      );
+      const cached: CachedPage = {
+        text: page,
+        meta: {
+          kind: "fetch",
+          code: resp.status,
+          codeText: statusText(resp),
+          bytes: body.bytes.byteLength,
+        },
+        storedAt: Date.now(),
+        sizeBytes: Buffer.byteLength(page, "utf8"),
+      };
+      cachePage(requested, cached);
       return {
         tool_use_id: call.id,
-        content: JSON.stringify({
-          url: finalUrl,
-          status: resp.status,
-          content_type: contentType,
-          result: gate.text,
-          durationMs: Date.now() - started,
-          truncated,
-        }),
+        content: boundedContent(cached.text, inlineCharacterBudget(ctx), offset),
+        meta: cached.meta,
       };
     } catch (e) {
-      const msg = isAbortError(e)
-        ? `fetch timed out after ${REQUEST_TIMEOUT_MS}ms`
-        : `fetch failed: ${(e as Error).message}`;
+      if (ctx.abortSignal?.aborted) return err(call.id, "fetch cancelled");
+      const msg =
+        isAbortError(e) || deadline.aborted
+          ? `fetch timed out after ${REQUEST_TIMEOUT_MS}ms`
+          : `fetch failed: ${(e as Error).message}`;
       return err(call.id, msg);
-    } finally {
-      clearTimeout(timer);
     }
   },
 };

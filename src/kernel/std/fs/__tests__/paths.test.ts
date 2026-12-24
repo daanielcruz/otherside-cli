@@ -1,8 +1,9 @@
 import { describe, expect, it, spyOn } from "bun:test";
-import { mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { mkdtempSync, realpathSync } from "node:fs";
 import { realpath } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, posix, win32 } from "node:path";
+import { removeScratch } from "@/kernel/std/testing/remove-scratch.ts";
 import {
   canonicalizeCwd,
   ephemeralAwareProjectPath,
@@ -18,7 +19,7 @@ describe("canonicalizeCwd", () => {
     try {
       expect(canonicalizeCwd(directory)).toBe(await realpath(directory));
     } finally {
-      rmSync(directory, { recursive: true, force: true });
+      removeScratch(directory);
     }
   });
 

@@ -1,19 +1,18 @@
-import { lstatSync, readlinkSync, realpathSync, statSync } from "node:fs";
+import { lstatSync, readlinkSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { resolveManagedSessionWorktreePath } from "@/engine/session/worktree.ts";
 import { isReadOnlyBashCommand } from "@/engine/tools/_infra/command-analysis/read-only.ts";
-import { directoryPathPattern } from "@/kernel/permissions/path-rules.ts";
+import { directoryPathPattern, READ_PATH_TOOLS } from "@/kernel/permissions/path-rules.ts";
 import { loadAdditionalDirectories } from "@/kernel/permissions/persist.ts";
 import { isAcceptEditsBash, isAcceptEditsTool } from "@/kernel/permissions/sensitive-paths.ts";
 import type { PermissionUpdate } from "@/kernel/permissions/types.ts";
-import { canonicalizeCwd, startsWithDir } from "@/kernel/std/fs/paths.ts";
+import { canonicalizeCwd, directoryForPath, startsWithDir } from "@/kernel/std/fs/paths.ts";
+import { canonicalizeWorkingDirectory } from "@/kernel/std/fs/working-directories.ts";
 import { isRecord } from "@/kernel/std/value-guards.ts";
 import { autoMemDir } from "@/kernel/storage/memory/entrypoint.ts";
 import type { PermissionResolutionDeps } from "./permission-resolution.ts";
-import { canonicalizeWorkingDirectory } from "./working-directories.ts";
 
-const READ_ONLY_PATH_TOOLS = new Set(["Read"]);
 const initializedWorkingDirectorySessions = new WeakSet<object>();
 const fallbackWorkingDirectories = new WeakMap<object, Set<string>>();
 
@@ -119,16 +118,6 @@ export function filePathRepresentations(
 export interface ReadDirectoryGrant {
   directories: string[];
   updates: PermissionUpdate[];
-}
-
-/** The directory a path names: itself when it is one, otherwise the one holding it. */
-export function directoryForPath(path: string): string {
-  try {
-    if (statSync(path).isDirectory()) return path;
-  } catch {
-    // A path that does not exist yet names its parent.
-  }
-  return dirname(path);
 }
 
 export function readDirectoryGrant(
@@ -262,7 +251,7 @@ export function isAcceptEditsBashInWorkingDirectories(
 }
 
 export function isReadOnlyToolCheck(toolName: string, input: unknown): boolean {
-  if (toolName === "Read") return true;
+  if (READ_PATH_TOOLS.has(toolName)) return true;
   if (toolName === "Bash") {
     const cmd = bashCommandFromInput(input);
     return cmd !== null && isReadOnlyBashCommand(cmd);
@@ -277,7 +266,7 @@ export function isWorkspaceRead(
   realpath: (path: string) => string = realpathSync,
   additionalWorkingDirectories: Iterable<string> = [],
 ): boolean {
-  if (!READ_ONLY_PATH_TOOLS.has(toolName)) return false;
+  if (!READ_PATH_TOOLS.has(toolName)) return false;
   const filePath = readFilePathFromInput(input);
   return (
     filePath !== null && pathWithinWorkspace(filePath, cwd, realpath, additionalWorkingDirectories)

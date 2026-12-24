@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { hasRunningOwnedWork } from "@/engine/background/subagents/fork/loop-runner.ts";
+import { waitsOnOwnedWork } from "@/engine/background/subagents/fork/loop-runner.ts";
 import {
   clearAgentSteers,
   drainAgentSteers,
@@ -8,9 +8,12 @@ import {
   waitForAgentSteer,
 } from "@/engine/background/subagents/fork/steering.ts";
 import {
+  clear as clearBackgroundTasks,
   completeTask,
   get as getBackgroundTask,
+  markBackgrounded,
   setTaskParked,
+  startShellTask,
   startTask,
 } from "@/engine/background/tasks/background.ts";
 import {
@@ -51,28 +54,29 @@ function runningWorkflowTask(id: string, ownerId: string): WorkflowTaskLifecycle
   };
 }
 
-describe("hasRunningOwnedWork keepalive predicate", () => {
+describe("waitsOnOwnedWork keepalive predicate", () => {
   afterEach(() => {
     resetWorkflowTasksForTests();
+    clearBackgroundTasks();
   });
 
   test("a running workflow owned by the fork keeps the owner alive", () => {
-    expect(hasRunningOwnedWork(OWNER)).toBe(false);
+    expect(waitsOnOwnedWork(OWNER)).toBe(false);
     enrollWorkflowTask(runningWorkflowTask("wf-keepalive", OWNER));
-    expect(hasRunningOwnedWork(OWNER)).toBe(true);
+    expect(waitsOnOwnedWork(OWNER)).toBe(true);
   });
 
   test("a terminal workflow no longer keeps the owner alive", () => {
     enrollWorkflowTask(runningWorkflowTask("wf-terminal", OWNER));
     updateWorkflowTask("wf-terminal", { status: "completed" });
-    expect(hasRunningOwnedWork(OWNER)).toBe(false);
+    expect(waitsOnOwnedWork(OWNER)).toBe(false);
     removeWorkflowTask("wf-terminal");
-    expect(hasRunningOwnedWork(OWNER)).toBe(false);
+    expect(waitsOnOwnedWork(OWNER)).toBe(false);
   });
 
   test("a workflow owned by a different fork does not keep this owner alive", () => {
     enrollWorkflowTask(runningWorkflowTask("wf-other", "some-other-owner"));
-    expect(hasRunningOwnedWork(OWNER)).toBe(false);
+    expect(waitsOnOwnedWork(OWNER)).toBe(false);
   });
 
   test("a running backgrounded agent owned by the fork keeps the owner alive", () => {
@@ -82,9 +86,54 @@ describe("hasRunningOwnedWork keepalive predicate", () => {
       ownerId: OWNER,
       isBackgrounded: true,
     });
-    expect(hasRunningOwnedWork(OWNER)).toBe(true);
+    expect(waitsOnOwnedWork(OWNER)).toBe(true);
     completeTask(task.id, { content: "done", isError: false });
-    expect(hasRunningOwnedWork(OWNER)).toBe(false);
+    expect(waitsOnOwnedWork(OWNER)).toBe(false);
+  });
+
+  function ownedShell(ownerId: string): void {
+    startShellTask({
+      shellId: `shell-${ownerId}`,
+      command: "yarn dev",
+      parentToolCallId: `tool-shell-${ownerId}`,
+      ownerId,
+    });
+  }
+
+  test("a background agent stays alive for its own background command", () => {
+    const agent = startTask({
+      parentToolCallId: "tool-background-agent",
+      agentName: "worker",
+      isBackgrounded: true,
+    });
+    ownedShell(agent.id);
+    expect(waitsOnOwnedWork(agent.id)).toBe(true);
+  });
+
+  test("a foreground agent or a run with no task row never waits on its commands", () => {
+    const linked = startTask({
+      parentToolCallId: "tool-linked-agent",
+      agentName: "worker",
+      isBackgrounded: true,
+      lifecycleMode: "linked",
+    });
+    ownedShell(linked.id);
+    expect(waitsOnOwnedWork(linked.id)).toBe(false);
+
+    ownedShell("fork-workflow-agent");
+    expect(waitsOnOwnedWork("fork-workflow-agent")).toBe(false);
+  });
+
+  test("a foreground agent moved to the background then waits on its commands", () => {
+    const moved = startTask({
+      parentToolCallId: "tool-moved-agent",
+      agentName: "worker",
+      lifecycleMode: "linked",
+    });
+    ownedShell(moved.id);
+    expect(waitsOnOwnedWork(moved.id)).toBe(false);
+    markBackgrounded(moved.id);
+    expect(waitsOnOwnedWork(moved.id)).toBe(true);
   });
 });
 

@@ -91,11 +91,17 @@ export interface UsageLimitSnapshot {
   routing: RoutingUsageSnapshot;
 }
 
+export interface UsageSessionRef {
+  sessionId?: string | undefined;
+  cwd?: string | undefined;
+  originalCwd?: string | undefined;
+}
+
 export interface UsageLimitsProvider {
-  getSnapshot(): UsageLimitSnapshot;
+  getSnapshot(session?: UsageSessionRef | null): UsageLimitSnapshot;
   subscribe(fn: () => void): () => void;
-  warningForProvider(provider: ProviderId): UsageWarning | null;
-  worstProviderWarning(): UsageWarning | null;
+  warningForProvider(provider: ProviderId, session?: UsageSessionRef | null): UsageWarning | null;
+  worstProviderWarning(session?: UsageSessionRef | null): UsageWarning | null;
 }
 
 let provider: UsageLimitsProvider | null = null;
@@ -124,20 +130,23 @@ function requireUsageLimitsProvider(): UsageLimitsProvider {
   return provider;
 }
 
-export function getUsageLimitSnapshot(): UsageLimitSnapshot {
-  return requireUsageLimitsProvider().getSnapshot();
+export function getUsageLimitSnapshot(session?: UsageSessionRef | null): UsageLimitSnapshot {
+  return requireUsageLimitsProvider().getSnapshot(session);
 }
 
 export function subscribeUsageLimits(fn: () => void): () => void {
   return requireUsageLimitsProvider().subscribe(fn);
 }
 
-export function warningForProvider(provider: ProviderId): UsageWarning | null {
-  return requireUsageLimitsProvider().warningForProvider(provider);
+export function warningForProvider(
+  provider: ProviderId,
+  session?: UsageSessionRef | null,
+): UsageWarning | null {
+  return requireUsageLimitsProvider().warningForProvider(provider, session);
 }
 
-export function worstProviderWarning(): UsageWarning | null {
-  return requireUsageLimitsProvider().worstProviderWarning();
+export function worstProviderWarning(session?: UsageSessionRef | null): UsageWarning | null {
+  return requireUsageLimitsProvider().worstProviderWarning(session);
 }
 
 export function _resetUsageLimitsProviderForTests(): void {

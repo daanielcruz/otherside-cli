@@ -1,15 +1,25 @@
 import { syncPeersWithBackend } from "@/backend/app/peers.ts";
 import {
+  getRemoteSyncRetryAt,
   getRemoteSyncStatus,
   notifyRemoteInvalidated as publishRemoteInvalidated,
+  setRemoteSyncRetryAt,
   setRemoteSyncStatus,
   subscribeRemoteInvalidated,
+  subscribeRemoteSyncRetryAt,
   subscribeRemoteSyncStatus,
 } from "@/kernel/channels/remote-sync.ts";
 import type { RemoteSyncStatus } from "@/kernel/std/types/remote-sync-status.ts";
 
 export type { RemoteSyncStatus };
-export { getRemoteSyncStatus, subscribeRemoteInvalidated, subscribeRemoteSyncStatus };
+export {
+  getRemoteSyncRetryAt,
+  getRemoteSyncStatus,
+  setRemoteSyncRetryAt,
+  subscribeRemoteInvalidated,
+  subscribeRemoteSyncRetryAt,
+  subscribeRemoteSyncStatus,
+};
 
 export function notifyRemoteInvalidated(): void {
   publishRemoteInvalidated();

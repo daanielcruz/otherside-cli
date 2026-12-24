@@ -1,9 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { removeScratch } from "@/kernel/std/testing/remove-scratch.ts";
+import { appendRecord } from "../append.ts";
 import { persistLocalCommand } from "../local-command.ts";
-import { Session } from "../record/index.ts";
+import { nowIso, Session } from "../record/index.ts";
 
 let base: string;
 
@@ -12,7 +14,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
-  rmSync(base, { recursive: true, force: true });
+  removeScratch(base);
 });
 
 describe("persistLocalCommand", () => {
@@ -44,5 +46,32 @@ describe("persistLocalCommand", () => {
     const stdoutRecord = userRecords[2];
     if (stdoutRecord?.type !== "user_message") throw new Error("expected user_message record");
     expect(stdoutRecord.content).toContain("<local-command-stdout>");
+  });
+
+  it("stays ahead of whatever is appended while its records are still being written", async () => {
+    const session = new Session("session-lc-order", base);
+    const command = persistLocalCommand({
+      session,
+      commandName: "model",
+      args: "",
+      stdout: "Set model to Opus 5",
+    });
+    session.messages.push({ role: "user", content: [{ type: "text", text: "next prompt" }] });
+    const prompt = appendRecord(session, {
+      type: "user_message",
+      ts: nowIso(),
+      content: "next prompt",
+    });
+    await Promise.all([command, prompt]);
+
+    const lastMessage = session.messages.at(-1)?.content[0];
+    expect(session.messages).toHaveLength(4);
+    expect(lastMessage?.type === "text" ? lastMessage.text : "").toBe("next prompt");
+    const contents = session.records.flatMap((r) => (r.type === "user_message" ? [r.content] : []));
+    expect(contents).toHaveLength(4);
+    expect(contents[2]).toContain(
+      "<local-command-stdout>Set model to Opus 5</local-command-stdout>",
+    );
+    expect(contents[3]).toBe("next prompt");
   });
 });

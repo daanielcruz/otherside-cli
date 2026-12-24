@@ -21,7 +21,10 @@ export interface PermissionSource {
 
 export interface PendingPermission {
   id: string;
+  localOnly?: true;
   toolName: string;
+  toolCallId?: string;
+  sessionId?: string;
   argsPreview: string;
   input: unknown;
   rule: string | null;
@@ -56,12 +59,20 @@ type PermissionPushEmitter = (
 
 let permissionPushEmitter: PermissionPushEmitter | null = null;
 
-export function registerPermissionPushEmitter(emitter: PermissionPushEmitter): void {
+export function registerPermissionPushEmitter(emitter: PermissionPushEmitter): () => void {
+  const previous = permissionPushEmitter;
   permissionPushEmitter = emitter;
+  return () => {
+    if (permissionPushEmitter === emitter) permissionPushEmitter = previous;
+  };
 }
 
 export interface PermissionAskRequest {
+  /** Only a mounted terminal prompt can receive and answer this request. */
+  localOnly?: boolean;
   toolName: string;
+  toolCallId?: string;
+  sessionId?: string;
   argsPreview: string;
   rule: string | null;
   rules?: readonly string[];
@@ -78,8 +89,12 @@ export interface PermissionAskRequest {
 }
 
 export function ask(req: PermissionAskRequest, signal?: AbortSignal): Promise<PermissionResult> {
+  if (req.localOnly && !hasPermissionPrompt()) return Promise.resolve(PermissionResults.deny());
   const {
+    localOnly,
     toolName,
+    toolCallId,
+    sessionId,
     argsPreview,
     rule,
     rules,
@@ -117,7 +132,7 @@ export function ask(req: PermissionAskRequest, signal?: AbortSignal): Promise<Pe
       // before registration, so explicitly close that race.
       if (signal.aborted) onAbort();
     }
-    if (!abortedBeforePublish) {
+    if (!abortedBeforePublish && !localOnly) {
       try {
         void permissionPushEmitter?.(
           "permission_request",
@@ -127,7 +142,10 @@ export function ask(req: PermissionAskRequest, signal?: AbortSignal): Promise<Pe
     }
     return {
       id,
+      ...(localOnly ? { localOnly: true as const } : {}),
       toolName,
+      ...(toolCallId ? { toolCallId } : {}),
+      ...(sessionId ? { sessionId } : {}),
       argsPreview,
       input,
       rule,
@@ -140,14 +158,51 @@ export function ask(req: PermissionAskRequest, signal?: AbortSignal): Promise<Pe
       ...(writeDirectories && writeDirectories.length > 0 ? { writeDirectories } : {}),
       ...(reason ? { reason } : {}),
       ...(cwd ? { cwd } : {}),
-      ...(recheck ? { recheck } : {}),
+      ...(recheck && !localOnly ? { recheck } : {}),
       ...(source ? { source } : {}),
     };
   });
 }
 
 export function answer(id: string, result: PermissionResult): boolean {
-  return channel.answer(id, result);
+  return find(id) !== null && channel.answer(id, result);
+}
+
+let mountedTerminals = 0;
+let terminalLifetime: AbortController | undefined;
+
+export function permissionTerminalSignal(): AbortSignal | undefined {
+  return terminalLifetime?.signal;
+}
+
+export function hasPermissionPrompt(): boolean {
+  return mountedTerminals > 0;
+}
+
+/** The ability to answer a local request lasts only for this prompt's mount. */
+export function mountPermissionPrompt(onChange: () => void) {
+  let mounted = true;
+  terminalLifetime ??= new AbortController();
+  mountedTerminals++;
+  const unsubscribe = channel.subscribe(onChange);
+  return {
+    answer(id: string, result: PermissionResult): boolean {
+      return mounted && channel.peek()?.id === id && channel.answer(id, result);
+    },
+    unmount(): void {
+      if (!mounted) return;
+      mounted = false;
+      unsubscribe();
+      mountedTerminals--;
+      if (mountedTerminals !== 0) return;
+      const closing = terminalLifetime;
+      terminalLifetime = undefined;
+      closing?.abort();
+      for (const pending of channel.list()) {
+        if (pending.localOnly) channel.answer(pending.id, PermissionResults.deny());
+      }
+    },
+  };
 }
 
 /**
@@ -168,15 +223,18 @@ export function notifyPermissionContextChanged(): void {
 }
 
 export function peek(): PendingPermission | null {
-  return channel.peek();
+  const head = channel.peek();
+  // Queue observers need to know the session is waiting, not receive its resolver.
+  if (head?.localOnly) return { ...head, resolve: (result) => answer(head.id, result) };
+  return head;
 }
 
 export function find(id: string): PendingPermission | null {
-  return channel.list().find((pending) => pending.id === id) ?? null;
+  return channel.list().find((pending) => pending.id === id && !pending.localOnly) ?? null;
 }
 
 export function subscribe(fn: (queue: PendingPermission[]) => void): () => void {
-  return channel.subscribe(fn);
+  return channel.subscribe((queue) => fn(queue.filter((pending) => !pending.localOnly)));
 }
 
 export function clear(): void {

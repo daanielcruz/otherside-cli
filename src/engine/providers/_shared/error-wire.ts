@@ -1,8 +1,12 @@
+import type { ProviderErrorNames } from "@/kernel/std/types/error-meta.ts";
+
 /** Parses a provider error body into the wire fields classification reads. */
 export interface ParsedWireError {
   eventType: string;
   code: string;
   type: string;
+  /** The request field the provider blames, when it names one. */
+  param: string;
   status: string;
   reason: string;
   message: string;
@@ -20,6 +24,7 @@ export function parseWireError(body: string): ParsedWireError {
     eventType: "",
     code: "",
     type: "",
+    param: "",
     status: "",
     reason: "",
     message: "",
@@ -78,16 +83,19 @@ export function parseWireError(body: string): ParsedWireError {
     }
     const resetAt = numberValue(error.resets_at) ?? numberValue(metadata.resets_at);
     const resetsIn = numberValue(error.resets_in_seconds);
-    const message = stringValue(
+    const outerMessage = stringValue(
       error.message || error.msg || error.status_msg || errorText || detailText,
     );
+    const upstream = upstreamWireError(outerMessage);
+    const message = upstream?.message ?? outerMessage;
     return {
       eventType: stringValue(rootRecord.type),
       code:
         stringValue(error.code || error.status_code || error.error_code) ||
         detailsCode ||
         trailingCode(message),
-      type: stringValue(error.type),
+      type: stringValue(error.type || error.name) || (upstream?.type ?? ""),
+      param: stringValue(error.param) || (upstream?.param ?? ""),
       status: stringValue(error.status),
       reason,
       message,
@@ -106,6 +114,33 @@ export function parseWireError(body: string): ParsedWireError {
   } catch {
     return empty;
   }
+}
+
+/** Names worth keeping from an error body: short identifiers, never free text a request could echo. */
+const ERROR_NAME_PATTERN = /^[\w.:[\]-]{1,96}$/;
+
+/**
+ * The code, type and request field a provider's error body names, kept only
+ * when each is an identifier, so a diagnostic can say why a request was
+ * refused without carrying the provider's message or anything it quoted.
+ */
+export function providerErrorNames(body: string): ProviderErrorNames {
+  const { code, type, param } = parseWireError(body);
+  return {
+    ...(ERROR_NAME_PATTERN.test(code) ? { errorCode: code } : {}),
+    ...(ERROR_NAME_PATTERN.test(type) ? { errorType: type } : {}),
+    ...(ERROR_NAME_PATTERN.test(param) ? { errorParam: param } : {}),
+  };
+}
+
+/**
+ * A gateway that serves another vendor's model (Antigravity's Claude route) can
+ * pass that model's whole error body through as its own message string.
+ */
+function upstreamWireError(message: string): ParsedWireError | null {
+  if (!message.trimStart().startsWith("{")) return null;
+  const upstream = parseWireError(message);
+  return upstream.message.length > 0 ? upstream : null;
 }
 
 /**

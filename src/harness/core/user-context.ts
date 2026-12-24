@@ -6,10 +6,9 @@ export const userContextLayer: CategorizedLayer = {
   kind: "user",
   bundleKey: "user-context",
   render(ctx: LayerContext) {
-    const memory = ctx.memorySection ?? null;
-    const out: { currentDate?: string; memory?: string } = {};
-    if (ctx.currentDate !== undefined) out.currentDate = ctx.currentDate;
-    if (memory !== null) out.memory = memory;
-    return renderUserContextInner(out).trim();
+    const out: { memory?: string; gitStatus?: string } = {};
+    if (ctx.memorySection) out.memory = ctx.memorySection;
+    if (ctx.gitStatus) out.gitStatus = ctx.gitStatus;
+    return renderUserContextInner(out);
   },
 };

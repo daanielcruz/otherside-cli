@@ -1,67 +1,64 @@
+import { pendingMainInboxMessages } from "@/engine/agents/main-inbox.ts";
 import { pendingAgentSteers } from "@/engine/background/subagents/fork/steering.ts";
 import {
+  agentTaskRoute,
   type BackgroundTask,
   get as getBackgroundTask,
   list as listBackgroundTasks,
 } from "@/engine/background/tasks/background.ts";
-import { list as listTasks, type TaskRecord } from "@/engine/background/tasks/index.ts";
 import { aggregateSubtreeProgress } from "@/engine/background/tasks/progress.ts";
 import { defaultEffortForModel } from "@/engine/model/catalog.ts";
 import type { ContextUsageSnapshot } from "@/engine/session/usage/snapshot.ts";
 import type { ProviderModelRoute } from "@/kernel/std/types/provider-ids.ts";
 import type { BrokerState } from "@/store/app-store/broker.ts";
 import { appStore } from "@/store/app-store/index.ts";
+import type { SpinnerMode, ThinkingStatus } from "@/store/app-store/slices/view.ts";
 import { readLiveOutputTokens } from "@/store/live-tokens/index.ts";
 import { type QueuedMessage, queueStore } from "@/store/queue-store/index.ts";
 import { generatorActiveRef, turnStartedAtRef } from "@/store/turn-run/index.ts";
 import { readStringViewBrokerState } from "@/ui/chrome/status/string-view-state.ts";
 
-const EMPTY_QUEUE: readonly QueuedMessage[] = [];
-const EMPTY_TASKS: readonly TaskRecord[] = [];
+const EMPTY_STEERS: ThreadQueue = { queued: [], waitingAgentMessages: 0, isBusyLeader: false };
 
-/**
- * Whose work the chrome below the document is describing. The footer sits under
- * whatever document is on screen, so it answers for that surface: with an agent's
- * document open, every readout under it belongs to that agent rather than to the
- * leader that spawned it.
- */
-export interface ViewedThread {
-  /** The agent whose document is open, or null while the leader's is. */
-  readonly agent: BackgroundTask | null;
-  /** The route and mode the status line states. */
-  readonly broker: BrokerState;
-  /** Whether the viewed thread is working, which is what draws the progress block. */
-  readonly busy: boolean;
-  /** When that work began, or null when nothing is running. */
-  readonly startedAt: number | null;
-  /** The verb the progress block leads with, or null to let the leader choose one. */
-  readonly verb: string | null;
-  /** Tokens produced so far by the viewed thread. */
-  readonly outputTokens: number;
-  /** The context readout on the status line. */
-  readonly context: ContextUsageSnapshot;
-  readonly queued: readonly QueuedMessage[];
-  readonly tasks: readonly TaskRecord[];
+/** The id of the open agent's document, for surfaces that only need to branch. */
+export function viewedAgentId(): string | null {
+  return appStore.getState().view.viewingAgentId;
 }
 
-function routeOf(task: BackgroundTask, fallback: BrokerState): ProviderModelRoute {
-  return task.provider !== undefined && task.model !== undefined
-    ? { provider: task.provider, model: task.model }
-    : { provider: fallback.provider, model: fallback.model };
+/** Every readout returns to the leader if the task disappears before its document closes. */
+function viewedAgent(): BackgroundTask | null {
+  const id = viewedAgentId();
+  return id === null ? null : (getBackgroundTask(id) ?? null);
+}
+
+export function viewedStatus() {
+  const agent = viewedAgent();
+  return {
+    agent,
+    broker: threadBroker(agent),
+    context: agent === null ? appStore.getState().usage.mainLastContext : contextFor(agent),
+  };
 }
 
 /**
  * An agent answers for its own route and effort but keeps the leader's permission
- * and orchestration modes: those govern the session, not the thread inside it.
+ * mode and Multi-provider setting: those govern the session, not the thread inside it.
  */
-function brokerFor(task: BackgroundTask, leader: BrokerState): BrokerState {
-  const route = routeOf(task, leader);
+export function threadBroker(agent: BackgroundTask | null): BrokerState {
+  const leader = readStringViewBrokerState();
+  if (agent === null) return leader;
+  const route = routeOf(agent, leader);
   return {
     ...leader,
     ...route,
-    effort: task.effort ?? defaultEffortForModel(route),
+    effort: agent.effort ?? defaultEffortForModel(route),
     ultracode: false,
   };
+}
+
+function routeOf(task: BackgroundTask, fallback: BrokerState): ProviderModelRoute {
+  const { provider, model } = agentTaskRoute(task) ?? fallback;
+  return { provider, model };
 }
 
 function contextFor(task: BackgroundTask): ContextUsageSnapshot {
@@ -75,6 +72,10 @@ function contextFor(task: BackgroundTask): ContextUsageSnapshot {
   };
 }
 
+export function viewedThreadBusy(): boolean {
+  return busyFor(viewedAgent());
+}
+
 /** Whether a thread is mid-turn: the leader by its generator, an agent by its run. */
 function busyFor(task: BackgroundTask | null): boolean {
   if (task === null) return generatorActiveRef.current;
@@ -83,68 +84,76 @@ function busyFor(task: BackgroundTask | null): boolean {
   return task.status === "running" && task.parkedAt === undefined;
 }
 
-function leaderThread(broker: BrokerState): ViewedThread {
+const AGENT_THOUGHT_HOLD_MS = 2_000;
+
+export interface ViewedProgress {
+  readonly agent: BackgroundTask | null;
+  readonly busy: boolean;
+  readonly startedAt: number | null;
+  readonly verb: string | null;
+  readonly spinnerMode: SpinnerMode;
+  readonly thinkingStatus: ThinkingStatus;
+}
+
+function agentThinkingStatus(agent: BackgroundTask, now: number): ThinkingStatus {
+  if (agent.thinkingStartedAt !== undefined) return "thinking";
+  if (agent.lastThought && now - agent.lastThought.endedAt < AGENT_THOUGHT_HOLD_MS) {
+    return agent.lastThought.durationMs;
+  }
+  return null;
+}
+
+export function viewedProgress(now = Date.now()): ViewedProgress {
+  const agent = viewedAgent();
+  const busy = busyFor(agent);
   const view = appStore.getState().view;
+  if (agent === null) {
+    return {
+      agent,
+      busy,
+      startedAt: view.progressStartedAt ?? turnStartedAtRef.current,
+      verb: null,
+      spinnerMode: view.spinnerMode,
+      thinkingStatus: view.thinkingStatus,
+    };
+  }
   return {
-    agent: null,
-    broker,
-    busy: busyFor(null),
-    startedAt: view.progressStartedAt ?? turnStartedAtRef.current,
-    verb: null,
-    outputTokens: readLiveOutputTokens(),
-    context: appStore.getState().usage.mainLastContext,
-    queued: queueStore.getState().messages,
-    tasks: listTasks(),
-  };
-}
-
-function agentThread(task: BackgroundTask, leader: BrokerState): ViewedThread {
-  const running = busyFor(task);
-  return {
-    agent: task,
-    broker: brokerFor(task, leader),
-    busy: running,
-    startedAt: running ? task.startedAt : null,
+    agent,
+    busy,
+    startedAt: busy ? agent.startedAt : null,
     verb: "Running",
-    outputTokens: aggregateSubtreeProgress(task.id, listBackgroundTasks()).tokenCount,
-    context: contextFor(task),
-    // Text typed over a live agent's document steers that agent; its queue is
-    // the pending steers, shown until the fork's own turn drains them. The
-    // leader's queued messages never leak into this view.
-    queued: task.forkId === undefined ? EMPTY_QUEUE : steerPreview(task.forkId),
-    // An agent's planning tasks live under its own fork, never the leader's list.
-    tasks: task.forkId === undefined ? EMPTY_TASKS : listTasks(task.forkId),
+    spinnerMode: agent.streamingOutput ? "responding" : "requesting",
+    thinkingStatus: busy ? agentThinkingStatus(agent, now) : null,
   };
 }
 
-function steerPreview(forkId: string): readonly QueuedMessage[] {
-  return pendingAgentSteers(forkId).map((steer, index) => ({
-    id: steer.queueId ?? `steer-${index}`,
-    text: steer.text,
-    expanded: steer.text,
-  }));
+/** Only the live spinner needs to walk the agent's subtree. */
+export function threadOutputTokens(agent: BackgroundTask | null): number {
+  if (agent === null) return readLiveOutputTokens();
+  return aggregateSubtreeProgress(agent.id, listBackgroundTasks()).tokenCount;
 }
 
-/** Reads whichever thread the open document belongs to. */
-export function viewedThread(): ViewedThread {
-  const leader = readStringViewBrokerState();
-  const id = appStore.getState().view.viewingAgentId;
-  if (id === null) return leaderThread(leader);
-  const task = getBackgroundTask(id);
-  return task === undefined ? leaderThread(leader) : agentThread(task, leader);
+interface ThreadQueue {
+  readonly queued: readonly QueuedMessage[];
+  readonly waitingAgentMessages: number;
+  readonly isBusyLeader: boolean;
 }
 
-/** The id of the open agent's document, for surfaces that only need to branch. */
-export function viewedAgentId(): string | null {
-  return appStore.getState().view.viewingAgentId;
-}
-
-/**
- * Whether the viewed thread is mid-turn, cheap enough for a frame clock: two
- * store reads instead of the full thread snapshot `viewedThread()` assembles.
- */
-export function viewedThreadBusy(): boolean {
-  const id = appStore.getState().view.viewingAgentId;
-  if (id === null) return busyFor(null);
-  return busyFor(getBackgroundTask(id) ?? null);
+export function viewedQueue(): ThreadQueue {
+  const agent = viewedAgent();
+  if (agent === null) {
+    return {
+      queued: queueStore.getState().messages,
+      waitingAgentMessages: pendingMainInboxMessages().length,
+      isBusyLeader: busyFor(null),
+    };
+  }
+  if (agent.forkId === undefined) return EMPTY_STEERS;
+  const steers = pendingAgentSteers(agent.forkId);
+  const queued: QueuedMessage[] = [];
+  for (const [index, steer] of steers.entries()) {
+    if (steer.agentMessage !== undefined) continue;
+    queued.push({ id: steer.queueId ?? `steer-${index}`, text: steer.text, expanded: steer.text });
+  }
+  return { queued, waitingAgentMessages: steers.length - queued.length, isBusyLeader: false };
 }

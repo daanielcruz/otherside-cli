@@ -15,7 +15,7 @@ import type { AppAction } from "@/store/app-store/types.ts";
 
 export type NoticePriority = "immediate" | "high" | "medium" | "low";
 
-export type NoticeTone = "muted" | "warning" | "error" | "success" | "primary" | "design";
+export type NoticeTone = "muted" | "warning" | "error" | "success" | "primary";
 
 export type PersistentNoticeLane = "statusline" | "statusbar";
 
@@ -26,7 +26,7 @@ export const CLIPBOARD_COPY_TMUX_MS = 4_000;
 export const CLIPBOARD_COPY_WARNING_MS = 6_000;
 export const CLIPBOARD_IMAGE_MS = 8_000;
 export const CLIPBOARD_IMAGE_COOLDOWN_MS = 30_000;
-export const ORCHESTRATION_NOTICE_MS = 8_000;
+export const MULTI_PROVIDER_NOTICE_MS = 8_000;
 export const PLUGIN_NOTICE_MS = 8_000;
 export const GOAL_REFRESH_MS = 60_000;
 
@@ -67,6 +67,7 @@ export interface PersistentNoticeInput {
   readonly priority?: NoticePriority;
   readonly bold?: boolean;
   readonly dim?: boolean;
+  readonly dimSuffix?: string;
   /** Periodic re-publish signal (e.g. goal elapsed). */
   readonly refreshEveryMs?: number;
 }
@@ -101,6 +102,7 @@ export interface PersistentNotice {
   readonly bold: boolean;
   readonly dim: boolean;
   readonly sequence: number;
+  readonly dimSuffix: string | null;
   readonly refreshEveryMs: number | null;
   readonly lastPublishedAt: number;
 }
@@ -400,6 +402,7 @@ function upsertPersistent(
     bold: input.bold === true,
     dim: input.dim === true,
     sequence,
+    dimSuffix: input.dimSuffix ?? null,
     refreshEveryMs: input.refreshEveryMs ?? existing?.refreshEveryMs ?? null,
     lastPublishedAt: now,
   };
@@ -412,6 +415,7 @@ function upsertPersistent(
     existing.priority === next.priority &&
     existing.bold === next.bold &&
     existing.dim === next.dim &&
+    existing.dimSuffix === next.dimSuffix &&
     existing.refreshEveryMs === next.refreshEveryMs
   ) {
     return state;
@@ -555,7 +559,7 @@ export function selectRightRegionView(
       tone: highest.tone,
       bold: highest.bold,
       dim: highest.dim,
-      dimSuffix: null,
+      dimSuffix: highest.dimSuffix,
     });
   }
   if (lane === "statusline" && state.counterText !== null && state.counterText.length > 0) {

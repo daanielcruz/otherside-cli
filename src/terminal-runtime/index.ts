@@ -5,13 +5,6 @@ export {
   recordInputLag,
   startEventLoopMonitor,
 } from "@/terminal-runtime/diagnostics/frame-latency.js";
-export {
-  bumpComponentRender,
-  bumpRender,
-  bumpRendererMs,
-  bumpTranscriptMemoBreak,
-  bumpTranscriptRender,
-} from "@/terminal-runtime/diagnostics/render-counters.js";
 export { isTerminalInteractive } from "@/terminal-runtime/host/environment.js";
 export { isSessionControlMode } from "@/terminal-runtime/host/session-control-mode.js";
 export {
@@ -22,6 +15,12 @@ export type {
   KeyEventData,
   TerminalKeyState as Key,
 } from "@/terminal-runtime/input/key-decoder.js";
+export { armDialogNotification } from "@/terminal-runtime/notifications/dialog-timer.ts";
+export {
+  fireNotificationHooks,
+  sendNotification,
+} from "@/terminal-runtime/notifications/index.ts";
+export type { StringViewContext } from "@/terminal-runtime/string-view/component.js";
 export { ERASE_DISPLAY_TO_END } from "@/terminal-runtime/terminal/control-sequences.js";
 export { canRenderGeometricShapesCleanly } from "@/terminal-runtime/terminal/glyph-support.js";
 export { sgr } from "@/terminal-runtime/terminal/graphic-rendition.js";

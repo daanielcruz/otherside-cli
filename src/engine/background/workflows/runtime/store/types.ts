@@ -20,12 +20,15 @@ export type WorkflowProgressItem = WorkflowAgentStatus | WorkflowPhaseStatus | W
 
 export interface WorkflowAgentStatus {
   type: "workflow_agent";
+  taskId?: string;
+  failureCategory?: import("../failures.ts").WorkflowFailureCategory;
   index: number;
   label: string;
   phaseTitle?: string;
   agentId?: string;
   /** Atomic routing identity (model id, not display name). Prefer this for allocation. */
   route?: ProviderModelRoute;
+  signInId?: string | null;
   // Legacy dual fields: provider is the routing provider; model is display-only
   // for UI rows. Mirrored from `route` when the route is known.
   provider?: ProviderId;
@@ -35,6 +38,7 @@ export interface WorkflowAgentStatus {
   attempt?: number;
   lastAttemptReason?: WorkflowAgentAttemptReason;
   cached?: boolean;
+  historical?: boolean;
   skipped?: boolean;
   stopped?: boolean;
   state: "start" | "done" | "error";
@@ -67,6 +71,13 @@ export interface WorkflowLogProgress {
   message: string;
 }
 
+export interface WorkflowUsageDelta {
+  eventId: string;
+  provider: ProviderId;
+  model: string;
+  outputTokens: number;
+}
+
 export interface WorkflowTaskLifecycle {
   id: string;
   type: "local_workflow";
@@ -92,6 +103,8 @@ export interface WorkflowTaskLifecycle {
   progressVersion: number;
   agentCount: number;
   totalTokens: number;
+  attemptUsage?: WorkflowUsageDelta[];
+  historicalSuccesses?: number;
   totalToolCalls: number;
   logs: string[];
   /** Per-agent failure lines collected during the run (model-facing). */

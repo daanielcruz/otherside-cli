@@ -1,6 +1,6 @@
 import { findModel } from "@/engine/model/catalog.ts";
 import * as providers from "@/engine/providers/registry.ts";
-import { currentLocalISODate } from "@/engine/queue/runtime/turn-prompts.ts";
+import { ensureSessionOpening } from "@/engine/queue/runtime/opening.ts";
 import {
   modelAutoCompactTrigger,
   providerCompactOutputLimit,
@@ -17,11 +17,13 @@ import { estimateTokens } from "@/engine/session/compact/token-count.ts";
 import { pruneToolOutputArchiveForSession } from "@/engine/session/compact/tool-output-archive-prune.ts";
 import { appendRecord, nowIso, sessionPathForCwd } from "@/engine/session/index.ts";
 import { MAIN_SCOPE, readSetClearExcept } from "@/engine/tools/builtins/read/state.ts";
+import { activeDeferredToolNames } from "@/engine/tools/deferred.ts";
 import { assembleProviderTurn } from "@/engine/translator/index.ts";
 import { makeQueue } from "@/harness/composer/queue.ts";
 import {
   compactSummaryUserMessage,
   renderCompactSummary,
+  summarizesVoiceCallTalk,
 } from "@/harness/routines/compact/index.ts";
 import { fireConfiguredHooks } from "@/kernel/hooks/handler.ts";
 import { AsyncStream } from "@/kernel/std/stream/async.ts";
@@ -119,13 +121,13 @@ async function summarizeForCompact(
     const provider = providers.get(run.ctx.provider);
     const summaryInjections = makeQueue();
     for (const injection of deps.injections.peek()) summaryInjections.push(injection);
+    await ensureSessionOpening(run.ctx);
     const turn = assembleProviderTurn({
       ctx: run.ctx,
       provider,
       messages: deps.agentDeps.session.messages,
       injections: summaryInjections,
       config: deps.agentDeps.config,
-      currentDate: currentLocalISODate(),
     });
     // Pass the real agent harness so the summary request reuses the conversation
     // prompt-cache prefix (system + tools) instead of a summarizer-only system.
@@ -170,20 +172,27 @@ async function applyCompactSummary(
     });
     throw new Error(errorMsg);
   }
+  const includedVoiceCallTalk = summarizesVoiceCallTalk(deps.agentDeps.session.messages);
   const summaryMessage = compactSummaryUserMessage(result.summary, {
     transcriptPath: run.transcriptPath,
+    includedVoiceCallTalk,
   });
   const compactBrokerState = deps.agentDeps.broker.read();
   const preservedImages = collectImageBlocks(deps.agentDeps.session.messages).slice(
     -POST_COMPACT_MAX_IMAGES,
   );
-  const { blocks: rehydrationBlocks, restoredFiles } = buildPostCompactRehydration(preservedImages);
+  const {
+    blocks: rehydrationBlocks,
+    liveTexts,
+    restoredFiles,
+  } = buildPostCompactRehydration(preservedImages);
   const newMessages: Message[] = [
     { role: "user", content: [{ type: "text", text: summaryMessage }] },
   ];
   if (rehydrationBlocks.length > 0) {
     newMessages.push({ role: "user", content: rehydrationBlocks });
   }
+  const loadedTools = activeDeferredToolNames();
   const beforeTokens = estimateTokens(deps.agentDeps.session.messages);
 
   await appendRecord(deps.agentDeps.session, {
@@ -197,6 +206,9 @@ async function applyCompactSummary(
     preTokens: beforeTokens,
     trigger: "manual",
     ...(preservedImages.length > 0 ? { preservedImages } : {}),
+    ...(includedVoiceCallTalk ? { includedVoiceCallTalk: true as const } : {}),
+    continuationTexts: [summaryMessage, ...liveTexts],
+    ...(loadedTools.length > 0 ? { loadedTools } : {}),
   });
   afterCompactionBoundary(deps.agentDeps.session);
 
@@ -206,9 +218,8 @@ async function applyCompactSummary(
     MAIN_SCOPE,
     restoredFiles.map((file) => file.path),
   );
-  deps.clearNestedMemory?.();
   pruneToolOutputArchiveForSession(deps.agentDeps.session);
-  deps.injections.drain();
+  deps.injections.clear();
   const compactBoundaryIdx = deps.agentDeps.session.records.findLastIndex(
     (r) => r.type === "compaction_mark",
   );
@@ -244,10 +255,11 @@ async function applyCompactSummary(
   };
 }
 
+/** Compacts a conversation too large to send; the result says whether a summary replaced it. */
 export async function* forceCompactOnOverflow(
   deps: CompactOrchestrationDeps,
-): AsyncIterable<AgentEvent> {
-  if (deps.agentDeps.session.messages.length === 0) return;
+): AsyncGenerator<AgentEvent, boolean> {
+  if (deps.agentDeps.session.messages.length === 0) return false;
   const state = deps.agentDeps.broker.read();
   const model = findModel({ provider: state.provider, model: state.model });
   const window = model ? resolveCompactWindow(model) : 0;
@@ -285,6 +297,7 @@ export async function* forceCompactOnOverflow(
       durationMs: result.durationMs,
       summary: result.summary,
     };
+    return true;
   } catch (err) {
     yield {
       kind: "compact_done",
@@ -295,5 +308,6 @@ export async function* forceCompactOnOverflow(
       durationMs: 0,
       error: err instanceof Error ? err.message : String(err),
     };
+    return false;
   }
 }

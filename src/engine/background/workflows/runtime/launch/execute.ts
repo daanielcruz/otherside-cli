@@ -5,11 +5,11 @@ import {
   readWorkflowBudgetTotal,
   type WorkflowBudgetState,
 } from "@/engine/background/workflows/runtime/budget/budget.ts";
-import type {
-  WorkflowDispatchRecord,
-  WorkflowOutputRecord,
-  WorkflowRunRecord,
-} from "@/engine/background/workflows/runtime/history/run-ledger.ts";
+import {
+  persistWorkflowRevision,
+  readWorkflowRevision,
+  workflowTranscriptDir,
+} from "@/engine/background/workflows/runtime/history/paths.ts";
 import { persistWorkflowRun } from "@/engine/background/workflows/runtime/history/snapshot.ts";
 import {
   createNestedWorkflowRejectHook,
@@ -29,9 +29,12 @@ import {
   finalizeWorkflowTask,
   getWorkflowTask,
   killWorkflowTask,
+  recordWorkflowUsage,
   updateWorkflowTask,
 } from "@/engine/background/workflows/runtime/store/store.ts";
+import { isPlainObject } from "@/engine/background/workflows/runtime/subagent/agent-options.ts";
 import { createWorkflowSubagentBridge } from "@/engine/background/workflows/runtime/subagent/bridge.ts";
+import type { WorkflowSubagentBridgeOptions } from "@/engine/background/workflows/runtime/subagent/bridge-contract.ts";
 import type { WorkflowTaskStatus } from "@/kernel/channels/workflow-tasks.ts";
 import { errorMessage } from "@/kernel/std/errno.ts";
 import type { RequestContext } from "@/kernel/std/types/request.ts";
@@ -41,6 +44,12 @@ import {
   recordWorkflowLog,
   recordWorkflowPhase,
 } from "./progress.ts";
+
+function workflowTerminalStatus(status: WorkflowTaskStatus | undefined, error?: string): string {
+  if (!status) return "interrupted";
+  if (status !== "running") return status;
+  return error ? "failed" : "completed";
+}
 
 function isUserStoppedWorkflow(status: WorkflowTaskStatus): boolean {
   return status === "killed" || status === "paused";
@@ -65,11 +74,8 @@ export async function runLaunchedWorkflow(
   vmScript: import("node:vm").Script,
   args: unknown,
   ctx: RequestContext,
-  runLog: {
-    persistRecord: (record: WorkflowRunRecord) => Promise<void>;
-    outputsByCacheKey: Map<string, WorkflowOutputRecord>;
-    dispatchesByCacheKey: Map<string, WorkflowDispatchRecord[]>;
-  },
+  runLog: NonNullable<WorkflowSubagentBridgeOptions["runLog"]>,
+  onDrained?: () => Promise<void>,
 ): Promise<void> {
   const task = getWorkflowTask(taskId);
   if (!task) return;
@@ -82,6 +88,14 @@ export async function runLaunchedWorkflow(
   const signal = task.abortController.signal;
   const meter = createWorkflowTokenMeter(task.totalTokens);
   const budget = createWorkflowBudget({ total: readWorkflowBudgetTotal(args), meter });
+  let journalWrites: Promise<void> = Promise.resolve();
+  const log = (message: string): void => {
+    recordWorkflowLog(taskId, message);
+    journalWrites = journalWrites.then(() =>
+      runLog.persistRecord({ type: "log_line", message, attemptId: task.id }),
+    );
+    void journalWrites.catch(() => undefined);
+  };
   let currentPhase: string | undefined;
   const setPhase = (title: string): void => {
     currentPhase = title;
@@ -93,6 +107,7 @@ export async function runLaunchedWorkflow(
     runId: task.workflowRunId,
     signal,
     onAgentEvent: (event) => recordWorkflowAgentEvent(taskId, event),
+    onUsage: (usage) => recordWorkflowUsage(taskId, usage),
     onAgentController: (agentId, controller) => {
       const controllerTask = getWorkflowTask(taskId);
       if (!controllerTask?.agentControllers) return;
@@ -100,31 +115,67 @@ export async function runLaunchedWorkflow(
       else controllerTask.agentControllers.set(agentId, controller);
     },
     recordFailure: (message) => recordWorkflowFailure(taskId, message),
-    log: (message) => recordWorkflowLog(taskId, message),
+    log,
     getCurrentPhase: () => currentPhase,
     meter,
     budget,
     runLog,
   });
   const baseHooks: WorkflowVmHooks = {
-    log: (message) => recordWorkflowLog(taskId, message),
+    log,
     phase: setPhase,
     agent: bridge.agent,
     parallel: bridge.parallel,
     pipeline: bridge.pipeline,
   };
+  const childSources = new Map<string, string>();
+  for (const event of runLog.events ?? []) {
+    if (
+      event.type === "manifest" &&
+      event.revision &&
+      isPlainObject(event.data) &&
+      typeof event.data.childKey === "string"
+    )
+      childSources.set(event.data.childKey, event.revision);
+  }
+  const runFolder = workflowTranscriptDir(task.cwd, task.sessionId, task.workflowRunId);
   const workflowHook = buildWorkflowApiHook({
+    loadSource: async (key) => {
+      const revision = childSources.get(key);
+      return revision ? readWorkflowRevision(runFolder, revision) : undefined;
+    },
+    saveSource: async (key, script) => {
+      const revision = await persistWorkflowRevision(runFolder, script);
+      await runLog.persistRecord({
+        type: "manifest",
+        attemptId: task.id,
+        revision,
+        data: { childKey: key },
+      });
+      childSources.set(key, revision);
+    },
     cwd: ctx.cwd,
     signal,
     baseHooks,
     budget,
-    log: (message) => recordWorkflowLog(taskId, message),
+    log,
     recordPhase: setPhase,
     getCurrentPhase: () => currentPhase,
     restoreCurrentPhase: (phase) => {
       currentPhase = phase;
     },
   });
+  let attemptFinished = false;
+  const finishAttempt = async (status: string, error?: string): Promise<void> => {
+    if (attemptFinished) return;
+    await runLog.persistRecord({
+      type: status === "paused" ? "paused" : "attempt_finished",
+      attemptId: task.id,
+      data: { status, error },
+    });
+    attemptFinished = true;
+    await onDrained?.();
+  };
   try {
     const result = await runWorkflowVm(vmScript, {
       args,
@@ -132,7 +183,11 @@ export async function runLaunchedWorkflow(
       budget,
       hooks: { ...baseHooks, workflow: workflowHook },
     });
+    await bridge.close();
+    await journalWrites;
     const latest = getWorkflowTask(taskId);
+    const terminalStatus = workflowTerminalStatus(latest?.status, result.error);
+    await finishAttempt(terminalStatus, result.error);
     if (!latest || isUserStoppedWorkflow(latest.status)) return;
     const runId = latest.workflowRunId;
     if (result.error !== undefined) {
@@ -175,7 +230,12 @@ export async function runLaunchedWorkflow(
       await persistWorkflowRun({ cwd: ctx.cwd, sessionId: ctx.sessionId, runId, task: postTask });
     }
   } catch (error) {
+    await bridge.close();
     const latest = getWorkflowTask(taskId);
+    await finishAttempt(
+      workflowTerminalStatus(latest?.status, errorMessage(error)),
+      errorMessage(error),
+    );
     if (!latest || isUserStoppedWorkflow(latest.status)) return;
     const runId = latest.workflowRunId;
     if (signal.aborted) {
@@ -219,6 +279,8 @@ export function scopeChildWorkflowHooks(
 }
 
 function buildWorkflowApiHook(input: {
+  loadSource: (key: string) => Promise<string | undefined>;
+  saveSource: (key: string, script: string) => Promise<void>;
   cwd: string;
   signal: AbortSignal;
   baseHooks: WorkflowVmHooks;
@@ -244,6 +306,8 @@ function buildWorkflowApiHook(input: {
     cwd: input.cwd,
     signal: input.signal,
     resolveWorkflow,
+    loadSource: input.loadSource,
+    saveSource: input.saveSource,
     listWorkflows: getListedWorkflows,
     runChild,
     recordPhase: input.recordPhase,

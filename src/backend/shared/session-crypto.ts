@@ -1,6 +1,13 @@
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, lstatSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { CortexApiError, cortexFetch } from "@/backend/shared/cortex.ts";
+import { withAccountTrustLock } from "@/backend/shared/account-trust-lock.ts";
+import { currentUserId } from "@/backend/shared/auth.ts";
+import {
+  CortexApiError,
+  cortexFetch,
+  DEVICE_REVOKED_CODE,
+  parseRetryAfterMs,
+} from "@/backend/shared/cortex.ts";
 import type { Device } from "@/backend/shared/device.ts";
 import {
   b64uDecode,
@@ -9,9 +16,10 @@ import {
   generateSessionKey,
   ratchetStep,
   ratchetTo,
+  uuidBytes,
 } from "@/backend/shared/e2ee.ts";
 import { remoteHome } from "@/backend/shared/paths.ts";
-import { mkdirSecure, writeFileSecure } from "@/kernel/std/fs/secure-fs.ts";
+import { atomicWriteFileSync, mkdirSecure, writeFileSecure } from "@/kernel/std/fs/secure-fs.ts";
 import type { Session } from "@/kernel/std/types/session.ts";
 
 const ENC = new TextEncoder();
@@ -24,7 +32,10 @@ export interface RatchetCacheEntry {
 interface SessionKeyData {
   key_b64: string;
   counter: number;
-  remote_deleted?: boolean;
+  // The broker refused this session as deleted by its owner. The retired
+  // `remote_deleted` mark also covered sessions that had only expired, so it is
+  // not read: those ask the broker once more.
+  deleted_by_owner?: boolean;
   // The last record this device delivered, named by its transcript uuid. A uuid
   // survives the record array being rebuilt or trimmed on resume, which a
   // position does not: a position silently addresses a different record once
@@ -40,9 +51,12 @@ interface SessionKeyData {
   pending_counters?: { start_index: number; counters: number[] };
 }
 
+export const EVENT_UPLOAD_TIMEOUT_MS = 60_000;
+
 export interface HttpError extends Error {
   httpStatus: number;
   errorCode?: string;
+  retryAfterMs?: number;
 }
 
 export type DeliveryResult =
@@ -50,12 +64,24 @@ export type DeliveryResult =
   | { kind: "duplicate" }
   | { kind: "rejected"; detail: string }
   | { kind: "auth"; status: 401 | 403 }
-  | { kind: "retryable" };
+  | { kind: "retryable"; retryAfterMs?: number };
 
 const DUPLICATE_EVENT_CODE = "replay_detected";
 const ROW_FORBIDDEN_CODE = "forbidden";
 export const SESSION_NOT_FOUND_CODE = "not_found";
 export const SESSION_DELETED_CODE = "session_deleted";
+
+/** The broker answers that end this CLI's sync of a session for good. */
+const REMOTE_SESSION_ENDS = [SESSION_DELETED_CODE, DEVICE_REVOKED_CODE] as const;
+export type RemoteSessionEnd = (typeof REMOTE_SESSION_ENDS)[number];
+
+/**
+ * The end a broker error code names. Both arrive as HTTP 410, so only the code
+ * tells a session its owner deleted from a device the account revoked.
+ */
+export function remoteSessionEnd(code: string | undefined): RemoteSessionEnd | null {
+  return REMOTE_SESSION_ENDS.find((end) => end === code) ?? null;
+}
 
 async function responseCode(response: Response): Promise<string> {
   try {
@@ -73,19 +99,78 @@ async function responseCode(response: Response): Promise<string> {
 async function missingSessionCode(response: Response): Promise<string | null> {
   if (response.status !== 404 && response.status !== 410) return null;
   const code = await responseCode(response);
-  return code || (response.status === 410 ? SESSION_DELETED_CODE : SESSION_NOT_FOUND_CODE);
+  if (code) return code;
+  return response.status === 404 ? SESSION_NOT_FOUND_CODE : null;
 }
 
 const counterCache = new Map<string, SessionKeyData>();
 
+function sessionKeysDir(): string {
+  return join(remoteHome(), "session_keys");
+}
+
 function sessionKeyPath(sessionId: string): string {
-  return join(remoteHome(), "session_keys", `${sessionId}.json`);
+  return join(sessionKeysDir(), `${sessionId}.json`);
+}
+
+function sessionOwnerPath(sessionId: string): string {
+  return join(remoteHome(), "session_owners", `${sessionId}.json`);
+}
+
+/** The account a session is bound to, or null when it never was or its tag is unreadable. */
+function sessionOwner(sessionId: string): string | null {
+  try {
+    const owner: unknown = JSON.parse(readFileSync(sessionOwnerPath(sessionId), "utf8"));
+    return typeof owner === "object" &&
+      owner !== null &&
+      "user_id" in owner &&
+      typeof owner.user_id === "string"
+      ? owner.user_id
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Forgets every session key this CLI minted for remote sync, on disk and in
+ * memory. Local transcripts stay readable: they were never encrypted with them.
+ */
+export function eraseSessionKeys(): void {
+  counterCache.clear();
+  migrateSessionOwners();
+  rmSync(sessionKeysDir(), { recursive: true, force: true });
+}
+
+/**
+ * Forgets the session keys bound to one account. A key bound to no account is
+ * forgotten too unless another account is signed in, whose sessions it may be.
+ */
+export function eraseAccountSessionKeys(userId: string): void {
+  withAccountTrustLock(() => {
+    migrateSessionOwners();
+    if (!existsSync(sessionKeysDir())) return;
+    const signedIn = currentUserId();
+    const eraseUnbound = !signedIn || signedIn === userId;
+    for (const entry of readdirSync(sessionKeysDir())) {
+      const sessionId = entry.endsWith(".json") ? entry.slice(0, -5) : entry;
+      const owner = sessionOwner(sessionId);
+      if (owner !== userId && (owner !== null || !eraseUnbound)) continue;
+      const keyPath = join(sessionKeysDir(), entry);
+      counterCache.delete(keyPath);
+      rmSync(keyPath, { recursive: true, force: true });
+    }
+    if (readdirSync(sessionKeysDir()).length === 0) {
+      rmSync(sessionKeysDir(), { recursive: true, force: true });
+    }
+  });
 }
 
 function readOrCreateSessionKeyData(sessionId: string): SessionKeyData {
-  const cached = counterCache.get(sessionId);
-  if (cached) return cached;
   const path = sessionKeyPath(sessionId);
+  const cached = counterCache.get(path);
+  if (cached && existsSync(path)) return cached;
+  if (cached) counterCache.delete(path);
   let data: SessionKeyData | null = null;
   if (existsSync(path)) {
     try {
@@ -97,8 +182,106 @@ function readOrCreateSessionKeyData(sessionId: string): SessionKeyData {
     mkdirSecure(dirname(path), 0o700);
     writeFileSecure(path, JSON.stringify(data, null, 2), 0o600);
   }
-  counterCache.set(sessionId, data);
+  counterCache.set(path, data);
   return data;
+}
+
+/** Preserve legacy remote ownership before a sign-in changes or its keys leave disk. */
+export function migrateSessionOwners(): void {
+  withAccountTrustLock(() => {
+    if (!existsSync(sessionKeysDir())) return;
+    const userId = currentUserId();
+    for (const entry of readdirSync(sessionKeysDir())) {
+      if (!entry.endsWith(".json")) continue;
+      const sessionId = entry.slice(0, -5);
+      try {
+        uuidBytes(sessionId);
+      } catch {
+        continue;
+      }
+      const path = sessionOwnerPath(sessionId);
+      if (existsSync(path)) continue;
+      mkdirSecure(dirname(path), 0o700);
+      atomicWriteFileSync(path, JSON.stringify({ user_id: userId }), 0o600);
+    }
+  });
+}
+
+/** Ownership outlives sign-out and key erasure; an old transcript never changes accounts. */
+export function bindSessionOwner(sessionId: string, userId: string): boolean {
+  uuidBytes(sessionId);
+  return withAccountTrustLock(() => {
+    if (!userId || currentUserId() !== userId) return false;
+    const path = sessionOwnerPath(sessionId);
+    if (existsSync(path)) return sessionOwner(sessionId) === userId;
+    mkdirSecure(dirname(path), 0o700);
+    const owner = existsSync(sessionKeyPath(sessionId)) ? null : userId;
+    atomicWriteFileSync(path, JSON.stringify({ user_id: owner }), 0o600);
+    return owner === userId;
+  });
+}
+
+/**
+ * Explicitly authorizes an existing session to sync under the currently signed-in
+ * account. Any prior session key is erased so the new account starts with a fresh
+ * symmetric key and sync cursor.
+ */
+export function rebindSessionOwner(sessionId: string, userId: string): boolean {
+  uuidBytes(sessionId);
+  return withAccountTrustLock(() => {
+    if (!userId || currentUserId() !== userId) return false;
+    const keyPath = sessionKeyPath(sessionId);
+    counterCache.delete(keyPath);
+    if (existsSync(keyPath)) rmSync(keyPath, { recursive: true, force: true });
+    const ownerPath = sessionOwnerPath(sessionId);
+    mkdirSecure(dirname(ownerPath), 0o700);
+    atomicWriteFileSync(ownerPath, JSON.stringify({ user_id: userId }), 0o600);
+    return true;
+  });
+}
+
+const DEFAULT_ORPHAN_OWNER_MIN_AGE_MS = 24 * 60 * 60 * 1000;
+
+/**
+ * Removes session_owners markers older than `minAgeMs` whose sessions no longer
+ * exist on disk. The age floor protects newly started sessions whose transcript
+ * file has not been written yet.
+ */
+export function pruneOrphanedSessionOwners(
+  existingSessionIds: ReadonlySet<string>,
+  options: { minAgeMs?: number; now?: number } = {},
+): number {
+  const minAgeMs = options.minAgeMs ?? DEFAULT_ORPHAN_OWNER_MIN_AGE_MS;
+  const now = options.now ?? Date.now();
+  return withAccountTrustLock(() => {
+    const ownersDir = join(remoteHome(), "session_owners");
+    if (!existsSync(ownersDir)) return 0;
+    let removed = 0;
+    for (const entry of readdirSync(ownersDir)) {
+      if (!entry.endsWith(".json")) continue;
+      const sessionId = entry.slice(0, -5);
+      try {
+        uuidBytes(sessionId);
+      } catch {
+        continue;
+      }
+      if (existingSessionIds.has(sessionId)) continue;
+      const filePath = join(ownersDir, entry);
+      try {
+        const info = lstatSync(filePath);
+        if (info.isSymbolicLink() || !info.isFile()) continue;
+        if (now - info.mtimeMs < minAgeMs) continue;
+        rmSync(filePath, { force: true });
+        removed += 1;
+      } catch {}
+    }
+    try {
+      if (readdirSync(ownersDir).length === 0) {
+        rmSync(ownersDir, { recursive: true, force: true });
+      }
+    } catch {}
+    return removed;
+  });
 }
 
 export function ensureSessionKey(sessionId: string): Uint8Array {
@@ -227,10 +410,16 @@ export function ratchetKeyFor(
   return key;
 }
 
-export function httpError(status: number, detail: string, errorCode?: string): HttpError {
+export function httpError(
+  status: number,
+  detail: string,
+  errorCode?: string,
+  retryAfterMs?: number,
+): HttpError {
   return Object.assign(new Error(`HTTP ${status} - ${detail}`), {
     httpStatus: status,
     ...(errorCode ? { errorCode } : {}),
+    ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
   });
 }
 
@@ -247,6 +436,7 @@ export function authFailureStatus(status: number): 401 | 403 | null {
 export async function postSessionEvent(
   accessToken: string,
   body: Record<string, unknown> | Record<string, unknown>[],
+  opts?: { signal?: AbortSignal; timeoutMs?: number },
 ): Promise<Response> {
   const rows = Array.isArray(body) ? body : [body];
   const sessionId = String(rows[0]?.session_id ?? "");
@@ -269,6 +459,8 @@ export async function postSessionEvent(
           })),
         },
         idempotencyKey: crypto.randomUUID(),
+        timeoutMs: opts?.timeoutMs ?? EVENT_UPLOAD_TIMEOUT_MS,
+        ...(opts?.signal ? { signal: opts.signal } : {}),
       },
     );
     return new Response(JSON.stringify(data), {
@@ -277,9 +469,13 @@ export async function postSessionEvent(
     });
   } catch (err) {
     if (err instanceof CortexApiError) {
+      const headers: Record<string, string> = { "content-type": "application/json" };
+      if (err.retryAfterMs !== undefined) {
+        headers["retry-after"] = String(Math.ceil(err.retryAfterMs / 1000));
+      }
       return new Response(JSON.stringify({ message: err.message, error_code: err.code }), {
         status: err.httpStatus || 500,
-        headers: { "content-type": "application/json" },
+        headers,
       });
     }
     throw err;
@@ -289,6 +485,7 @@ export async function postSessionEvent(
 export async function sendEncryptedEvent(deps: {
   device: Device;
   session: Session;
+  sessionId?: string;
   userId: string;
   accessToken: string;
   sessionKey: Uint8Array;
@@ -296,26 +493,32 @@ export async function sendEncryptedEvent(deps: {
   eventType: string;
   plaintext: string;
   counter?: number;
+  signal?: AbortSignal;
 }): Promise<DeliveryResult> {
   const { device, session, userId, accessToken, sessionKey, ratchet, eventType, plaintext } = deps;
-  const counter = deps.counter ?? incrementCounter(session.id);
+  const sessionId = deps.sessionId ?? session.id;
+  const counter = deps.counter ?? incrementCounter(sessionId);
   const ratchetKey = ratchetKeyFor(ratchet, sessionKey, device.id, counter);
   const envelope = encryptEvent({
     ratchetKey,
-    sessionId: session.id,
+    sessionId,
     eventType,
     senderDeviceId: device.id,
     counter,
     plaintext: ENC.encode(plaintext),
   });
-  const response = await postSessionEvent(accessToken, {
-    session_id: session.id,
-    user_id: userId,
-    type: eventType,
-    payload: envelope,
-    counter,
-    sender_device_id: device.id,
-  });
+  const response = await postSessionEvent(
+    accessToken,
+    {
+      session_id: sessionId,
+      user_id: userId,
+      type: eventType,
+      payload: envelope,
+      counter,
+      sender_device_id: device.id,
+    },
+    deps.signal ? { signal: deps.signal } : undefined,
+  );
   if (response.ok) {
     return { kind: "delivered" };
   }
@@ -334,7 +537,8 @@ export async function sendEncryptedEvent(deps: {
   if (response.status === 401) {
     return { kind: "auth", status: 401 };
   }
-  return { kind: "retryable" };
+  const retryAfterMs = parseRetryAfterMs(response.headers.get("retry-after"));
+  return retryAfterMs !== undefined ? { kind: "retryable", retryAfterMs } : { kind: "retryable" };
 }
 
 // Batch inserts are atomic. A duplicate counter rejects the batch, so the
@@ -344,30 +548,33 @@ export type BatchDeliveryResult =
   | { kind: "conflict" }
   | { kind: "rejected"; detail: string }
   | { kind: "auth"; status: 401 | 403 }
-  | { kind: "retryable" };
+  | { kind: "retryable"; retryAfterMs?: number };
 
 export async function sendEncryptedEventBatch(deps: {
   device: Device;
   session: Session;
+  sessionId?: string;
   userId: string;
   accessToken: string;
   sessionKey: Uint8Array;
   ratchet: Map<string, RatchetCacheEntry>;
   items: Array<{ eventType: string; plaintext: string; counter: number }>;
+  signal?: AbortSignal;
 }): Promise<BatchDeliveryResult> {
   const { device, session, userId, accessToken, sessionKey, ratchet, items } = deps;
+  const sessionId = deps.sessionId ?? session.id;
   const rows = items.map((item) => {
     const ratchetKey = ratchetKeyFor(ratchet, sessionKey, device.id, item.counter);
     const envelope = encryptEvent({
       ratchetKey,
-      sessionId: session.id,
+      sessionId,
       eventType: item.eventType,
       senderDeviceId: device.id,
       counter: item.counter,
       plaintext: ENC.encode(item.plaintext),
     });
     return {
-      session_id: session.id,
+      session_id: sessionId,
       user_id: userId,
       type: item.eventType,
       payload: envelope,
@@ -375,7 +582,11 @@ export async function sendEncryptedEventBatch(deps: {
       sender_device_id: device.id,
     };
   });
-  const response = await postSessionEvent(accessToken, rows);
+  const response = await postSessionEvent(
+    accessToken,
+    rows,
+    deps.signal ? { signal: deps.signal } : undefined,
+  );
   if (response.ok) {
     return { kind: "delivered" };
   }
@@ -394,7 +605,8 @@ export async function sendEncryptedEventBatch(deps: {
   if (response.status === 401) {
     return { kind: "auth", status: 401 };
   }
-  return { kind: "retryable" };
+  const retryAfterMs = parseRetryAfterMs(response.headers.get("retry-after"));
+  return retryAfterMs !== undefined ? { kind: "retryable", retryAfterMs } : { kind: "retryable" };
 }
 
 // Whether the backend still accepts this token at all. Separates "the token
@@ -491,12 +703,21 @@ export function migrateSyncCursor(
 }
 
 export function hasRemoteDeletionMarker(sessionId: string): boolean {
-  return readOrCreateSessionKeyData(sessionId).remote_deleted === true;
+  if (!existsSync(sessionKeyPath(sessionId))) return false;
+  return readOrCreateSessionKeyData(sessionId).deleted_by_owner === true;
 }
 
 export function persistRemoteDeletionMarker(sessionId: string): void {
   const data = readOrCreateSessionKeyData(sessionId);
-  if (data.remote_deleted === true) return;
-  data.remote_deleted = true;
+  if (data.deleted_by_owner === true) return;
+  data.deleted_by_owner = true;
+  writeFileSecure(sessionKeyPath(sessionId), JSON.stringify(data, null, 2), 0o600);
+}
+
+/** Lets a session the broker refused be offered to it again. */
+export function clearRemoteDeletionMarker(sessionId: string): void {
+  if (!hasRemoteDeletionMarker(sessionId)) return;
+  const data = readOrCreateSessionKeyData(sessionId);
+  delete data.deleted_by_owner;
   writeFileSecure(sessionKeyPath(sessionId), JSON.stringify(data, null, 2), 0o600);
 }

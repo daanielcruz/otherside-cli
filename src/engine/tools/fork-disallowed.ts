@@ -1,5 +1,6 @@
 const FORK_DISALLOWED = new Set([
   "AskUserQuestion",
+  "ComputerUse",
   "ScheduleWakeup",
   "WaitForMcpServers",
   "Workflow",

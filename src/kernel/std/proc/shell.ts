@@ -75,20 +75,31 @@ export function resetShellCache(): void {
   cachedShell = null;
 }
 
+/**
+ * A script as the argument that hands it to Git Bash unchanged. Git Bash reads its own
+ * command line and turns each pair of backslashes in an argument into one, so every run
+ * is doubled; one before a quote or at the end is doubled already by the quoting that
+ * builds the command line. That quoting applies only to an argument with a blank in it,
+ * which the leading space makes sure of.
+ */
+export function gitBashScriptArgument(script: string): string {
+  return ` ${script.replace(/\\+(?!["\\]|$)/g, (run) => run + run)}`;
+}
+
 export function shellCommand(command: string, opts?: { login?: boolean }): string[] {
   if (!isWindows()) {
     const sh = findShell() ?? "/bin/sh";
     return [sh, opts?.login ? "-lc" : "-c", command];
   }
   const sh = findShell();
-  if (sh) return [sh, opts?.login ? "-lc" : "-c", command];
+  if (sh) return [sh, opts?.login ? "-lc" : "-c", gitBashScriptArgument(command)];
   return [windowsCmdPath(), "/c", command];
 }
 
 export function bashCommand(command: string, opts?: { login?: boolean }): string[] {
   if (!isWindows()) return ["bash", opts?.login ? "-lc" : "-c", command];
   const sh = findShell();
-  if (sh) return [sh, opts?.login ? "-lc" : "-c", command];
+  if (sh) return [sh, opts?.login ? "-lc" : "-c", gitBashScriptArgument(command)];
   return [windowsCmdPath(), "/c", command];
 }
 

@@ -72,6 +72,13 @@ describe("parseKimiUsagePayload", () => {
     });
   });
 
+  it.each([5, 10])("keeps %d prompts out of 1000 as a small usage percentage", (used) => {
+    const usage = parseKimiUsagePayload({ usage: { limit: 1000, remaining: 1000 - used } });
+    applyKimiQuotaWarning(usage);
+    expect(getRoutingUsage("kimi")?.utilizationPct).toBe(used / 10);
+    expect(getRoutingUsage("kimi")?.balanceStatus).not.toBe("exhausted");
+  });
+
   it("parses explicit quota exhaustion and relative reset time", () => {
     const usage = parseKimiUsagePayload({
       usage: { limit: 1_000, remaining: 0, reset_in: 3_600 },

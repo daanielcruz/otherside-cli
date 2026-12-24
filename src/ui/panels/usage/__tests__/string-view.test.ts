@@ -28,7 +28,7 @@ beforeAll(() => {
       effort: "high",
       fastMode: false,
       permissionMode: "default",
-      orchestrationMode: "disabled",
+      multiProvider: false,
       ultracode: false,
     },
   });

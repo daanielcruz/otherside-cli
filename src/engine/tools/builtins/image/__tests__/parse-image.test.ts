@@ -1,9 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { NON_VISION_IMAGE_PLACEHOLDER } from "@/engine/model/facts/capabilities.ts";
 import { registerAllProviders } from "@/engine/providers/bootstrap.ts";
+import { removeScratch } from "@/kernel/std/testing/remove-scratch.ts";
 import type { ToolResultContentBlock } from "@/kernel/std/types/message.ts";
 import type { RequestContext } from "@/kernel/std/types/request.ts";
 import {
@@ -30,7 +31,7 @@ afterEach(() => {
   } else {
     process.env.OTHERSIDE_CONFIG_DIR = savedConfigDir;
   }
-  rmSync(base, { recursive: true, force: true });
+  removeScratch(base);
 });
 
 describe("resolveToolResultImagesForNonVision", () => {
@@ -47,7 +48,7 @@ describe("resolveToolResultImagesForNonVision", () => {
     ).toBe(true);
     expect(
       canReplayToolResultImagesNatively({
-        provider: "glm",
+        provider: "zai",
         model: "glm-5.2",
         effort: null,
         permissionMode: "default",
@@ -58,12 +59,13 @@ describe("resolveToolResultImagesForNonVision", () => {
   });
 
   it.each([
-    "anthropic",
-    "anthropic-cloud",
-  ] as const)("returns native image blocks unchanged for %s", async (provider) => {
+    ["anthropic", "claude-opus-5-5"],
+    ["zai", "glm-5.4"],
+    ["zai", "glm-5.4[1m]"],
+  ] as const)("returns native image blocks unchanged for %s/%s", async (provider, model) => {
     const ctx: RequestContext = {
       provider,
-      model: "claude-opus-5-5",
+      model,
       effort: null,
       permissionMode: "default",
       sessionId: "test-session",

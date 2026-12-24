@@ -1,15 +1,19 @@
+import { signInGuidance } from "@/engine/accounts/sign-in-guidance.ts";
+import { providerErrorNames } from "@/engine/providers/_shared/error-wire.ts";
 import { isRetryableNetworkError, ProviderHttpError } from "@/engine/providers/_shared/retry.ts";
 import type {
   ErrorClassifier,
   ErrorClassifierInput,
 } from "@/engine/transport/_infra/classify/error-classifier.ts";
 import { requestTooLargeMessage } from "@/engine/transport/_infra/classify/request-size.ts";
+import { describeSessionWriteFailure } from "@/engine/transport/_infra/classify/session-write.ts";
 import type {
   ErrorAction,
   ErrorActionId,
   ErrorMeta,
   ProviderContext,
 } from "@/engine/transport/error-meta.ts";
+import { isProviderId } from "@/kernel/std/types/provider-ids.ts";
 
 const ACTION_LABELS: Record<ErrorActionId, string> = {
   retry: "Retry",
@@ -34,17 +38,18 @@ function isRetryableHttp(err: unknown): boolean {
 
 function rawText(input: ErrorClassifierInput): string {
   const { err, decision } = input;
-  const fromDecision = decision.kind === "fail" ? decision.message : undefined;
+  const fromDecision = decision.message;
   const fromErr = err instanceof Error ? err.message : undefined;
   return fromDecision ?? fromErr ?? String(err);
 }
 
 function buildContext(input: ErrorClassifierInput): ProviderContext {
-  const { decision, provider, model, attempt } = input;
+  const { decision, provider, model, attempt, err } = input;
   return {
+    ...(err instanceof ProviderHttpError ? providerErrorNames(err.body) : {}),
     provider,
     model,
-    status: decision.kind === "fail" ? decision.status : undefined,
+    status: decision.status,
     attempt,
     resetEpochMs: decision.kind === "fail" ? (decision.quotaResetEpochMs ?? null) : null,
     failure: decision.failure,
@@ -53,9 +58,43 @@ function buildContext(input: ErrorClassifierInput): ProviderContext {
 
 export function classifyBaseline(input: ErrorClassifierInput): ErrorMeta {
   const { err, decision, provider, source } = input;
+  // A session file the disk refused is a local problem: no provider was involved.
+  const sessionWrite = describeSessionWriteFailure(err);
+  if (sessionWrite) {
+    return {
+      source,
+      errorClass: "other",
+      modal: true,
+      retryable: false,
+      title: "Could not save the session",
+      summary: sessionWrite.summary,
+      rawDetail: sessionWrite.detail,
+      actions: actions("retry", "cancel"),
+    };
+  }
   const rawDetail = rawText(input);
   const providerContext = buildContext(input);
   const base = { source, rawDetail, providerContext } as const;
+
+  // Credits or payment ran out: no window resets it, so waiting is not an option
+  // to offer. The provider's message names what the account holder must do.
+  if (
+    decision.kind === "fail" &&
+    decision.quotaExhausted === true &&
+    decision.failure === "billing"
+  ) {
+    return {
+      ...base,
+      errorClass: "quota-rate-limit",
+      modal: true,
+      retryable: false,
+      title: "Credit balance too low",
+      summary:
+        decision.userMessage ??
+        "Credits or payment ran out. Purchase credits or switch provider to continue.",
+      actions: actions("switch-model", "cancel"),
+    };
+  }
 
   if (decision.kind === "fail" && decision.quotaExhausted === true) {
     return {
@@ -104,7 +143,9 @@ export function classifyBaseline(input: ErrorClassifierInput): ErrorMeta {
       modal: true,
       retryable: false,
       title: "Authentication expired",
-      summary: `Session expired — run \`otherside login --provider ${provider}\`.`,
+      summary: isProviderId(provider)
+        ? `Session expired — ${signInGuidance(provider)}.`
+        : "Session expired.",
       actions: actions("cancel"),
     };
   }

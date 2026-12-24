@@ -14,16 +14,16 @@ function sampleContext(): LayerContext {
     cwd: "/tmp/fixture",
     config: DEFAULT_CONFIG,
     outputStyle: null,
-    orchestrationMode: "disabled",
-    mcpInstructionBlocks: [],
+    multiProvider: false,
     injections: makeQueue(),
-    deferredToolExclusions: new Set<string>(),
-    emitDeferredReminder: true,
     emitAgentListing: true,
     promoteMidSystem: true,
     supportsMidSystem: true,
+    midSystemWording: true,
     lean: false,
     modelFamily: "other" as const,
+    modelSections: [],
+    confirmsRiskyActions: true,
     currentDate: "2026-06-22",
     gitStatus: "On branch main",
     modelDisplayName: "Opus 5.5",
@@ -38,8 +38,6 @@ function sampleContext(): LayerContext {
       },
       { agentType: "Plan", whenToUse: "Architect agent", toolsLabel: "*" },
     ],
-    deferredToolNames: ["WebFetch", "WebSearch"],
-    deferredMcpToolNames: ["mcp__demo__alpha", "mcp__demo__beta"],
     memorySection: "# otherside\nProject instructions here.",
     projectMemorySection: "# otherside\nProject instructions here.",
     skillListing: [
@@ -91,25 +89,25 @@ describe("harness compose snapshot", () => {
     );
   });
 
-  it("deferred-tools reminder merges base + mcp names with exclusions honored", () => {
-    const deferred = blockText(allBlocks, "The following deferred tools are now available");
-    expect(deferred).toBe(
-      'The following deferred tools are now available via ToolSearch. Their schemas are NOT loaded — calling them directly will fail with InputValidationError. Use ToolSearch with query "select:<name>[,<name>...]" to load tool schemas before calling them:\nWebFetch\nWebSearch\nmcp__demo__alpha\nmcp__demo__beta',
-    );
+  it("loadable tools and server instructions stay out of the harness", () => {
+    // They reach the model as notices at the end of the conversation, so a
+    // catalog change never rewrites the opening of a request.
+    expect(blockText(allBlocks, "deferred tools are now available")).toBeUndefined();
+    expect(blockText(allBlocks, "MCP Server Instructions")).toBeUndefined();
+    expect(harness.layers.map((layer) => layer.name)).not.toContain("deferred-tools");
   });
 
-  it("user-context renders memory and currentDate from ctx", () => {
-    const user = blockText(harness.userPrepend, "# currentDate");
-    expect(user).toBe(
-      "# otherside\nProject instructions here.\n# currentDate\nToday's date is 2026-06-22.",
-    );
+  it("user-context renders memory and git status from ctx", () => {
+    const user = blockText(harness.userPrepend, "# gitStatus");
+    expect(user).toBe("# otherside\nProject instructions here.\n# gitStatus\nOn branch main");
   });
 
-  it("gitStatus renders as a dynamic system block", () => {
-    const git = blockText(
-      [...harness.systemBlocks, ...(harness.midSystemBlocks ?? [])],
-      "gitStatus:",
-    );
-    expect(git).toContain("gitStatus: On branch main");
+  it("git status stays out of the system prompt", () => {
+    expect(blockText(harness.systemBlocks, "gitStatus")).toBeUndefined();
+  });
+
+  it("the date is announced on its own, after the other reminders", () => {
+    expect(harness.midSystemBlocks?.at(-1)?.text).toBe("Today's date is 2026-06-22.");
+    expect(blockText(harness.userPrepend, "currentDate")).toBeUndefined();
   });
 });

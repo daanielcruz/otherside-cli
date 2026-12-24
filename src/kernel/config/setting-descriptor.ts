@@ -15,6 +15,10 @@ export interface SettingDescriptor<K extends keyof UserConfig> {
   // the lower scope's for the same key instead of replacing them.
   readonly merge: "override" | "union" | "map-override" | "map-append";
   readonly validate?: (value: unknown) => UserConfig[K] | undefined;
+  // Given what `validate` kept from a folder's own settings file, the part that
+  // applies before the folder is trusted; absent means all of it, `undefined`
+  // back means none of it.
+  readonly beforeTrust?: (value: unknown) => UserConfig[K] | undefined;
 }
 
 // -? strips UserConfig's optional modifiers so the indexed union does not leak

@@ -1,16 +1,21 @@
 import { describe, expect, it } from "bun:test";
 import "@/engine/providers/bootstrap.ts";
-import { userAgent } from "@/engine/providers/antigravity/fingerprint.ts";
+import {
+  buildInferenceHeaders,
+  CLI_VERSION,
+  fingerprint,
+  userAgent,
+} from "@/engine/providers/antigravity/fingerprint.ts";
 import {
   flattenChoiceCombinators,
   translateRequestAntigravity,
   translateResponseAntigravity,
 } from "@/engine/providers/antigravity/translate.ts";
-import type { ProviderEvent } from "@/kernel/std/types/events.ts";
+import type { TranslatedEvent } from "@/kernel/std/stream/content-idle-timeout.ts";
 import type { Message } from "@/kernel/std/types/message.ts";
 import type { RequestContext } from "@/kernel/std/types/request.ts";
 
-function ctx(model = "claude-sonnet-4-6"): RequestContext {
+function ctx(model = "claude-sonnet-5-5"): RequestContext {
   return {
     provider: "antigravity",
     model,
@@ -37,10 +42,79 @@ const tools = [
 ];
 
 describe("antigravity wire", () => {
-  it("emits the installed client User-Agent format", () => {
-    expect(userAgent()).toMatch(
-      /^antigravity\/cli\/1\.3\.4 \(aidev_client; os_type=\w+; arch=\w+; cl=998275202; auth_method=consumer\)$/,
+  for (const model of ["claude-sonnet-5-5", "gemini-4-carbon"]) {
+    it(`keeps late hook context out of the established system instruction for ${model}`, () => {
+      const prefix: Message[] = [
+        { role: "system", content: [{ type: "text", text: "FIXED_ROOT" }] },
+        ...messages,
+      ];
+      const before = translateRequestAntigravity(ctx(model), prefix, []) as {
+        systemInstruction: unknown;
+        contents: unknown[];
+      };
+      const after = translateRequestAntigravity(
+        ctx(model),
+        [
+          ...prefix,
+          {
+            role: "system",
+            content: [
+              { type: "text", text: "HOOK_CONTEXT", reminder_type: "prompt_submit_context" },
+            ],
+          },
+        ],
+        [],
+      ) as typeof before;
+      expect(after.systemInstruction).toEqual(before.systemInstruction);
+      expect(after.contents.slice(0, before.contents.length)).toEqual(before.contents);
+      expect(after.contents.at(-1)).toEqual({ role: "user", parts: [{ text: "HOOK_CONTEXT" }] });
+    });
+  }
+  it("pins the client version, build and platform in its User-Agent", () => {
+    const platform = process.platform === "win32" ? "windows" : process.platform;
+    const arch = process.arch === "x64" ? "amd64" : process.arch;
+    expect(CLI_VERSION).toBe("1.5.14");
+    expect(userAgent()).toBe(
+      `antigravity/cli/1.5.14 (aidev_client; os_type=${platform}; arch=${arch}; cl=1026970498; auth_method=consumer)`,
     );
+  });
+
+  it.each([
+    ["gemini-4-hydrogen-low", "LOW"],
+    ["gemini-4-hydrogen-medium", "MEDIUM"],
+    ["gemini-4-hydrogen-high", "HIGH"],
+  ] as const)("asks %s for thinking level %s, never a budget", (wireModel, level) => {
+    const body = translateRequestAntigravity(ctx(wireModel), messages, []) as {
+      generationConfig: Record<string, unknown>;
+    };
+    expect(JSON.stringify(body.generationConfig)).toBe(
+      JSON.stringify({
+        maxOutputTokens: 65536,
+        thinkingConfig: { includeThoughts: true, thinkingLevel: level },
+      }),
+    );
+  });
+
+  it("uses the same identity and ordered headers for streaming inference", () => {
+    const headers = buildInferenceHeaders({ bearer: "access-placeholder" });
+    expect(Object.keys(headers)).toEqual([
+      "User-Agent",
+      "Transfer-Encoding",
+      "Authorization",
+      "Content-Type",
+      "Accept-Encoding",
+    ]);
+    expect(headers).toEqual({
+      "User-Agent": userAgent(),
+      "Transfer-Encoding": "chunked",
+      Authorization: "access-placeholder",
+      "Content-Type": "application/json",
+      "Accept-Encoding": "gzip",
+    });
+    expect(fingerprint(ctx())).toEqual({
+      userAgent: userAgent(),
+      extraHeaders: { "Accept-Encoding": "gzip" },
+    });
   });
 
   it("labels omit last_execution_id on a single-user-turn request (9 keys)", () => {
@@ -90,7 +164,7 @@ describe("antigravity wire", () => {
       },
     ];
 
-    const native = translateRequestAntigravity(ctx("gemini-3.8-flash"), messages, []) as {
+    const native = translateRequestAntigravity(ctx("gemini-4-hydrogen"), messages, []) as {
       contents: unknown;
     };
     expect(native.contents).toEqual([
@@ -166,25 +240,123 @@ describe("antigravity wire", () => {
       "used_non_gemini_model",
     ]);
     expect(labels.last_execution_id).toMatch(
-      /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i,
+      /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i,
     );
     expect(labels.request_id).toBe(`${labels.trajectory_id}-1`);
   });
 
-  it("emits one functionDeclarations entry per tool, keyed name->description->parameters", () => {
+  it.each([
+    "gemini-4-carbon",
+    "gemini-4-hydrogen",
+    "claude-sonnet-5-5",
+  ])("normalizes MCP schemas before building tool entries for %s", (model) => {
+    const data = { errorMessage: "data", readOnly: true, items: [{ arbitrary: "data" }] };
+    const request = translateRequestAntigravity(ctx(model), messages, [
+      ...tools,
+      {
+        name: "mcp.fixture.lookup",
+        description: "Look up a fixture",
+        input_schema: {
+          properties: {
+            stripe_context: { type: "string", "x-mcp-header": "Stripe-Context", readOnly: true },
+            values: {
+              type: "array",
+              items: { type: "string", errorMessage: "Invalid value", contentEncoding: "base64" },
+            },
+            optional: { type: ["string", "null"] },
+            choice: { type: ["string", "number"] },
+            tuple: { type: "array", items: [{ type: "string" }, { type: "number" }] },
+            type: { type: "string" },
+            items: { type: "string" },
+            errorMessage: { type: "string" },
+            payload: { type: "object", default: data, example: data },
+          },
+          required: ["stripe_context", "missing"],
+        },
+      },
+    ]) as { tools: Array<{ functionDeclarations: Array<Record<string, unknown>> }> };
+    const isClaude = model.startsWith("claude");
+    expect(request.tools).toHaveLength(1);
+    expect(request.tools[0]!.functionDeclarations.slice(2)).toEqual([
+      {
+        name: "mcp_fixture_lookup",
+        description: "Look up a fixture",
+        parameters: {
+          properties: {
+            stripe_context: { type: "STRING" },
+            values: { type: "ARRAY", items: { type: "STRING" } },
+            optional: { type: "STRING", nullable: true },
+            choice: isClaude ? {} : { anyOf: [{ type: "STRING" }, { type: "NUMBER" }] },
+            tuple: {
+              type: "ARRAY",
+              items: isClaude ? {} : { anyOf: [{ type: "STRING" }, { type: "NUMBER" }] },
+            },
+            type: { type: "STRING" },
+            items: { type: "STRING" },
+            errorMessage: { type: "STRING" },
+            payload: { type: "OBJECT", default: data, example: data },
+          },
+          required: ["stripe_context"],
+          type: "OBJECT",
+        },
+      },
+    ]);
+  });
+
+  it("emits every tool in one functionDeclarations entry, keyed name->description->parameters", () => {
     const req = translateRequestAntigravity(ctx(), messages, tools) as Record<string, unknown>;
     const entries = req.tools as Array<Record<string, unknown>>;
     expect(Array.isArray(entries)).toBe(true);
-    expect(entries.length).toBe(2);
-    for (const entry of entries) {
-      const fds = entry.functionDeclarations as Array<Record<string, unknown>>;
-      expect(fds.length).toBe(1);
-      expect(Object.keys(fds[0]!)).toEqual(["name", "description", "parameters"]);
-    }
-    const names = entries.map(
-      (e) => (e.functionDeclarations as Array<Record<string, unknown>>)[0]!.name,
-    );
+    expect(entries.length).toBe(1);
+    const fds = entries[0]!.functionDeclarations as Array<Record<string, unknown>>;
+    for (const fd of fds) expect(Object.keys(fd)).toEqual(["name", "description", "parameters"]);
+    const names = fds.map((fd) => fd.name);
     expect(names).toEqual(["read_file", "write_file"]);
+  });
+
+  it.each([
+    "gemini-4-carbon",
+    "gemini-4-hydrogen",
+    "claude-sonnet-5-5",
+  ])("strips deprecated annotations from MCP parameters for %s", (model) => {
+    const request = translateRequestAntigravity(ctx(model), messages, [
+      {
+        name: "mcp__fixture__lookup",
+        description: "Look up a fixture",
+        input_schema: {
+          type: "object",
+          properties: {
+            query: { type: "string", deprecated: true },
+            options: {
+              type: "object",
+              properties: { mode: { type: "string", deprecated: false } },
+            },
+            deprecated: { type: "boolean", deprecated: true },
+          },
+          required: ["query"],
+        },
+      },
+    ]) as { tools: Array<{ functionDeclarations: Array<Record<string, unknown>> }> };
+
+    expect(request.tools).toEqual([
+      {
+        functionDeclarations: [
+          {
+            name: "mcp__fixture__lookup",
+            description: "Look up a fixture",
+            parameters: {
+              type: "OBJECT",
+              properties: {
+                query: { type: "STRING" },
+                options: { type: "OBJECT", properties: { mode: { type: "STRING" } } },
+                deprecated: { type: "BOOLEAN" },
+              },
+              required: ["query"],
+            },
+          },
+        ],
+      },
+    ]);
   });
 
   describe("flattenChoiceCombinators", () => {
@@ -262,7 +434,7 @@ describe("antigravity wire", () => {
   it("gemini (non-claude) spec -> schema untouched (anyOf preserved)", () => {
     const geminiCtx = {
       provider: "antigravity",
-      model: "gemini-3.8-flash",
+      model: "gemini-4-hydrogen",
       effort: null,
       permissionMode: "default",
       sessionId: "wire-test-session",
@@ -300,7 +472,7 @@ describe("antigravity wire", () => {
   it("claude spec -> schema flattened (anyOf transformed)", () => {
     const claudeCtx = {
       provider: "antigravity",
-      model: "claude-sonnet-4-6",
+      model: "claude-sonnet-5-5",
       effort: null,
       permissionMode: "default",
       sessionId: "wire-test-session",
@@ -332,7 +504,7 @@ describe("antigravity wire", () => {
     const properties = params?.properties as Record<string, unknown> | undefined;
     const status = properties?.status as Record<string, unknown> | undefined;
     expect(status?.anyOf).toBeUndefined();
-    expect(status?.type).toBe("string");
+    expect(status?.type).toBe("STRING");
   });
 
   it("emits a single consolidated usage event when cachedContentTokenCount arrives only on the final SSE frame", async () => {
@@ -373,7 +545,7 @@ describe("antigravity wire", () => {
     async function* sse(): AsyncIterable<Uint8Array> {
       for (const frame of frames) yield Buffer.from(frame, "utf8");
     }
-    const events: ProviderEvent[] = [];
+    const events: TranslatedEvent[] = [];
     for await (const ev of translateResponseAntigravity(sse())) events.push(ev);
     const usages = events.filter((ev) => ev.kind === "usage");
     expect(usages).toEqual([
@@ -387,6 +559,228 @@ describe("antigravity wire", () => {
     ]);
   });
 
+  describe("usage that arrives after the reply finished", () => {
+    const finished = `data: ${JSON.stringify({
+      response: {
+        candidates: [{ content: { role: "model", parts: [{ text: "ok" }] }, finishReason: "STOP" }],
+      },
+    })}\n\n`;
+    const counters = `data: ${JSON.stringify({
+      response: {
+        usageMetadata: {
+          promptTokenCount: 74,
+          candidatesTokenCount: 37,
+          totalTokenCount: 111,
+          cachedContentTokenCount: 64,
+        },
+      },
+    })}\n\n`;
+
+    async function kinds(frames: string[]): Promise<TranslatedEvent[]> {
+      async function* sse(): AsyncIterable<Uint8Array> {
+        for (const frame of frames) yield Buffer.from(frame, "utf8");
+      }
+      const events: TranslatedEvent[] = [];
+      for await (const ev of translateResponseAntigravity(sse())) events.push(ev);
+      return events.filter((ev) => ev.kind === "usage" || ev.kind === "message_stop");
+    }
+
+    it("reports the counters of a frame that follows the finish reason, before the stop", async () => {
+      expect(await kinds([finished, counters])).toEqual([
+        { kind: "usage", inputTokens: 10, outputTokens: 37, cacheReadInputTokens: 64 },
+        { kind: "message_stop", stop_reason: "stop" },
+      ]);
+    });
+
+    it("still ends a reply whose counters never arrive", async () => {
+      expect(await kinds([finished])).toEqual([{ kind: "message_stop", stop_reason: "stop" }]);
+    });
+  });
+
+  describe("function call arguments streamed in pieces", () => {
+    function frame(parts: unknown[], finishReason?: string): string {
+      const candidate = {
+        content: { role: "model", parts },
+        ...(finishReason ? { finishReason } : {}),
+      };
+      return `data: ${JSON.stringify({ response: { candidates: [candidate] } })}\n\n`;
+    }
+
+    async function collect(frames: string[]): Promise<TranslatedEvent[]> {
+      async function* sse(): AsyncIterable<Uint8Array> {
+        for (const chunk of frames) yield Buffer.from(chunk, "utf8");
+      }
+      const events: TranslatedEvent[] = [];
+      for await (const ev of translateResponseAntigravity(sse())) events.push(ev);
+      return events;
+    }
+
+    it("assembles the pieces into one call that completes when the call stops continuing", async () => {
+      const events = await collect([
+        frame([
+          {
+            functionCall: { id: "call-1", name: "write_file", willContinue: true },
+            thoughtSignature: "sig",
+          },
+        ]),
+        frame([
+          {
+            functionCall: {
+              partialArgs: [
+                { jsonPath: "$.path", stringValue: "src/a.ts" },
+                { jsonPath: "$.content", stringValue: "hello ", willContinue: true },
+              ],
+              willContinue: true,
+            },
+          },
+        ]),
+        frame([
+          {
+            functionCall: {
+              partialArgs: [
+                { jsonPath: "$.content", stringValue: "world" },
+                { jsonPath: "$.options.overwrite", boolValue: true },
+                { jsonPath: "$.lines[0]", numberValue: 3 },
+                { jsonPath: "$.mode", nullValue: "NULL_VALUE" },
+              ],
+              willContinue: true,
+            },
+          },
+        ]),
+        frame([{ functionCall: {} }], "STOP"),
+      ]);
+
+      expect(events.filter((ev) => ev.kind === "tool_call_start")).toEqual([
+        { kind: "tool_call_start", id: "call-1", name: "write_file" },
+      ]);
+      expect(events.filter((ev) => ev.kind === "tool_call_complete")).toEqual([
+        {
+          kind: "tool_call_complete",
+          id: "call-1",
+          name: "write_file",
+          input: {
+            path: "src/a.ts",
+            content: "hello world",
+            options: { overwrite: true },
+            lines: [3],
+            mode: null,
+          },
+        },
+      ]);
+      expect(events.at(-1)).toEqual({ kind: "message_stop", stop_reason: "tool_calls" });
+    });
+
+    it("completes a call still open when the reply finishes", async () => {
+      const events = await collect([
+        frame([{ functionCall: { id: "call-2", name: "read_file", willContinue: true } }]),
+        frame(
+          [
+            {
+              functionCall: {
+                partialArgs: [{ jsonPath: "$.path", stringValue: "README.md" }],
+                willContinue: true,
+              },
+            },
+          ],
+          "STOP",
+        ),
+      ]);
+
+      expect(events.filter((ev) => ev.kind === "tool_call_complete")).toEqual([
+        {
+          kind: "tool_call_complete",
+          id: "call-2",
+          name: "read_file",
+          input: { path: "README.md" },
+        },
+      ]);
+      expect(events.at(-1)).toEqual({ kind: "message_stop", stop_reason: "tool_calls" });
+    });
+
+    it("keeps a call that arrives whole in a single frame", async () => {
+      const events = await collect([
+        frame(
+          [{ functionCall: { id: "call-3", name: "read_file", args: { path: "a.ts" } } }],
+          "STOP",
+        ),
+      ]);
+
+      expect(events.filter((ev) => ev.kind === "tool_call_complete")).toEqual([
+        { kind: "tool_call_complete", id: "call-3", name: "read_file", input: { path: "a.ts" } },
+      ]);
+    });
+  });
+
+  describe("blocked responses", () => {
+    async function collect(response: Record<string, unknown>): Promise<TranslatedEvent[]> {
+      async function* sse(): AsyncIterable<Uint8Array> {
+        yield Buffer.from(`data: ${JSON.stringify({ response })}\n\n`);
+      }
+      return Array.fromAsync(translateResponseAntigravity(sse()));
+    }
+
+    it.each([
+      "SAFETY",
+      "BLOCKLIST",
+      "PROHIBITED_CONTENT",
+      "OTHER",
+      "MODEL_ARMOR",
+      "IMAGE_SAFETY",
+      "JAILBREAK",
+    ])("ends a prompt blocked for %s as a refusal rather than an empty reply", async (reason) => {
+      const events = await collect({
+        promptFeedback: { blockReason: reason },
+        usageMetadata: { promptTokenCount: 12, totalTokenCount: 12 },
+      });
+      expect(events.at(-1)).toMatchObject({ kind: "message_stop", stop_reason: "refusal" });
+      expect(events.filter((event) => event.kind === "usage")).toHaveLength(1);
+      expect(events.some((event) => event.kind === "text_delta")).toBe(false);
+    });
+
+    it.each([
+      { promptFeedback: { blockReason: "SAFETY", blockReasonMessage: "The request was blocked." } },
+      { candidates: [{ finishReason: "MODEL_ARMOR", finishMessage: "The request was blocked." }] },
+    ])("preserves the service explanation: %j", async (response) => {
+      const events = await collect(response);
+      expect(events.at(-1)).toEqual({
+        kind: "message_stop",
+        stop_reason: "refusal",
+        refusal: "The request was blocked.",
+      });
+    });
+
+    it.each([
+      { promptFeedback: { blockReason: "SAFETY" } },
+      { candidates: [{ finishReason: "SAFETY" }] },
+    ])("closes the stream as soon as a refusal arrives: %j", async (response) => {
+      let closed = false;
+      async function* sse(): AsyncIterable<Uint8Array> {
+        try {
+          yield Buffer.from(`data: ${JSON.stringify({ response })}\n\n`);
+          throw new Error("The terminal frame must end consumption of the stream");
+        } finally {
+          closed = true;
+        }
+      }
+      const events = await Array.fromAsync(translateResponseAntigravity(sse()));
+      expect(events.at(-1)).toMatchObject({ kind: "message_stop", stop_reason: "refusal" });
+      expect(closed).toBe(true);
+    });
+
+    it.each([
+      "",
+      "BLOCK_REASON_UNSPECIFIED",
+      "BLOCKED_REASON_UNSPECIFIED",
+    ])("does not treat an unspecified prompt feedback reason (%s) as a block", async (reason) => {
+      const events = await collect({
+        promptFeedback: { blockReason: reason },
+        candidates: [{ content: { parts: [{ text: "A reply" }] }, finishReason: "STOP" }],
+      });
+      expect(events.at(-1)).toEqual({ kind: "message_stop", stop_reason: "stop" });
+      expect(events).toContainEqual({ kind: "text_delta", text: "A reply" });
+    });
+  });
+
   it("raises a bare mid-stream error frame instead of ending the turn as a success", async () => {
     const frames = [
       `data: ${JSON.stringify({ response: { candidates: [{ content: { parts: [{ text: "Partial" }] } }] } })}\n\n`,
@@ -395,7 +789,7 @@ describe("antigravity wire", () => {
     async function* sse(): AsyncIterable<Uint8Array> {
       for (const frame of frames) yield Buffer.from(frame, "utf8");
     }
-    const events: ProviderEvent[] = [];
+    const events: TranslatedEvent[] = [];
     let thrown: unknown;
     try {
       for await (const ev of translateResponseAntigravity(sse())) events.push(ev);
@@ -406,7 +800,7 @@ describe("antigravity wire", () => {
     expect(events.some((ev) => ev.kind === "message_stop")).toBe(false);
   });
 
-  it("preserves valid contents across in-session transitions (gemini-4-argon -> gemini-3.8-flash -> non-antigravity -> claude-sonnet-4-6 -> gemini-4-argon)", () => {
+  it("preserves valid contents across in-session transitions (gemini-4-carbon -> gemini-4-hydrogen -> non-antigravity -> claude-sonnet-5-5 -> gemini-4-carbon)", () => {
     const priorConfigDir = process.env.OTHERSIDE_CONFIG_DIR;
     process.env.OTHERSIDE_CONFIG_DIR = "/nonexistent-wire-test-config-dir";
     try {
@@ -415,49 +809,49 @@ describe("antigravity wire", () => {
         {
           role: "assistant",
           producedBy: "antigravity",
-          producedModel: "gemini-4-argon",
+          producedModel: "gemini-4-carbon",
           content: [
             {
               type: "thinking",
-              text: "argon thought",
-              signature: "sig_argon_1",
+              text: "carbon thought",
+              signature: "sig_carbon_1",
               producedBy: "antigravity",
-              producedModel: "gemini-4-argon",
+              producedModel: "gemini-4-carbon",
             },
-            { type: "tool_use", id: "call_argon", name: "read_file", input: { path: "a.ts" } },
+            { type: "tool_use", id: "call_carbon", name: "read_file", input: { path: "a.ts" } },
           ],
         },
         {
           role: "user",
-          content: [{ type: "tool_result", tool_use_id: "call_argon", content: "file a" }],
+          content: [{ type: "tool_result", tool_use_id: "call_carbon", content: "file a" }],
         },
         {
           role: "assistant",
           producedBy: "antigravity",
-          producedModel: "gemini-4-argon",
+          producedModel: "gemini-4-carbon",
           content: [
             {
               type: "thinking",
-              text: "argon reply thought",
-              signature: "sig_argon_2",
+              text: "carbon reply thought",
+              signature: "sig_carbon_2",
               producedBy: "antigravity",
-              producedModel: "gemini-4-argon",
+              producedModel: "gemini-4-carbon",
             },
-            { type: "text", text: "argon done" },
+            { type: "text", text: "carbon done" },
           ],
         },
         { role: "user", content: [{ type: "text", text: "step 2 on flash" }] },
         {
           role: "assistant",
           producedBy: "antigravity",
-          producedModel: "gemini-3.8-flash",
+          producedModel: "gemini-4-hydrogen",
           content: [
             {
               type: "thinking",
               text: "flash thought",
               signature: "sig_flash_1",
               producedBy: "antigravity",
-              producedModel: "gemini-3.8-flash",
+              producedModel: "gemini-4-hydrogen",
             },
             { type: "text", text: "flash done" },
           ],
@@ -487,11 +881,11 @@ describe("antigravity wire", () => {
           producedModel: "deepseek-v4-pro",
           content: [{ type: "text", text: "deepseek done" }],
         },
-        { role: "user", content: [{ type: "text", text: "step 4 back to argon" }] },
+        { role: "user", content: [{ type: "text", text: "step 4 back to carbon" }] },
       ];
 
-      // 1. Request targeting gemini-3.8-flash replaces argon signatures with placeholder on tool call and omits foreign text signature
-      const flashReq = translateRequestAntigravity(ctx("gemini-3.8-flash"), multiTurn, tools) as {
+      // 1. Request targeting gemini-4-hydrogen replaces carbon signatures with placeholder on tool call and omits foreign text signature
+      const flashReq = translateRequestAntigravity(ctx("gemini-4-hydrogen"), multiTurn, tools) as {
         contents: Array<{ role: string; parts: Array<Record<string, unknown>> }>;
       };
       expect(flashReq.contents[1]?.parts[0]?.thoughtSignature).toBe(
@@ -499,32 +893,38 @@ describe("antigravity wire", () => {
       );
       expect(flashReq.contents[2]?.role).toBe("model");
       expect(flashReq.contents[3]?.parts[0]?.thoughtSignature).toBeUndefined();
-      expect(flashReq.contents[5]?.parts[0]?.thoughtSignature).toBe("sig_flash_1");
+      expect(flashReq.contents[5]?.parts).toEqual([
+        { text: "flash thought", thought: true },
+        { text: "flash done", thoughtSignature: "sig_flash_1" },
+      ]);
 
-      // 2. Request targeting claude-sonnet-4-6 on Antigravity sends tool results as user and omits synthetic Gemini thoughtSignature
-      const claudeReq = translateRequestAntigravity(ctx("claude-sonnet-4-6"), multiTurn, tools) as {
+      // 2. Request targeting claude-sonnet-5-5 on Antigravity sends tool results as user and omits synthetic Gemini thoughtSignature
+      const claudeReq = translateRequestAntigravity(ctx("claude-sonnet-5-5"), multiTurn, tools) as {
         contents: Array<{ role: string; parts: Array<Record<string, unknown>> }>;
       };
       expect(claudeReq.contents[2]?.role).toBe("user");
       expect(claudeReq.contents[1]?.parts[0]?.thoughtSignature).toBeUndefined();
 
-      // 3. Request returning to gemini-4-argon restores argon's own signatures and signs foreign tool calls with placeholder
-      const argonReq = translateRequestAntigravity(ctx("gemini-4-argon"), multiTurn, tools) as {
+      // 3. Request returning to gemini-4-carbon restores carbon's own signatures and signs foreign tool calls with placeholder
+      const carbonReq = translateRequestAntigravity(ctx("gemini-4-carbon"), multiTurn, tools) as {
         contents: Array<{ role: string; parts: Array<Record<string, unknown>> }>;
         generationConfig: { thinkingConfig: Record<string, unknown> };
       };
-      expect(argonReq.generationConfig.thinkingConfig).toEqual({
+      expect(carbonReq.generationConfig.thinkingConfig).toEqual({
         includeThoughts: true,
         thinkingLevel: "MEDIUM",
       });
-      expect(argonReq.contents[1]?.parts[0]?.thoughtSignature).toBe("sig_argon_1");
-      expect(argonReq.contents[2]?.role).toBe("model");
-      expect(argonReq.contents[3]?.parts[0]?.thoughtSignature).toBe("sig_argon_2");
-      expect(argonReq.contents[5]?.parts[0]?.thoughtSignature).toBeUndefined();
-      expect(argonReq.contents[7]?.parts[0]?.thoughtSignature).toBe(
+      expect(carbonReq.contents[1]?.parts[0]?.thoughtSignature).toBe("sig_carbon_1");
+      expect(carbonReq.contents[2]?.role).toBe("model");
+      expect(carbonReq.contents[3]?.parts).toEqual([
+        { text: "carbon reply thought", thought: true },
+        { text: "carbon done", thoughtSignature: "sig_carbon_2" },
+      ]);
+      expect(carbonReq.contents[5]?.parts[0]?.thoughtSignature).toBeUndefined();
+      expect(carbonReq.contents[7]?.parts[0]?.thoughtSignature).toBe(
         "skip_thought_signature_validator",
       );
-      expect(argonReq.contents[8]?.role).toBe("model");
+      expect(carbonReq.contents[8]?.role).toBe("model");
     } finally {
       if (priorConfigDir === undefined) delete process.env.OTHERSIDE_CONFIG_DIR;
       else process.env.OTHERSIDE_CONFIG_DIR = priorConfigDir;

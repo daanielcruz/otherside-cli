@@ -4,6 +4,7 @@ import type { Message } from "@/kernel/std/types/message.ts";
 import type { RequestContext } from "@/kernel/std/types/request.ts";
 import { mcpDeclarationsForDef } from "./fork/declarations.ts";
 import type { DurableForkSpecV1 } from "./fork/durable-spec.ts";
+import { definitionForRun } from "./fork/folder-trust.ts";
 import {
   computeAllowedAgentTypes,
   resolveAllowSetForFork,
@@ -29,7 +30,8 @@ export function profileFromDurableSpec(
   durable: DurableForkSpecV1,
   requestCtx: RequestContext,
 ): ForkResumeProfile | null {
-  const def = durable.kind === "subagent" ? getAgentDef(durable.agentId) : undefined;
+  const registered = durable.kind === "subagent" ? getAgentDef(durable.agentId) : undefined;
+  const def = registered === undefined ? undefined : definitionForRun(registered);
   const allowSet =
     durable.allowSet !== null
       ? new Set(durable.allowSet)
@@ -64,8 +66,16 @@ export function profileFromDurableSpec(
     durable.permissionModeIsDefinitionPinned === true
       ? durable.permissionMode
       : (requestCtx.broker?.read().permissionMode ?? requestCtx.permissionMode);
+  const { parentAgentOwnerId: _callerParentOwnerId, ...requestCtxRest } = requestCtx;
+  // A sidecar without spawning ancestry addresses the root, never the agent
+  // requesting this resume or that caller's parent.
+  const parentAgentId = durable.parentAgentId ?? durable.sessionId;
+  const spawnedByAgent = parentAgentId !== durable.sessionId;
   const ctx: RequestContext = {
-    ...requestCtx,
+    ...requestCtxRest,
+    agentId: durable.forkId,
+    agentOwnerId: durable.forkId,
+    ...(spawnedByAgent ? { parentAgentOwnerId: parentAgentId } : {}),
     provider: durable.provider as RequestContext["provider"],
     model: durable.model,
     effort: durable.effort,
@@ -100,13 +110,18 @@ export function profileFromDurableSpec(
     ...(durable.initialMessages !== undefined
       ? { initialMessages: snapshotMessages(durable.initialMessages) }
       : {}),
+    ...(durable.parentTurn !== undefined ? { parentTurn: durable.parentTurn } : {}),
     ...definitionFields,
   };
   const now = Date.now();
+  // An agent's id is also its task id, so the agent that spawned this one owns
+  // its notifications and holds its row, as it did before the record was
+  // evicted. The resume hands it back to main only when that owner has ended.
   const task: BackgroundTask = {
     id: durable.forkId,
     kind: "agent",
     parentToolCallId: durable.parentToolCallId ?? durable.forkId,
+    ...(spawnedByAgent ? { parentTaskId: parentAgentId, ownerId: parentAgentId } : {}),
     agentName: durable.name ?? durable.agentId,
     agentId: durable.agentId,
     ...(durable.description !== undefined ? { description: durable.description } : {}),

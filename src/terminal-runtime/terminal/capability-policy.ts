@@ -88,6 +88,13 @@ export function supportsAdvancedInput(terminal?: string | null): boolean {
   return ADVANCED_INPUT_TERMINALS.has(terminal ?? env.terminal ?? "");
 }
 
+/** Multiplexers can negotiate extended keys without reliably forwarding modified Return. */
+export function canDistinguishModifiedReturn(): boolean {
+  if (process.env.TMUX || process.env.STY || !supportsAdvancedInput()) return false;
+  // Windows Terminal needs a positive kitty keyboard reply, which we do not query.
+  return env.terminal !== "windows-terminal";
+}
+
 export function hasCursorLineManipulationBug(): boolean {
   return process.platform === "win32" || Boolean(process.env.WT_SESSION);
 }

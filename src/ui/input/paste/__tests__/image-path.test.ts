@@ -1,7 +1,8 @@
 import { describe, expect, it } from "bun:test";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { removeScratch } from "@/kernel/std/testing/remove-scratch.ts";
 import {
   imageFilePathFrom,
   readPastedImageFile,
@@ -65,7 +66,7 @@ describe("readPastedImageFile", () => {
       expect(image?.mediaType).toBe("image/png");
       expect(Buffer.from(image?.base64 ?? "", "base64").subarray(0, 8)).toEqual(PNG_HEADER);
     } finally {
-      rmSync(dir, { recursive: true, force: true });
+      removeScratch(dir);
     }
   });
 
@@ -77,7 +78,7 @@ describe("readPastedImageFile", () => {
       writeFileSync(empty, "");
       expect(readPastedImageFile(empty)).toBeNull();
     } finally {
-      rmSync(dir, { recursive: true, force: true });
+      removeScratch(dir);
     }
   });
 });

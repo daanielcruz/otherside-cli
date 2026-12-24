@@ -1,6 +1,4 @@
-import { ultracodeKeywordSpans } from "@/engine/queue/runtime/ultracode-directive.ts";
 import { queueStore } from "@/store/queue-store/index.ts";
-import { runningRef } from "@/store/turn-run/index.ts";
 import type { CaretPosition } from "@/terminal-runtime/string-view/component.js";
 import { stringWidth } from "@/terminal-runtime/text/cell-width.js";
 import { readStringViewBrokerState } from "@/ui/chrome/status/string-view-state.ts";
@@ -18,7 +16,7 @@ import {
 } from "@/ui/input/prompt-chrome.ts";
 import type { PromptHistoryRun } from "@/ui/input/prompt-history-run.ts";
 import { promptDisplayRows } from "@/ui/input/prompt-text.js";
-import { QUEUED_EDIT_HINT, type QueuedEditHint } from "@/ui/input/queued-edit-hint.ts";
+import { QUEUED_EDIT_HINT } from "@/ui/input/queued-edit-hint.ts";
 import type { VoiceHold } from "@/ui/input/voice-hold.ts";
 import { Color, Glyph } from "@/ui/theme/theme.ts";
 
@@ -29,39 +27,22 @@ export interface PromptFrameInput {
   bashMode: boolean;
   caretLit: boolean;
   searchOpen: boolean;
-  queuedEditHint: QueuedEditHint;
-  queuedEditHintShown: boolean;
   history: PromptHistoryRun;
   voice: VoiceHold;
   /** The modal selection to paint, or null when nothing is selected. */
   selection?: { start: number; end: number } | null;
-  /** Whether writing the keyword opts the turn in, so the draft can say so. */
-  keywordTrigger?: boolean;
-  /** Whether the reader turned this draft's keyword off. */
-  keywordDismissed?: boolean;
 }
 
 export interface PromptFrame {
   rows: string[];
   caret: CaretPosition | null;
-  queuedEditHintShown: boolean;
 }
 
 export function promptFrame(input: PromptFrameInput): PromptFrame {
   const addressee = openAgentAddressee();
   const empty = !input.bashMode && input.text.length === 0;
   const showPlaceholder = empty && addressee !== null;
-  const showQueuedEditHint =
-    empty &&
-    !showPlaceholder &&
-    runningRef.current &&
-    queueStore.getState().messages.length > 0 &&
-    input.queuedEditHint.allowed;
-  let queuedEditHintShown = input.queuedEditHintShown;
-  if (showQueuedEditHint && !queuedEditHintShown) {
-    queuedEditHintShown = true;
-    input.queuedEditHint.markShown();
-  }
+  const showQueuedEditHint = empty && !showPlaceholder && queueStore.getState().messages.length > 0;
 
   const preview = input.voice.preview();
   const displayText = preview?.text ?? input.text;
@@ -105,7 +86,6 @@ export function promptFrame(input: PromptFrameInput): PromptFrame {
       renderPromptStroke(input.width, ruleColor),
     ],
     caret,
-    queuedEditHintShown,
   };
 }
 
@@ -127,29 +107,5 @@ function styledRangesFor(
   if (selection !== null && selection.end > selection.start) {
     return [{ start: selection.start, end: selection.end, styles: { inverse: true } }];
   }
-  // Nothing is being dictated or selected, so the draft can say which words in
-  // it will change what the turn does.
-  return keywordRanges(displayText, input.keywordTrigger === true, input.keywordDismissed === true);
-}
-
-/**
- * The keyword lit wherever it opts the turn into orchestration — read by the
- * same function the turn uses, so what is lit and what opts in cannot disagree.
- */
-function keywordRanges(
-  text: string,
-  triggerEnabled: boolean,
-  dismissed: boolean,
-): PromptStyledRange[] {
-  if (!triggerEnabled) return [];
-  // A dismissed keyword is struck rather than unpainted: the reader turned it
-  // off and should see that it is off, not that it was never there.
-  const styles = dismissed
-    ? { color: Color.muted, strikethrough: true }
-    : { color: Color.primary, bold: true };
-  return ultracodeKeywordSpans(text).map((span) => ({
-    start: span.start,
-    end: span.end,
-    styles,
-  }));
+  return [];
 }

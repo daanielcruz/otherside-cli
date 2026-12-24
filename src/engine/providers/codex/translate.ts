@@ -1,18 +1,27 @@
+import { producedAccount } from "@/engine/accounts/session-sign-in.ts";
 import { prepareRequestImage } from "@/engine/contract/defaults/prepare-request-images.ts";
-import {
-  accountFingerprint,
-  sameAccountFingerprint,
-} from "@/engine/providers/_shared/account-identity.ts";
+import { sameAccountFingerprint } from "@/engine/providers/_shared/account-identity.ts";
 import { thinkingProvenance } from "@/engine/providers/_shared/thinking-provenance.ts";
 import { buildCodexEnvelope } from "@/engine/providers/codex/envelope.ts";
-import { MODELS } from "@/engine/providers/codex/models.ts";
+import {
+  type CodexBodyShape,
+  codexBodyShape,
+  codexLaneFor,
+} from "@/engine/providers/codex/lane.ts";
+import { deriveCodexId } from "@/engine/providers/codex/metadata.ts";
+import { codexAccessProgram, codexModel, MODELS } from "@/engine/providers/codex/models.ts";
 import { isEncryptedReasoningRejected } from "@/engine/providers/codex/transport/state.ts";
 import CODEX_PREAMBLE from "@/harness/providers/codex/preamble.md" with { type: "text" };
 import type { ImageMediaType } from "@/kernel/std/types/image.ts";
-import type { ContentBlock, Message } from "@/kernel/std/types/message.ts";
-import { toolResultText } from "@/kernel/std/types/message.ts";
+import {
+  type AssistantPhase,
+  type ContentBlock,
+  type Message,
+  toolResultText,
+} from "@/kernel/std/types/message.ts";
 import type { ProviderModelRoute } from "@/kernel/std/types/provider-ids.ts";
 import type { RequestContext } from "@/kernel/std/types/request.ts";
+import { isRecord } from "@/kernel/std/value-guards.ts";
 
 interface CodexInputItem {
   type: string;
@@ -22,7 +31,7 @@ interface CodexInputItem {
 interface CodexFunctionTool {
   type: "function";
   name: string;
-  description?: string;
+  description: string;
   strict: boolean;
   parameters: unknown;
 }
@@ -62,23 +71,22 @@ function codexCallId(id: string): string {
   return `${id.slice(0, CODEX_CALL_ID_MAX - suffix.length - 1)}_${suffix}`;
 }
 
-function toolsToCodex(tools: unknown[], useResponsesLite = false): CodexTool[] {
+function toolsToCodex(tools: unknown[], hostedWebSearch: boolean): CodexTool[] {
   const out: CodexTool[] = [];
   for (const t of tools) {
     if (!t || typeof t !== "object") continue;
     const decl = t as HarnessToolDecl;
     if (typeof decl.name !== "string" || decl.name.length === 0) continue;
-    if (decl.name === WEB_SEARCH_TOOL_NAME && !useResponsesLite) continue;
-    const def: CodexFunctionTool = {
+    if (decl.name === WEB_SEARCH_TOOL_NAME && hostedWebSearch) continue;
+    out.push({
       type: "function",
       name: decl.name,
+      description: decl.description ?? "",
       strict: false,
-      parameters: decl.input_schema ?? EMPTY_SCHEMA,
-    };
-    if (typeof decl.description === "string") def.description = decl.description;
-    out.push(def);
+      parameters: wireParameters(decl.input_schema),
+    });
   }
-  if (!useResponsesLite) {
+  if (hostedWebSearch) {
     out.push({
       type: "web_search",
       external_web_access: true,
@@ -88,9 +96,16 @@ function toolsToCodex(tools: unknown[], useResponsesLite = false): CodexTool[] {
   return out;
 }
 
+/** A tool's parameter schema as the wire carries it: without the `$schema` dialect marker. */
+function wireParameters(schema: unknown): unknown {
+  if (!isRecord(schema)) return schema ?? EMPTY_SCHEMA;
+  const { $schema: _dialect, ...parameters } = schema;
+  return parameters;
+}
+
 function extractInstructions(messages: Message[]): string | null {
   for (const m of messages) {
-    if (m.role !== "system") continue;
+    if (m.role !== "system") break;
     const text = m.content
       .filter((b): b is Extract<ContentBlock, { type: "text" }> => b.type === "text")
       .map((b) => b.text)
@@ -100,18 +115,33 @@ function extractInstructions(messages: Message[]): string | null {
   return null;
 }
 
-function blockToText(blocks: ContentBlock[]): string {
-  return blocks
-    .filter((b): b is Extract<ContentBlock, { type: "text" }> => b.type === "text")
-    .map((b) => b.text)
-    .join("\n");
+function assistantTextRuns(
+  blocks: ContentBlock[],
+): Array<{ text: string; phase?: AssistantPhase }> {
+  const runs: Array<{ parts: string[]; phase?: AssistantPhase }> = [];
+  for (const b of blocks) {
+    if (b.type !== "text" || b.text.length === 0) continue;
+    const phase = b.phase;
+    const prev = runs[runs.length - 1];
+    if (prev && prev.phase === phase) {
+      prev.parts.push(b.text);
+    } else {
+      runs.push({ parts: [b.text], ...(phase !== undefined ? { phase } : {}) });
+    }
+  }
+  return runs
+    .map((r) => ({
+      text: r.parts.join("\n"),
+      ...(r.phase !== undefined ? { phase: r.phase } : {}),
+    }))
+    .filter((r) => r.text.length > 0);
 }
 
-function inputImage(source: { media_type: string; data: string }): CodexInputItem {
+function inputImage(source: { media_type: string; data: string }, lite: boolean): CodexInputItem {
   return {
     type: "input_image",
     image_url: `data:${source.media_type};base64,${source.data}`,
-    detail: "high",
+    ...(lite ? {} : { detail: "high" }),
   };
 }
 
@@ -120,15 +150,30 @@ function messagesToInput(
   route: ProviderModelRoute,
   currentAccount: string | undefined,
   suppressEncryptedReasoning: boolean,
-  useResponsesLite = false,
+  shape: CodexBodyShape,
 ): CodexInputItem[] {
+  const { responsesLite: useResponsesLite, hostedWebSearch } = shape;
   const out: CodexInputItem[] = [];
   // Hosted web_search calls are replayed by the server, so their local echoes
-  // must be dropped; Lite runs WebSearch as a client function, and dropping the
+  // must be dropped; a client WebSearch function keeps them, and dropping the
   // results would re-trigger the search on every turn.
-  const webSearchCallIds = useResponsesLite ? new Set<string>() : collectWebSearchCallIds(messages);
+  const webSearchCallIds = hostedWebSearch ? collectWebSearchCallIds(messages) : new Set<string>();
+  const instructionMessage = messages.find(
+    (message) =>
+      message.role === "system" &&
+      message.content.some((block) => block.type === "text" && block.text.length > 0),
+  );
   for (const m of messages) {
-    if (m.role === "system") continue;
+    if (m.role === "system") {
+      if (m === instructionMessage && extractInstructions(messages) !== null) continue;
+      const content = m.content.flatMap((block) =>
+        block.type === "text" && block.text.length > 0
+          ? [{ type: "input_text", text: block.text }]
+          : [],
+      );
+      if (content.length > 0) out.push({ type: "message", role: "developer", content });
+      continue;
+    }
     if (m.role === "user") {
       const parts: CodexInputItem[] = [];
       const toolResults = m.content.filter(
@@ -136,13 +181,13 @@ function messagesToInput(
       );
       for (const r of toolResults) {
         if (webSearchCallIds.has(r.tool_use_id)) continue;
-        out.push(toolResultToCodex(r, route));
+        out.push(toolResultToCodex(r, route, useResponsesLite));
       }
       for (const b of m.content) {
         if (b.type === "text" && b.text.length > 0) {
           parts.push({ type: "input_text", text: b.text });
         } else if (b.type === "image") {
-          parts.push(inputImage(b.source));
+          parts.push(inputImage(b.source, useResponsesLite));
         }
       }
       if (parts.length > 0) {
@@ -151,9 +196,11 @@ function messagesToInput(
       continue;
     }
     if (m.role === "assistant") {
-      const text = blockToText(m.content);
       const toolUses = m.content.filter(
         (b): b is Extract<ContentBlock, { type: "tool_use" }> => b.type === "tool_use",
+      );
+      const emittedToolUses = toolUses.filter(
+        (tu) => tu.name !== WEB_SEARCH_TOOL_NAME || !hostedWebSearch,
       );
       // Encrypted reasoning is bound to the credential that produced it;
       // replaying it under another account is rejected by the endpoint.
@@ -163,30 +210,32 @@ function messagesToInput(
         if (b.type !== "thinking") return false;
         if (typeof b.signature !== "string" || b.signature.length === 0) return false;
         const produced = thinkingProvenance(b, m);
-        const producedByCodex =
-          produced.producedBy === "codex" ||
-          (!!produced.producedModel && MODELS.some((model) => model.id === produced.producedModel));
-        return producedByCodex && sameAccountFingerprint(produced.producedAccount, currentAccount);
+        const sameRoute =
+          route.provider === "codex"
+            ? produced.producedBy === "codex" ||
+              (!!produced.producedModel &&
+                MODELS.some((model) => model.id === produced.producedModel))
+            : produced.producedBy === route.provider && produced.producedModel === route.model;
+        return sameRoute && sameAccountFingerprint(produced.producedAccount, currentAccount);
       });
       if (reasoning?.signature && !suppressEncryptedReasoning) {
         const summary =
           reasoning.text.length > 0 ? [{ type: "summary_text", text: reasoning.text }] : [];
         out.push({ type: "reasoning", summary, encrypted_content: reasoning.signature });
       }
-      if (text.length > 0) {
+      for (const run of assistantTextRuns(m.content)) {
         out.push({
           type: "message",
           role: "assistant",
-          content: [{ type: "output_text", text }],
+          content: [{ type: "output_text", text: run.text }],
+          ...(run.phase !== undefined ? { phase: run.phase } : {}),
         });
       }
-      for (const tu of toolUses) {
-        if (tu.name === WEB_SEARCH_TOOL_NAME && !useResponsesLite) {
-          continue;
-        }
+      for (const tu of emittedToolUses) {
         out.push({
           type: "function_call",
           call_id: codexCallId(tu.id),
+          ...(useResponsesLite ? { namespace: "functions" } : {}),
           name: tu.name,
           arguments: typeof tu.input === "string" ? tu.input : JSON.stringify(tu.input ?? {}),
           status: "completed",
@@ -200,7 +249,7 @@ function messagesToInput(
       );
       for (const r of toolResults) {
         if (webSearchCallIds.has(r.tool_use_id)) continue;
-        out.push(toolResultToCodex(r, route));
+        out.push(toolResultToCodex(r, route, useResponsesLite));
       }
     }
   }
@@ -249,12 +298,14 @@ const EMBEDDED_IMAGE_URL = /^data:(image\/(?:png|jpeg|gif|webp));base64,(.*)$/s;
 function prepareEmbeddedInputImages(
   items: CodexInputItem[],
   route: ProviderModelRoute,
+  useResponsesLite: boolean,
 ): CodexInputItem[] {
   return items.map((item) => {
     if (item.type !== "input_image") return item;
     const imageUrl = typeof item.image_url === "string" ? item.image_url : "";
     const match = EMBEDDED_IMAGE_URL.exec(imageUrl);
-    if (!match) return { ...item, detail: "high" };
+    const { detail: _detail, ...image } = item;
+    if (!match) return useResponsesLite ? image : { ...image, detail: "high" };
     const mediaType = match[1] as ImageMediaType;
     const data = match[2] ?? "";
     const prepared = prepareRequestImage(
@@ -265,9 +316,9 @@ function prepareEmbeddedInputImages(
       route,
     );
     return {
-      ...item,
+      ...image,
       image_url: `data:${prepared.source.media_type};base64,${prepared.source.data}`,
-      detail: "high",
+      ...(useResponsesLite ? {} : { detail: "high" }),
     };
   });
 }
@@ -275,6 +326,7 @@ function prepareEmbeddedInputImages(
 function toolResultToCodex(
   r: Extract<ContentBlock, { type: "tool_result" }>,
   route: ProviderModelRoute,
+  useResponsesLite: boolean,
 ): CodexInputItem {
   // Binary blocks must ride as content items — flattening to text would strip
   // their bytes into a placeholder before they reach the wire.
@@ -284,7 +336,7 @@ function toolResultToCodex(
       if (b.type === "text" && b.text.length > 0) {
         items.push({ type: "input_text", text: b.text });
       } else if (b.type === "image") {
-        items.push(inputImage(b.source));
+        items.push(inputImage(b.source, useResponsesLite));
       } else if (b.type === "pdf") {
         items.push({
           type: "input_file",
@@ -300,7 +352,7 @@ function toolResultToCodex(
   try {
     const parsed = JSON.parse(text);
     if (isCodexOutputContentArray(parsed)) {
-      outputValue = prepareEmbeddedInputImages(parsed as CodexInputItem[], route);
+      outputValue = prepareEmbeddedInputImages(parsed as CodexInputItem[], route, useResponsesLite);
     }
   } catch {}
   return { type: "function_call_output", call_id: codexCallId(r.tool_use_id), output: outputValue };
@@ -339,6 +391,23 @@ function promptCacheKeyForCtx(ctx: RequestContext): string {
   return ctx.sessionId;
 }
 
+export function statelessResponsesFields(
+  ctx: RequestContext,
+  messages: Message[],
+  tools: unknown[],
+) {
+  const instructions = extractInstructions(messages);
+  return {
+    prompt_cache_key: promptCacheKeyForCtx(ctx),
+    input: messagesToInput(messages, ctx, producedAccount(ctx, ctx.provider), false, {
+      responsesLite: false,
+      hostedWebSearch: false,
+    }),
+    ...(instructions ? { instructions } : {}),
+    ...(tools.length ? { tools: toolsToCodex(tools, false) } : {}),
+  };
+}
+
 export interface CodexBodyExtras {
   serviceTier?: string | undefined;
 }
@@ -349,23 +418,24 @@ export function translateRequestCodex(
   tools: unknown[],
   extras: CodexBodyExtras = {},
 ): unknown {
-  const modelEntry = MODELS.find((m) => m.id === ctx.model);
-  const modelAugment = modelEntry?.augment;
-  const useResponsesLite = modelAugment?.useResponsesLite ?? false;
+  const modelAugment = codexModel(ctx.model)?.augment;
+  const lane = codexLaneFor(ctx);
+  const shape = codexBodyShape(lane, modelAugment?.useResponsesLite ?? false);
+  const useResponsesLite = shape.responsesLite;
 
   const callerInstructions = extractInstructions(messages);
   const instructions =
     ctx.provider === "codex" && callerInstructions
       ? `${CODEX_PREAMBLE}\n\n${callerInstructions}`
       : callerInstructions;
-  const codexTools = toolsToCodex(tools, useResponsesLite);
+  const codexTools = toolsToCodex(tools, shape.hostedWebSearch);
 
   let input = messagesToInput(
     messages,
     { provider: ctx.provider, model: ctx.model },
-    accountFingerprint(ctx.provider),
+    producedAccount(ctx, ctx.provider),
     isEncryptedReasoningRejected(ctx.sessionId),
-    useResponsesLite,
+    shape,
   );
 
   if (useResponsesLite) {
@@ -373,7 +443,9 @@ export function translateRequestCodex(
       {
         type: "additional_tools",
         role: "developer",
-        tools: codexTools,
+        tools: codexTools.length
+          ? [{ type: "namespace", name: "functions", description: "", tools: codexTools }]
+          : [],
       },
     ];
     if (instructions && instructions.length > 0) {
@@ -388,7 +460,13 @@ export function translateRequestCodex(
         ],
       });
     }
-    input = [...prefix, ...input];
+    input = [...prefix, ...input].map((item, index) => {
+      if (item.type !== "message" && item.type !== "additional_tools") return item;
+      const digest = deriveCodexId(`${ctx.sessionId}:${index}`, JSON.stringify(item));
+      const tag = item.type === "message" ? "msg" : "at";
+      const { type, ...fields } = item;
+      return { type, id: `${tag}_${digest}`, ...fields };
+    });
   }
 
   return buildCodexEnvelope({
@@ -402,5 +480,7 @@ export function translateRequestCodex(
     useResponsesLite,
     serviceTiers: modelAugment?.serviceTiers,
     defaultVerbosity: modelAugment?.defaultVerbosity,
+    // Access programs are a ChatGPT-sign-in field; a Platform key request carries none.
+    accessProgram: lane === "oauth" ? codexAccessProgram(ctx.model) : undefined,
   });
 }

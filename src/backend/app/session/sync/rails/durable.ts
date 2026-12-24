@@ -5,16 +5,19 @@ import {
   sendEncryptedEvent,
   sendEncryptedEventBatch,
 } from "@/backend/shared/session-crypto.ts";
-import { listBackgroundTasks } from "@/kernel/channels/background-tasks.ts";
+import { toolLabelFor } from "@/kernel/channels/tool-label.ts";
+import { readMcpCallIdentity } from "@/kernel/mcp/protocol/tool-label.ts";
 import { getDisplayPath } from "@/kernel/std/fs/paths.ts";
+import { shownToolResult } from "@/kernel/std/readable-result.ts";
 import type { ToolResultMeta } from "@/kernel/std/types/message.ts";
-import type { Session } from "@/kernel/std/types/session.ts";
+import type { Session, SessionRecord } from "@/kernel/std/types/session.ts";
 import { anchorUuid, commitSyncedThrough, type SyncCursor } from "../cursor.ts";
 
 export {
   applyIncomingEvent,
   applyIncomingRow,
   type CancelQueuedMessageHandler,
+  type IncomingMessageHandler,
   type IncomingRowDeps,
   type IncomingSyncState,
   isCounterAcceptable,
@@ -22,12 +25,6 @@ export {
   type QueuedMessageHandler,
   syncIncomingEvents,
 } from "./incoming.ts";
-
-function toResultBase(result: unknown): Record<string, unknown> {
-  if (typeof result === "string") return { content: result };
-  if (typeof result === "object" && result !== null) return result as Record<string, unknown>;
-  return {};
-}
 
 function richResultForSync(result: unknown, meta: ToolResultMeta): Record<string, unknown> {
   const { kind: _kind, ...rest } = meta;
@@ -94,18 +91,56 @@ export function wireToolCallSummary(toolName: string, args: unknown): string {
   }
 }
 
+// `display_name` is the title the transcript gives the call, so the companion
+// shows the same words; an empty title (a call the transcript hides) is left out.
+export function wireToolCallPayload(record: SessionRecord): Record<string, unknown> {
+  const toolName = record.tool_name ?? "";
+  const mcpIdentity = "mcpIdentity" in record ? readMcpCallIdentity(record.mcpIdentity) : null;
+  const displayName = toolLabelFor({
+    name: toolName,
+    args: record.args,
+    ...(mcpIdentity ? { mcpIdentity } : {}),
+  });
+  return {
+    name: toolName,
+    ...(displayName ? { display_name: displayName } : {}),
+    args: record.args,
+    call_id: record.call_id,
+    state: "running",
+    summary: wireToolCallSummary(toolName, record.args),
+  };
+}
+
+function lastAssistantMessageIndex(records: readonly SessionRecord[]): number {
+  for (let i = records.length - 1; i >= 0; i--) {
+    const rec = records[i];
+    if (!rec) continue;
+    if ("isSidechain" in rec && rec.isSidechain === true) continue;
+    if (rec.type === "assistant_message") return i;
+  }
+  return -1;
+}
+
 function encodeOutgoingRecord(
   session: Session,
   idx: number,
+  lastAssistantIdx: number,
 ): { wireType: string; plaintext: string } | null {
   const r = session.records[idx];
   if (!r) return null;
   // Sidechain (subagent/fork) records stay out of the remote stream — the app
-  // tracks agent work through the Agent tool card and tasks_update channel.
+  // tracks agent work through the Agent tool card.
   if ("isSidechain" in r && r.isSidechain === true) return null;
 
   if (r.type === "user_message") {
-    if (r.isRemote) return null;
+    if (r.modelOnly) return null;
+    if (r.isRemote) {
+      if (!r.queueId) return null;
+      return {
+        wireType: "queued_input_drained",
+        plaintext: JSON.stringify({ text: r.content, queueId: r.queueId }),
+      };
+    }
     return {
       wireType: r.type,
       plaintext: JSON.stringify({
@@ -122,40 +157,11 @@ function encodeOutgoingRecord(
     };
   }
   if (r.type === "tool_call") {
-    const toolName = r.tool_name ?? "";
-    return {
-      wireType: r.type,
-      plaintext: JSON.stringify({
-        name: toolName,
-        args: r.args,
-        call_id: r.call_id,
-        state: "running",
-        summary: wireToolCallSummary(toolName, r.args),
-      }),
-    };
+    return { wireType: r.type, plaintext: JSON.stringify(wireToolCallPayload(r)) };
   }
   if (r.type === "tool_result") {
-    let toolName = "";
-    for (let i = idx; i >= 0; i--) {
-      const prev = session.records[i];
-      if (prev && prev.type === "tool_call" && prev.call_id === r.call_id) {
-        toolName = prev.tool_name ?? "";
-        break;
-      }
-    }
-    const isTask = ["TaskCreate", "TaskList", "TaskUpdate", "TaskGet"].includes(toolName);
-    let resultPayload = r.meta ? richResultForSync(r.result, r.meta as ToolResultMeta) : r.result;
-    if (isTask) {
-      const list = listBackgroundTasks();
-      const items = list.map((t) => ({
-        id: t.id,
-        subject: t.subject,
-        status: t.status,
-        owner: t.owner ?? null,
-        blockedBy: t.blockedBy,
-      }));
-      resultPayload = { ...toResultBase(r.result), tasks: items };
-    }
+    const shown = shownToolResult(r);
+    const resultPayload = r.meta ? richResultForSync(shown, r.meta as ToolResultMeta) : shown;
     return {
       wireType: r.type,
       plaintext: JSON.stringify({
@@ -166,9 +172,24 @@ function encodeOutgoingRecord(
     };
   }
   if (r.type === "injection_queued" && r.source === "user") {
+    // Skip historical queue entries from turns that already received an assistant reply.
+    if (idx < lastAssistantIdx) return null;
+    // The app already persisted its own queued input.
+    if (r.remotePayload) return null;
     return {
       wireType: "queued_input",
-      plaintext: JSON.stringify({ text: r.text, source: r.source }),
+      plaintext: JSON.stringify({
+        text: r.text,
+        source: r.source,
+        ...(r.queueId ? { queueId: r.queueId } : {}),
+      }),
+    };
+  }
+  if (r.type === "injection_dequeued") {
+    if (idx < lastAssistantIdx) return null;
+    return {
+      wireType: "queued_input_cancelled",
+      plaintext: JSON.stringify({ text: r.text, ...(r.queueId ? { queueId: r.queueId } : {}) }),
     };
   }
   return null;
@@ -183,6 +204,7 @@ export interface OutgoingSyncResult {
   cursor: SyncCursor;
   authStatus: 401 | 403 | null;
   retryable?: boolean;
+  retryAfterMs?: number;
   // Server refused the insert for a non-duplicate reason (e.g. the sessions
   // row is gone or owned by another account). The cursor must not advance.
   rejected?: string;
@@ -191,6 +213,9 @@ export interface OutgoingSyncResult {
 export async function syncOutgoingEvents(deps: {
   device: Device;
   session: Session;
+  sessionId?: string;
+  isLive?: () => boolean;
+  signal?: AbortSignal;
   userId: string;
   accessToken: string;
   sessionKey: Uint8Array;
@@ -199,16 +224,20 @@ export async function syncOutgoingEvents(deps: {
   cursor: SyncCursor;
 }): Promise<OutgoingSyncResult> {
   const { device, session, userId, accessToken, sessionKey, ratchet, fromIndex } = deps;
+  const sessionId = deps.sessionId ?? session.id;
+  const isLive = (): boolean => session.id === sessionId && (deps.isLive ? deps.isLive() : true);
   let cursor = deps.cursor;
 
   const sendSerial = async (
     items: Array<{ index: number; wireType: string; plaintext: string; counter: number }>,
   ): Promise<OutgoingSyncResult | null> => {
     for (const item of items) {
+      if (!isLive()) return { idx: item.index, cursor, authStatus: null };
       try {
         const result = await sendEncryptedEvent({
           device,
           session,
+          sessionId,
           userId,
           accessToken,
           sessionKey,
@@ -216,7 +245,9 @@ export async function syncOutgoingEvents(deps: {
           eventType: item.wireType,
           plaintext: item.plaintext,
           counter: item.counter,
+          ...(deps.signal ? { signal: deps.signal } : {}),
         });
+        if (!isLive()) return { idx: item.index, cursor, authStatus: null };
         if (result.kind === "auth") {
           return { idx: item.index, cursor, authStatus: result.status };
         }
@@ -224,21 +255,29 @@ export async function syncOutgoingEvents(deps: {
           return { idx: item.index, cursor, authStatus: null, rejected: result.detail };
         }
         if (result.kind === "retryable") {
-          return { idx: item.index, cursor, authStatus: null, retryable: true };
+          return {
+            idx: item.index,
+            cursor,
+            authStatus: null,
+            retryable: true,
+            ...(result.retryAfterMs !== undefined ? { retryAfterMs: result.retryAfterMs } : {}),
+          };
         }
       } catch {
         return { idx: item.index, cursor, authStatus: null, retryable: true };
       }
       // Persist per delivered event on this path: a crash mid-way must not
       // rewind the cursor behind rows the server already accepted.
-      cursor = commitSyncedThrough(session, item.index + 1, cursor);
+      cursor = commitSyncedThrough(session, item.index + 1, cursor, sessionId);
     }
     return null;
   };
 
   let idx = fromIndex;
   while (idx < session.records.length) {
-    const first = encodeOutgoingRecord(session, idx);
+    if (!isLive()) return { idx, cursor, authStatus: null };
+    const lastAssistantIdx = lastAssistantMessageIndex(session.records);
+    const first = encodeOutgoingRecord(session, idx, lastAssistantIdx);
     if (!first) {
       idx++;
       continue;
@@ -247,12 +286,12 @@ export async function syncOutgoingEvents(deps: {
     // so a serial retry that resumes mid-batch still finds its own counter.
     const encoded = [{ index: idx, ...first }];
     while (encoded.length < OUTBOX_BATCH_LIMIT && idx + encoded.length < session.records.length) {
-      const next = encodeOutgoingRecord(session, idx + encoded.length);
+      const next = encodeOutgoingRecord(session, idx + encoded.length, lastAssistantIdx);
       if (!next) break;
       encoded.push({ index: idx + encoded.length, ...next });
     }
     const counters = claimOutgoingCounters(
-      session.id,
+      sessionId,
       encoded.map((item) => anchorUuid(session.records[item.index])),
     );
     const items = encoded.map((item, i) => {
@@ -273,6 +312,7 @@ export async function syncOutgoingEvents(deps: {
       batchResult = await sendEncryptedEventBatch({
         device,
         session,
+        sessionId,
         userId,
         accessToken,
         sessionKey,
@@ -282,10 +322,12 @@ export async function syncOutgoingEvents(deps: {
           plaintext: item.plaintext,
           counter: item.counter,
         })),
+        ...(deps.signal ? { signal: deps.signal } : {}),
       });
     } catch {
       return { idx, cursor, authStatus: null, retryable: true };
     }
+    if (!isLive()) return { idx, cursor, authStatus: null };
     if (batchResult.kind === "auth") {
       return { idx, cursor, authStatus: batchResult.status };
     }
@@ -293,7 +335,15 @@ export async function syncOutgoingEvents(deps: {
       return { idx, cursor, authStatus: null, rejected: batchResult.detail };
     }
     if (batchResult.kind === "retryable") {
-      return { idx, cursor, authStatus: null, retryable: true };
+      return {
+        idx,
+        cursor,
+        authStatus: null,
+        retryable: true,
+        ...(batchResult.retryAfterMs !== undefined
+          ? { retryAfterMs: batchResult.retryAfterMs }
+          : {}),
+      };
     }
     if (batchResult.kind === "conflict") {
       // The batch insert is atomic, so a 409 means some row already exists
@@ -305,7 +355,7 @@ export async function syncOutgoingEvents(deps: {
       continue;
     }
     idx += items.length;
-    cursor = commitSyncedThrough(session, idx, cursor);
+    cursor = commitSyncedThrough(session, idx, cursor, sessionId);
   }
   return { idx, cursor, authStatus: null };
 }

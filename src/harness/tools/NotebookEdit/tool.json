@@ -1,6 +1,6 @@
 {
   "name": "NotebookEdit",
-  "description": "Edit a Jupyter `.ipynb` notebook cell. Three edit modes: `replace` (default) swaps the `source` of the cell identified by `cell_id` (code cells reset `execution_count` to null and `outputs` to []); `insert` adds a new cell after `cell_id` (or at the start of the notebook when `cell_id` is omitted) with the given `cell_type` (default `code`) and `new_source`; `delete` removes the cell identified by `cell_id`. The notebook is rewritten in place; /rewind captures the pre-edit snapshot.",
+  "description": "Edit a Jupyter `.ipynb` notebook cell. You must use the Read tool on the notebook in this conversation before editing it, and again if it changed on disk since — this tool fails otherwise. `cell_id` is the `id` shown in the Read output's `<cell id=\"...\">` tags. Three edit modes: `replace` (default) swaps the `source` of the cell identified by `cell_id` (code cells reset `execution_count` to null and `outputs` to []); `insert` adds a new cell after `cell_id` (or at the start of the notebook when `cell_id` is omitted) with the given `cell_type` (default `code`) and `new_source`; `delete` removes the cell identified by `cell_id`. The notebook is rewritten in place; /rewind captures the pre-edit snapshot.",
   "inputSchema": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
     "type": "object",
@@ -14,7 +14,7 @@
         "type": "string"
       },
       "new_source": {
-        "description": "New source content for the cell (required for replace and insert)",
+        "description": "New source content for the cell. Required in all modes; pass an empty string for `delete`.",
         "type": "string"
       },
       "cell_type": {
@@ -28,7 +28,7 @@
         "enum": ["replace", "insert", "delete"]
       }
     },
-    "required": ["notebook_path"],
+    "required": ["notebook_path", "new_source"],
     "additionalProperties": false
   }
 }

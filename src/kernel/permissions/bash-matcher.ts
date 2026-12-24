@@ -160,8 +160,12 @@ export function looksLikeXargsCarrier(tokens: string[]): { remainder: string[] }
   return { remainder };
 }
 
-// Whitespace split that keeps a quoted span as one token (quotes removed,
-// backslash escapes honored outside single quotes). An unterminated quote
+/** What a backslash escapes inside double quotes; before anything else the shell keeps it. */
+const DOUBLE_QUOTED_ESCAPES: ReadonlySet<string> = new Set(["$", "`", '"', "\\", "\n"]);
+
+// Whitespace split that keeps a quoted span as one token, with quotes and
+// backslashes removed exactly where the shell removes them: a path must be read
+// here as the command will open it. An unterminated quote
 // flushes the remainder as-is — callers only compare token equality, so a
 // malformed command simply fails to match `find` and falls back to a prompt.
 export function tokenizeRespectingQuotes(command: string): string[] {
@@ -178,9 +182,12 @@ export function tokenizeRespectingQuotes(command: string): string[] {
       continue;
     }
     if (ch === "\\" && i + 1 < command.length) {
-      current += command[i + 1];
-      started = true;
+      const escaped = command[i + 1] as string;
       i++;
+      // A backslash before a line break joins the two lines.
+      if (escaped === "\n") continue;
+      current += inDouble && !DOUBLE_QUOTED_ESCAPES.has(escaped) ? ch + escaped : escaped;
+      started = true;
       continue;
     }
     if (inDouble) {

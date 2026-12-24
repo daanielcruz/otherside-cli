@@ -1,8 +1,18 @@
-import { CATALOG, findFamilyMatch, type ModelEntry, parseModelId } from "@/engine/model/catalog.ts";
-import { providerUsabilityNow } from "@/engine/model/tier/usability.ts";
+import type { SessionSignInRef } from "@/engine/accounts/session-sign-in.ts";
+import { signInGuidance } from "@/engine/accounts/sign-in-guidance.ts";
+import {
+  CATALOG,
+  findModel,
+  type ModelEntry,
+  parseModelId,
+  providerOffersModel,
+} from "@/engine/model/catalog.ts";
+import { noteQuotaRefusal } from "@/engine/model/facts/launch-quota.ts";
+import { providerUsabilityNow } from "@/engine/model/facts/provider-usability.ts";
 import { formatResetTime } from "@/kernel/std/intl.ts";
-import type { OrchestrationMode } from "@/kernel/std/types/orchestration-mode.ts";
+import { capitalize } from "@/kernel/std/text/text.ts";
 import { isProviderId, type ProviderId } from "@/kernel/std/types/provider-ids.ts";
+import type { RequestContext } from "@/kernel/std/types/request.ts";
 
 export interface ModelPinResolution {
   provider: ProviderId;
@@ -11,44 +21,45 @@ export interface ModelPinResolution {
 
 export type ModelPinResult =
   | { ok: true; resolution: ModelPinResolution }
-  | { ok: false; error: string };
+  | { ok: false; error: string; resolution?: ModelPinResolution };
 
+/**
+ * The refusal for a launch on a provider out of quota, naming the routes the
+ * launching session may take instead; null when the provider can take it.
+ */
 export function exhaustedProviderLaunchError(
   provider: ProviderId,
   activeProvider: ProviderId | undefined,
   model: string,
-  orchestrationMode: OrchestrationMode = "disabled",
+  session?: SessionSignInRef & Pick<RequestContext, "multiProvider">,
 ): string | null {
-  const usability = providerUsabilityNow(provider, activeProvider, model);
+  const usability = providerUsabilityNow(provider, activeProvider, model, session);
   if (!usability.quotaBlocked) return null;
+  noteQuotaRefusal(provider, session);
   const routeHint =
-    orchestrationMode === "disabled"
-      ? " Choose another model from the current provider or retry after the reset."
-      : orchestrationMode === "default"
-        ? " Pin another provider/model or retry after the reset."
-        : " Use `tier` routing or retry after the reset.";
+    session?.multiProvider === true
+      ? " Pin another provider/model or retry after the reset."
+      : " Choose another model from the current provider or retry after the reset.";
   return `QuotaExhaustedError: provider "${provider}" has exhausted its quota/balance and cannot take this launch${quotaResetSuffix(usability.quotaResetsAtEpochMs)}.${routeHint} Details: ${usability.blockedReasons.join("; ")}.`;
 }
 
 function catalogMatch(pin: string, provider: ProviderId): ModelEntry | undefined {
-  const catalog = CATALOG().filter((m) => m.provider === provider);
-  const exact = catalog.find((m) => m.id === pin);
-  if (exact) return exact;
+  const match = findModel({ provider, model: pin });
+  if (match) return match;
   const base = parseModelId(pin).base;
-  const baseMatch = catalog.find((m) => m.id === base);
-  if (baseMatch) return baseMatch;
   // A versioned shorthand resolves only when it names exactly one catalog model.
-  const suffixMatches = catalog.filter((m) => m.id.endsWith(`-${base}`));
-  if (suffixMatches.length === 1) return suffixMatches[0];
-  // Bare family name with no version (e.g. "sonnet") — same one-match rule,
-  // shared with the catalog's own findModel().
-  return findFamilyMatch(catalog, base);
+  const suffixMatches = CATALOG().filter(
+    (model) => model.provider === provider && model.id.endsWith(`-${base}`),
+  );
+  return suffixMatches.length === 1 ? suffixMatches[0] : undefined;
 }
 
 function providersCarrying(pin: string): ProviderId[] {
   const base = parseModelId(pin).base;
   const catalog = CATALOG();
-  const carriers = catalog.filter((m) => m.id === pin || m.id === base).map((m) => m.provider);
+  const carriers = catalog
+    .filter((m) => [pin, base].some((id) => m.id === id || m.aliases?.includes(id)))
+    .map((m) => m.provider);
   return [...new Set(carriers)];
 }
 
@@ -68,12 +79,15 @@ function providerModelIds(provider: ProviderId): string[] {
  * own session provider grants no exemption: an exhausted provider refuses the
  * launch before it starts, with the exhaustion (and reset time when known)
  * named in the error returned to the calling model.
+ *
+ * `session` is the request the pin is made from: what the pinned provider offers
+ * and whether its quota refuses are judged by that session's own sign-in.
  */
 export function resolveModelPin(
   rawProvider: string,
   pin: string,
   activeProvider?: ProviderId,
-  orchestrationMode: OrchestrationMode = "feudalism",
+  session?: RequestContext,
 ): ModelPinResult {
   if (!isProviderId(rawProvider)) {
     return {
@@ -84,42 +98,43 @@ export function resolveModelPin(
   const provider = rawProvider;
   const entry = catalogMatch(pin, provider);
   if (!entry) {
-    let hint = "";
-    if (orchestrationMode !== "feudalism") {
-      const carriers = providersCarrying(pin);
-      hint =
-        carriers.length > 0
-          ? ` It exists on provider(s): ${carriers.join(", ")}.`
-          : ` Models on "${provider}": ${providerModelIds(provider).join(", ")}.`;
-    }
+    const carriers = providersCarrying(pin);
+    const hint =
+      carriers.length > 0
+        ? ` It exists on provider(s): ${carriers.join(", ")}.`
+        : ` Models on "${provider}": ${providerModelIds(provider).join(", ")}.`;
     return {
       ok: false,
       error: `InputValidationError: model "${pin}" is not available on provider "${provider}".${hint}`,
     };
   }
-  const usability = providerUsabilityNow(provider, activeProvider, entry.id);
+  if (!providerOffersModel(provider, entry.id, session ?? null)) {
+    return {
+      ok: false,
+      error: `InputValidationError: model "${pin}" is not available on provider "${provider}": the sign-in in use does not offer it.`,
+    };
+  }
+  const resolution = { provider, model: entry.id };
+  const usability = providerUsabilityNow(provider, activeProvider, entry.id, session);
   if (!usability.usable) {
     if (!usability.credentialsConfigured) {
       return {
         ok: false,
-        error: `InputValidationError: provider "${provider}" has no configured credentials. Run \`otherside login --provider ${provider}\` or set its API-key env var.`,
+        error: `InputValidationError: provider "${provider}" has no configured credentials. ${capitalize(signInGuidance(provider))} or set its API-key env var.`,
+        resolution,
       };
     }
-    const quotaError = exhaustedProviderLaunchError(
-      provider,
-      activeProvider,
-      entry.id,
-      orchestrationMode,
-    );
+    const quotaError = exhaustedProviderLaunchError(provider, activeProvider, entry.id, session);
     if (quotaError !== null) {
-      return { ok: false, error: quotaError };
+      return { ok: false, error: quotaError, resolution };
     }
     return {
       ok: false,
       error: `InputValidationError: provider "${provider}" has credentials but is temporarily unavailable: ${usability.blockedReasons.join("; ")}.`,
+      resolution,
     };
   }
-  return { ok: true, resolution: { provider, model: entry.id } };
+  return { ok: true, resolution };
 }
 
 function quotaResetSuffix(resetsAtEpochMs: number | null): string {

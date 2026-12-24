@@ -1,10 +1,9 @@
+import { agentMessageEntry } from "@/engine/agents/agent-message.ts";
+import { inboxMessageNotification } from "@/engine/agents/inbox.ts";
+import { wrapNotificationForModel } from "@/engine/background/tasks/notification.ts";
 import {
-  prefixNotificationForModel,
-  wrapNotificationForModel,
-} from "@/engine/background/tasks/notification.ts";
-import {
+  type DrainedNotification,
   type DrainResult,
-  type EmitBoundary,
   type EmitItem,
   ProjectionError,
   type ScheduledFire,
@@ -69,19 +68,15 @@ function projectToolResultInterrupt(
   return { llm, transcript };
 }
 
-function projectTaskNotification(
-  item: EmitItem & { payload: { kind: "task_notification_xml" } },
-  boundary: EmitBoundary,
-): {
+function projectTaskNotification(item: EmitItem & { payload: { kind: "task_notification_xml" } }): {
   llm: ContentBlock[];
   transcript: TranscriptEntry[];
 } {
-  // Fresh-turn delivery rides a plain prefixed user message; a notification
-  // folded into a running turn carries the reminder envelope so it reads as
-  // out-of-band next to tool results.
-  const wrap = boundary === "turn_start" ? prefixNotificationForModel : wrapNotificationForModel;
+  // A notification reaches the model inside the reminder envelope, whether it
+  // opens a turn or is folded into a running one, so it never reads as words
+  // the user typed.
   const llm: ContentBlock[] = wantsLlm(item)
-    ? [{ type: "text", text: wrap(item.payload.text) }]
+    ? [{ type: "text", text: wrapNotificationForModel(item.payload.text) }]
     : [];
   const summary = item.payload.summary ?? item.payload.text;
   const transcript: TranscriptEntry[] = wantsTranscript(item)
@@ -95,6 +90,52 @@ function projectTaskNotification(
       ]
     : [];
   return { llm, transcript };
+}
+
+type AgentMessageItem = EmitItem & { payload: { kind: "agent_message" } };
+
+// The model reads a delivered message as the notification it always has; the screen
+// gets a row of its own that names who wrote it.
+function projectAgentMessage(item: AgentMessageItem): {
+  llm: ContentBlock[];
+  transcript: TranscriptEntry[];
+} {
+  const notification = agentMessageNotification(item);
+  const { llm } = projectTaskNotification({
+    ...item,
+    payload: { kind: "task_notification_xml", text: notification.text },
+  });
+  const transcript: TranscriptEntry[] = wantsTranscript(item)
+    ? [agentMessageEntry(transcriptIdFor(item), notification.agentMessage)]
+    : [];
+  return { llm, transcript };
+}
+
+function agentMessageNotification(
+  item: AgentMessageItem,
+): DrainedNotification & { agentMessage: NonNullable<DrainedNotification["agentMessage"]> } {
+  const { message, addressing } = item.payload;
+  return {
+    text: inboxMessageNotification(message),
+    agentMessage: { addressing, body: message.message },
+  };
+}
+
+/** What a drain persists for an item the model read as a notification, or null for any other. */
+function drainedNotification(item: EmitItem): DrainedNotification | null {
+  const receipt = item.notificationId === undefined ? {} : { notificationId: item.notificationId };
+  if (item.payload.kind === "task_notification_xml") {
+    const { text, agentRun } = item.payload;
+    return {
+      text,
+      ...receipt,
+      ...(agentRun ? { agentRun } : {}),
+    };
+  }
+  if (item.payload.kind === "agent_message") {
+    return { ...agentMessageNotification(item as AgentMessageItem), ...receipt };
+  }
+  return null;
 }
 
 function projectUserInterruptMessage(
@@ -121,10 +162,7 @@ function projectForkEvent(item: EmitItem & { payload: { kind: "fork_event" } }):
   return { llm: [], transcript: [] };
 }
 
-function projectItem(
-  item: EmitItem,
-  boundary: EmitBoundary,
-): {
+function projectItem(item: EmitItem): {
   llm: ContentBlock[];
   transcript: TranscriptEntry[];
 } {
@@ -138,8 +176,9 @@ function projectItem(
     case "task_notification_xml":
       return projectTaskNotification(
         item as EmitItem & { payload: { kind: "task_notification_xml" } },
-        boundary,
       );
+    case "agent_message":
+      return projectAgentMessage(item as AgentMessageItem);
     case "user_interrupt_message":
       return projectUserInterruptMessage(
         item as EmitItem & { payload: { kind: "user_interrupt_message" } },
@@ -154,25 +193,24 @@ function projectItem(
   }
 }
 
-export function projectDrain(items: readonly EmitItem[], boundary: EmitBoundary): DrainResult {
+export function projectDrain(items: readonly EmitItem[]): DrainResult {
   if (items.length === 0) {
     return {
       llmBlocks: [],
       transcriptEntries: [],
       consumedIds: [],
-      notificationTexts: [],
+      notifications: [],
     };
   }
   const llmBlocks: ContentBlock[] = [];
   const transcriptEntries: TranscriptEntry[] = [];
   const consumedIds: string[] = [];
-  const notificationTexts: string[] = [];
+  const notifications: DrainedNotification[] = [];
   const scheduledFires: ScheduledFire[] = [];
   for (const item of items) {
-    const projected = projectItem(item, boundary);
-    if (item.payload.kind === "task_notification_xml" && projected.llm.length > 0) {
-      notificationTexts.push(item.payload.text);
-    }
+    const projected = projectItem(item);
+    const notification = projected.llm.length > 0 ? drainedNotification(item) : null;
+    if (notification !== null) notifications.push(notification);
     if (
       item.payload.kind === "user_interrupt_message" &&
       item.payload.scheduledFire !== undefined &&
@@ -188,7 +226,7 @@ export function projectDrain(items: readonly EmitItem[], boundary: EmitBoundary)
     llmBlocks,
     transcriptEntries,
     consumedIds,
-    notificationTexts,
+    notifications,
     ...(scheduledFires.length > 0 ? { scheduledFires } : {}),
   };
 }

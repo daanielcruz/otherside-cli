@@ -5,18 +5,23 @@ import { loadRules, saveRules } from "@/kernel/permissions/persist.ts";
 import { serializeRuleValue } from "@/kernel/permissions/types.ts";
 import { clampIndex } from "@/kernel/std/math.ts";
 import { truncateEllipsis } from "@/kernel/std/text/text.ts";
+import { permissionModeName } from "@/kernel/std/types/permission-mode.ts";
 import type { KeyEventData } from "@/terminal-runtime/input/key-decoder.js";
 import type { StringViewContext } from "@/terminal-runtime/string-view/component.js";
 import { renderTextWithStyles } from "@/terminal-runtime/text/color-codes.js";
 import type { TerminalColor } from "@/terminal-runtime/text/style-model.js";
+import { listSelectKey } from "@/ui/chrome/list-select-keys.ts";
 import { panelLeaves } from "@/ui/chrome/panel-keys.ts";
 import { readStringViewBrokerState } from "@/ui/chrome/status/string-view-state.ts";
 import {
+  FALLBACK_TERMINAL_ROWS,
   type FooterPanelSpec,
+  footerPanelBodyBudget,
   labelColumnWidth,
   type PanelRowSpec,
   renderFooterPanel,
   renderPanelRowLine,
+  windowedListBody,
 } from "@/ui/chrome/string-view-panel.ts";
 import type { StringViewPanel } from "@/ui/panels/string-view-types.ts";
 import { Color } from "@/ui/theme/theme.ts";
@@ -36,6 +41,8 @@ class PermissionsPanel implements StringViewPanel {
   private ctx: StringViewContext | undefined;
   private rules: PermissionRule[] | null = null;
   private idx = 0;
+  private listStart = 0;
+  private pageRows = 1;
   private feedback: string | null = null;
   private loadSeq = 0;
   private cancelled = false;
@@ -61,24 +68,47 @@ class PermissionsPanel implements StringViewPanel {
     const broker = readStringViewBrokerState();
     const loaded = this.rules ?? [];
     const idx = clampIndex(this.idx, loaded.length);
+    const terminalRows = this.ctx?.terminalRows?.() ?? FALLBACK_TERMINAL_ROWS;
 
-    const body: string[] = [];
-    body.push(
+    const spec: FooterPanelSpec = {
+      command: "/permissions",
+      title: "Permissions",
+      maxRows: terminalRows,
+      footerHints: [
+        ["↑↓", "navigate"],
+        ["x", "delete rule"],
+        ["r", "reload"],
+        ["Esc", "close"],
+      ],
+      body: [],
+    };
+    const budget = footerPanelBodyBudget(spec, terminalRows, width);
+
+    const headerFull = [
       renderPanelRowLine(
-        { label: "Session-scoped mode", value: broker.permissionMode },
+        { label: "Session-scoped mode", value: permissionModeName(broker.permissionMode) },
         contentWidth,
         META_ROW_WIDTH,
       ),
-    );
-    body.push(
       renderPanelRowLine(
         { label: "Rules file", value: configPath(), muted: true },
         contentWidth,
         META_ROW_WIDTH,
       ),
-    );
-    body.push("");
+      "",
+    ];
+    const feedbackLines =
+      this.feedback === null
+        ? []
+        : ["", renderTextWithStyles(this.feedback, { color: Color.muted })];
+    const maxHeader = Math.max(0, budget - feedbackLines.length - 1);
+    const header =
+      headerFull.length <= maxHeader
+        ? headerFull
+        : headerFull.filter((line) => line.length > 0).slice(0, maxHeader);
+    const listBudget = Math.max(1, budget - header.length - feedbackLines.length);
 
+    const body: string[] = [...header];
     if (this.rules === null) {
       body.push(renderTextWithStyles("loading rules", { color: Color.muted }));
     } else if (loaded.length === 0) {
@@ -90,28 +120,21 @@ class PermissionsPanel implements StringViewPanel {
       // Sized to the rules on screen, so every source lands in one column instead
       // of each one sitting a space after a rule of its own length — and never past
       // the reserve, or the column they align in is one the source cannot fit in.
-      const column = Math.min(labelColumnWidth(specs.map((spec) => spec.label)), maxRuleLabel);
-      for (const spec of specs) {
-        body.push(renderPanelRowLine(spec, contentWidth, column));
-      }
+      const column = Math.min(labelColumnWidth(specs.map((row) => row.label)), maxRuleLabel);
+      const windowed = windowedListBody({
+        items: specs,
+        cursor: idx,
+        budgetRows: listBudget,
+        previousStart: this.listStart,
+        renderItem: (rowSpec) => [renderPanelRowLine(rowSpec, contentWidth, column)],
+      });
+      this.listStart = windowed.from;
+      this.pageRows = Math.max(1, windowed.to - windowed.from);
+      body.push(...windowed.lines);
     }
 
-    if (this.feedback !== null) {
-      body.push("");
-      body.push(renderTextWithStyles(this.feedback, { color: Color.muted }));
-    }
-
-    const spec: FooterPanelSpec = {
-      command: "/permissions",
-      title: "Permissions",
-      footerHints: [
-        ["↑↓", "navigate"],
-        ["x", "delete rule"],
-        ["r", "reload"],
-        ["Esc", "close"],
-      ],
-      body,
-    };
+    body.push(...feedbackLines);
+    spec.body = body;
     return renderFooterPanel(spec, width);
   }
 
@@ -120,12 +143,15 @@ class PermissionsPanel implements StringViewPanel {
       this.close();
       return;
     }
-    if (key.name === "up") {
-      this.moveSelected(-1);
-      return;
-    }
-    if (key.name === "down") {
-      this.moveSelected(1);
+    const count = this.rules?.length ?? 0;
+    const action = listSelectKey(key, {
+      cursor: clampIndex(this.idx, count),
+      count,
+      pageSize: this.pageRows,
+    });
+    if (action !== undefined) {
+      this.idx = action.cursor;
+      this.ctx?.requestRender();
       return;
     }
 
@@ -143,13 +169,6 @@ class PermissionsPanel implements StringViewPanel {
     if (sequence === "x") {
       this.deleteSelected();
     }
-  }
-
-  private moveSelected(delta: number): void {
-    const count = this.rules?.length ?? 0;
-    if (count <= 0) return;
-    this.idx = Math.max(0, Math.min(count - 1, clampIndex(this.idx, count) + delta));
-    this.ctx?.requestRender();
   }
 
   private refresh(): void {

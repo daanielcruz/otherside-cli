@@ -1,6 +1,5 @@
-import { get as getBackgroundTask } from "@/engine/background/tasks/background.ts";
+import { agentTaskRoute, get as getBackgroundTask } from "@/engine/background/tasks/background.ts";
 import type { EffortLevel } from "@/kernel/std/types/effort.ts";
-import { modelRoute } from "@/kernel/std/types/provider-ids.ts";
 import { appStore } from "@/store/app-store/index.ts";
 import { displayNameFor, displayRouteModelName } from "@/ui/transcript/tool-render/args.ts";
 
@@ -25,13 +24,10 @@ export function openAgentAddressee(): AgentAddressee | null {
   const task = getBackgroundTask(id);
   if (task === undefined) return null;
 
-  const route =
-    task.provider !== undefined && task.model !== undefined
-      ? modelRoute(task.provider, task.model)
-      : null;
+  const route = agentTaskRoute(task);
   const identity = [
     agentTypeName(task.agentId, task.agentName),
-    route === null ? "" : `- ${displayRouteModelName(route)}`,
+    route ? `- ${displayRouteModelName(route)}` : "",
     task.effort === undefined ? "" : effortLabel(task.effort),
   ]
     .filter((part) => part.length > 0)

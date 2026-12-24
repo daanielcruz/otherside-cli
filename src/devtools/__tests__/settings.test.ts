@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it } from "bun:test";
+import { type DiagnosticStream, isStreamEnabled } from "@/devtools/diagnostics.ts";
 import {
   DEVTOOL_SETTINGS,
   type DevtoolSettingName,
@@ -7,6 +8,20 @@ import {
   devtoolPath,
   devtoolString,
 } from "@/devtools/settings.ts";
+
+const STREAMS: Record<DiagnosticStream, true> = {
+  repaints: true,
+  "frame-timing": true,
+  "commit-log": true,
+  "prompt-cache": true,
+  "stream-close": true,
+  wire: true,
+  shell: true,
+  "process-groups": true,
+  "stall-watchdog": true,
+  "voice-playback": true,
+  "goal-check": true,
+};
 
 const saved = new Map<string, string | undefined>();
 for (const setting of Object.values(DEVTOOL_SETTINGS)) {
@@ -28,6 +43,12 @@ describe("devtool settings", () => {
         expect(devtoolBoolean(name as DevtoolSettingName)).toBe(false);
       }
     }
+  });
+
+  it("writes no diagnostic stream until someone turns it on", () => {
+    for (const setting of Object.values(DEVTOOL_SETTINGS)) delete process.env[setting.env];
+    const streams = Object.keys(STREAMS) as DiagnosticStream[];
+    expect(streams.filter(isStreamEnabled)).toEqual([]);
   });
 
   it("parses explicit boolean, number, path, and string values", () => {

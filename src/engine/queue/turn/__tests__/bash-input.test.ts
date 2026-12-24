@@ -6,7 +6,6 @@ import {
   bashTurnText,
   parseBashTurnText,
   promptInputModeOf,
-  runBashInput,
   stripBashPrefix,
   withPromptMode,
 } from "@/engine/queue/turn/bash-input.ts";
@@ -63,21 +62,6 @@ describe("parseBashTurnText", () => {
   it("returns null for non-bash user content", () => {
     expect(parseBashTurnText("plain prompt")).toBeNull();
     expect(parseBashTurnText("<task-notification>x</task-notification>")).toBeNull();
-  });
-});
-
-describe("runBashInput", () => {
-  it("captures stdout, stderr, and the exit code", async () => {
-    const run = await runBashInput("echo out; echo err 1>&2; exit 3");
-    expect(run.stdout.trim()).toBe("out");
-    expect(run.stderr.trim()).toBe("err");
-    expect(run.exitCode).toBe(3);
-  });
-
-  it("reports a nonexistent command through stderr, never throwing", async () => {
-    const run = await runBashInput("definitely-not-a-command-xyz");
-    expect(run.exitCode).not.toBe(0);
-    expect(run.stderr.length).toBeGreaterThan(0);
   });
 });
 

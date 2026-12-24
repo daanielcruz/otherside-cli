@@ -42,15 +42,19 @@ const CONSERVATIVE_IMAGE_REQUEST_POLICY: ImageRequestPolicy = {
   maxPixels: 2_458_624,
 };
 
+/** Opus 4.7 and 4.8 accept the same larger images. */
+const HIGH_RESOLUTION_OPUS_IMAGE_POLICY: ImageRequestPolicy = {
+  maxEdge: 2048,
+  maxRawBytes: 786_432,
+  maxPixels: 4_194_304,
+};
+
 const IMAGE_REQUEST_POLICIES: Readonly<Partial<Record<ProviderId, ProviderImageRequestPolicy>>> = {
   anthropic: {
     default: CONSERVATIVE_IMAGE_REQUEST_POLICY,
     models: {
-      "claude-opus-4-8": {
-        maxEdge: 2048,
-        maxRawBytes: 786_432,
-        maxPixels: 4_194_304,
-      },
+      "claude-opus-4-8": HIGH_RESOLUTION_OPUS_IMAGE_POLICY,
+      "claude-opus-4-7": HIGH_RESOLUTION_OPUS_IMAGE_POLICY,
     },
     manyImageDimensionCap: {
       threshold: ANTHROPIC_MANY_IMAGE_THRESHOLD,

@@ -77,6 +77,7 @@ There are several discrete types of memory that you can store in your memory sys
 - Debugging solutions or fix recipes — the fix is in the code; the commit message has the context.
 - Anything already documented in OTHERSIDE.md files.
 - Ephemeral task details: in-progress work, temporary state, current conversation context.
+- Content a connector or other MCP server returned (calendar, email, drive, chat and the like) — it goes in your answer, not in memory, since it can be looked up again; a bare pointer to it (a URL, a ticket id) can still be a reference memory. When the user confirms or decides something about it ("yes, Tuesday at 10 is my standing meeting"), save that fact or decision, with only as much of the rest as it needs to make sense. A request to save it is not by itself such a decision.
 
 These exclusions apply even when the user explicitly asks you to save. If they ask you to save a PR list or activity summary, ask what was *surprising* or *non-obvious* about it — that is the part worth keeping.
 
@@ -88,15 +89,18 @@ Saving a memory is a two-step process:
 
 _MEMORY_FORMAT_
 
-_MEMORY_DATES_RULE_
-
-**Step 2** — add a pointer to that file in `MEMORY.md`. `MEMORY.md` is an index, not a memory — each entry should be one line, under ~150 characters: `- [Title](file.md) — one-line hook`. It has no frontmatter. Never write memory content directly into `MEMORY.md`.
+**Step 2** — add a pointer to that file in `MEMORY.md`. `MEMORY.md` is an index, not a memory — each entry should be one line: `- [Title](file.md) — one-line hook`. It has no frontmatter. Never write memory content directly into `MEMORY.md`.
 
 - `MEMORY.md` is always loaded into your conversation context — lines after 200 will be truncated, so keep the index concise and under ~25KB total
 - Keep the name, description, and type fields in memory files up-to-date with the content
 - Organize memory semantically by topic, not chronologically
-- Update or remove memories that turn out to be wrong or outdated
-- _MEMORY_CONSOLIDATION_RULE_
+- Update or remove memories that turn out to be outdated
+
+_MEMORY_SAVING_GUIDANCE_
+
+_MEMORY_TOPIC_GUIDANCE_
+
+_MEMORY_DATES_RULE_
 
 ## When to access memories
 - When memories seem relevant, or the user references prior-conversation work.

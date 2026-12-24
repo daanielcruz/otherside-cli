@@ -45,7 +45,6 @@ const APP_ACTIONS = [
   "app:suspend",
   "app:backgroundTool",
   "app:cyclePermissionMode",
-  "app:toggleTaskList",
   "app:toggleTranscript",
   "app:redraw",
 ] as const;
@@ -53,6 +52,7 @@ const APP_ACTIONS = [
 /** The prompt buffer: what it submits, opens, and remembers. */
 const PROMPT_ACTIONS = [
   "prompt:submit",
+  "prompt:sendNow",
   "prompt:newline",
   "prompt:clear",
   "prompt:armClear",
@@ -65,7 +65,6 @@ const PROMPT_ACTIONS = [
   "prompt:historyNext",
   "prompt:exitBashMode",
   "prompt:openModelPicker",
-  "prompt:toggleKeyword",
 ] as const;
 
 /** Readline editing inside any text field, prompt or panel. */
@@ -109,22 +108,8 @@ const STRIP_ACTIONS = [
   "strip:blur",
 ] as const;
 
-/** The full-screen reader over already-rendered transcript rows. */
-const TRANSCRIPT_ACTIONS = [
-  "transcript:scrollUp",
-  "transcript:scrollDown",
-  "transcript:halfPageUp",
-  "transcript:halfPageDown",
-  "transcript:pageUp",
-  "transcript:pageDown",
-  "transcript:top",
-  "transcript:bottom",
-  "transcript:openSearch",
-  "transcript:nextMatch",
-  "transcript:previousMatch",
-  "transcript:toggleAll",
-  "transcript:exit",
-] as const;
+/** The detailed transcript. */
+const TRANSCRIPT_ACTIONS = ["transcript:toggleAll", "transcript:exit"] as const;
 
 /** The question dialog and the permission prompt. */
 const DIALOG_ACTIONS = [
@@ -133,6 +118,16 @@ const DIALOG_ACTIONS = [
   "ask:toggleOption",
   "ask:selectByNumber",
   "confirm:toggleExplanation",
+] as const;
+
+/** A spoken conversation, while one runs. */
+const VOICE_ACTIONS = [
+  "voice:toggleControls",
+  "voice:toggleMicrophone",
+  "voice:togglePanel",
+  "voice:switchLead",
+  "voice:silence",
+  "voice:end",
 ] as const;
 
 /** Actions a single panel owns, because only that panel can perform them. */
@@ -168,6 +163,7 @@ const KEY_ACTIONS = [
   ...STRIP_ACTIONS,
   ...TRANSCRIPT_ACTIONS,
   ...DIALOG_ACTIONS,
+  ...VOICE_ACTIONS,
   ...PANEL_ACTIONS,
 ] as const;
 
@@ -191,13 +187,14 @@ export function isKeyAction(value: string): value is KeyAction {
 const KEY_CONTEXTS = [
   "app",
   "turn",
+  "voice",
+  "voiceControls",
   "prompt",
   "edit",
   "historySearch",
   "autocomplete",
   "strip",
   "transcript",
-  "transcriptSearch",
   "select",
   "search",
   "tabs",

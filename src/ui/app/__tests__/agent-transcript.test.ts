@@ -1,4 +1,6 @@
-import { describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it } from "bun:test";
+import * as bgControllers from "@/engine/background/tasks/background-controllers.ts";
+import type { BackgroundController } from "@/kernel/std/types/events.ts";
 import type { StateUpdate } from "@/kernel/std/types/state.ts";
 import { createAgentTranscriptHelpers } from "@/ui/app/agent-transcript.ts";
 import type { TranscriptEntry } from "@/ui/transcript/types";
@@ -135,6 +137,15 @@ describe("createAgentTranscriptHelpers", () => {
       expect(entry?.agentProvider).toBe("xai");
     });
 
+    it("leaves an MCP call's row for the call's own result to mark", () => {
+      const { helpers, captured } = makeHelpers([
+        { id: "t_M", kind: "tool", title: "mcp__slow__wait", text: "{}", startedAt: 1 },
+      ]);
+      const before = captured.current;
+      helpers.setAgentBackgrounded("M");
+      expect(captured.current).toBe(before);
+    });
+
     it("prefers the resolved route over the call's pin", () => {
       const { helpers, captured } = makeHelpers([
         {
@@ -154,5 +165,49 @@ describe("createAgentTranscriptHelpers", () => {
       expect(entry?.agentModel).toBe("claude-opus-5-5");
       expect(entry?.agentProvider).toBe("anthropic");
     });
+  });
+});
+
+describe("backgroundCurrentAgent", () => {
+  afterEach(() => bgControllers._resetForTests());
+
+  function controller(fields: Partial<BackgroundController> = {}) {
+    let signaled = false;
+    const registered: BackgroundController = {
+      signal: () => {
+        signaled = true;
+      },
+      isBackgrounded: () => signaled,
+      ...fields,
+    };
+    return { registered, signaled: () => signaled };
+  }
+
+  it("moves the main conversation's running call", () => {
+    const main = controller({ hasStarted: () => true });
+    bgControllers.register("call_main", main.registered);
+    expect(makeHelpers([]).helpers.backgroundCurrentAgent()).toBe(true);
+    expect(main.signaled()).toBe(true);
+  });
+
+  it("leaves a call still waiting on its permission prompt", () => {
+    const asking = controller({ hasStarted: () => false });
+    bgControllers.register("call_asking", asking.registered);
+    expect(makeHelpers([]).helpers.backgroundCurrentAgent()).toBe(false);
+    expect(asking.signaled()).toBe(false);
+  });
+
+  it("leaves a call that cannot move right now", () => {
+    const held = controller({ canMoveNow: () => false });
+    bgControllers.register("call_held", held.registered);
+    expect(makeHelpers([]).helpers.backgroundCurrentAgent()).toBe(false);
+    expect(held.signaled()).toBe(false);
+  });
+
+  it("leaves a subagent's own foreground agent where it is", () => {
+    const nested = controller({ ownerId: "fork-1" });
+    bgControllers.register("call_nested", nested.registered);
+    expect(makeHelpers([]).helpers.backgroundCurrentAgent()).toBe(false);
+    expect(nested.signaled()).toBe(false);
   });
 });

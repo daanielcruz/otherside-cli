@@ -1,8 +1,13 @@
 import { randomUUID } from "node:crypto";
 import { providerEndpoint } from "@/devtools/config.ts";
-import type { VoiceTranscriber, VoiceTranscriberCallbacks } from "@/engine/voice/index.ts";
+import { resolveSessionSignIn } from "@/engine/accounts/session-sign-in.ts";
+import type {
+  VoiceConnectOptions,
+  VoiceTranscriber,
+  VoiceTranscriberCallbacks,
+} from "@/engine/voice/index.ts";
 import { truncateEllipsis } from "@/kernel/std/text/text.ts";
-import { currentTokens } from "./auth.ts";
+import { chatgptTokens } from "./auth.ts";
 import { authHeaderValue, ORIGINATOR_HTTP, userAgent } from "./fingerprint.ts";
 
 const TRANSCRIBE_URL = providerEndpoint(
@@ -104,9 +109,10 @@ function buildMultipart(
 export async function connectVoice(
   callbacks: VoiceTranscriberCallbacks,
   signal?: AbortSignal,
-  _options?: { language?: string | null },
+  options?: VoiceConnectOptions,
 ): Promise<VoiceTranscriber> {
-  const tokens = await currentTokens();
+  const signIn = resolveSessionSignIn(options?.session, "codex");
+  const tokens = await chatgptTokens("Codex dictation", signIn);
   if (!tokens.accountId) throw new Error("Codex voice requires a ChatGPT account id");
 
   const chunks: Buffer[] = [];

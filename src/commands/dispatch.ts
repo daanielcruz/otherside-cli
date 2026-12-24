@@ -7,7 +7,9 @@ import { commandHint } from "@/commands/hints.ts";
 import type { SlashContext, SlashResult } from "@/commands/types.ts";
 import { findServerPrompt, listServerPrompts, promptCommandName } from "@/engine/mcp/prompts.ts";
 import { resolvePluginComponents } from "@/engine/plugins/loader.ts";
+import { pluginPartName, registeredPartName } from "@/engine/plugins/part-names.ts";
 import * as pluginsRegistry from "@/engine/plugins/registry.ts";
+import { promptInputModeOf } from "@/engine/queue/turn/bash-input.ts";
 import * as skillsRegistry from "@/engine/skills/registry.ts";
 import { resolveConfig } from "@/kernel/config/resolver.ts";
 import { fireConfiguredHooks } from "@/kernel/hooks/handler.ts";
@@ -39,7 +41,7 @@ export function lookup(name: string): SlashCommand | undefined {
   const builtin = lookupByName().get(name.toLowerCase());
   if (builtin) return builtin;
 
-  const skill = skillsRegistry.get(name.toLowerCase());
+  const skill = skillsRegistry.get(registeredPartName(name.toLowerCase()));
   if (skill) {
     return {
       name: skill.name,
@@ -66,16 +68,17 @@ export function lookup(name: string): SlashCommand | undefined {
     };
   }
 
+  const typed = registeredPartName(name).toLowerCase();
   for (const { pluginId, plugin } of pluginsRegistry.list()) {
     if (!pluginsRegistry.isRuntimeEnabled(pluginId)) continue;
     const resolved = resolvePluginComponents(plugin);
     for (const cmd of resolved.commands) {
-      const fullCmdName = `${pluginId}:${cmd.name}`;
-      if (fullCmdName.toLowerCase() === name.toLowerCase()) {
+      const commandName = pluginPartName(pluginId, cmd.name).name;
+      if (commandName.toLowerCase() === typed) {
         return {
-          name: fullCmdName,
+          name: commandName,
           kind: "skill",
-          description: commandHint(fullCmdName, cmd.metadata?.description || "Plugin command"),
+          description: commandHint(commandName, cmd.metadata?.description || "Plugin command"),
           ...(cmd.metadata?.argumentHint ? { argumentHint: cmd.metadata.argumentHint } : {}),
         };
       }
@@ -85,21 +88,43 @@ export function lookup(name: string): SlashCommand | undefined {
   return undefined;
 }
 
+/**
+ * The command a slash submission runs, or null when the text is a message: not
+ * slash-shaped, or an unknown name that is not command-shaped or names an existing
+ * path (`/tmp/build.log failed`).
+ */
+export function slashCommandName(text: string): string | null {
+  const trimmed = text.trim();
+  if (!trimmed.startsWith("/")) return null;
+  const name = trimmed.slice(1).trim().split(/\s+/)[0] ?? "";
+  if (name === "") return null;
+  if (lookup(name)) return name;
+  return looksLikeCommand(name) && !existsSync(`/${name}`) ? name : null;
+}
+
+/**
+ * Whether the client runs this submission itself instead of sending it to the
+ * model: a slash command or a `!` shell line. Queued input never batches across one.
+ */
+export function isLocalCommandInput(text: string): boolean {
+  return promptInputModeOf(text) === "bash" || slashCommandName(text) !== null;
+}
+
 export function listCompletions(prefix: string): SlashCommand[] {
   if (/\s/.test(prefix)) return [];
   const p = prefix.toLowerCase();
 
   const all: SlashCommand[] = [...sortedCatalog()];
+  // Plugin commands are loaded into the skill registry under their part names: the
+  // short name of a plugin that owns its name, the full one of a plugin overridden.
   for (const skill of skillsRegistry.list()) {
-    if (!all.some((c) => c.name === skill.name)) {
-      all.push({
-        name: skill.name,
-        kind: "skill",
-        description: commandHint(skill.name, skill.description || "Dynamic skill"),
-        ...(skill.argumentHint ? { argumentHint: skill.argumentHint } : {}),
-        aliases: skill.aliases,
-      });
-    }
+    all.push({
+      name: skill.name,
+      kind: "skill",
+      description: commandHint(skill.name, skill.description || "Dynamic skill"),
+      ...(skill.argumentHint ? { argumentHint: skill.argumentHint } : {}),
+      aliases: skill.aliases,
+    });
   }
   for (const prompt of listServerPrompts()) {
     const fullName = promptCommandName(prompt.server, prompt.name);
@@ -115,26 +140,21 @@ export function listCompletions(prefix: string): SlashCommand[] {
         : {}),
     });
   }
-  for (const { pluginId, plugin } of pluginsRegistry.list()) {
-    if (!pluginsRegistry.isRuntimeEnabled(pluginId)) continue;
-    const resolved = resolvePluginComponents(plugin);
-    for (const cmd of resolved.commands) {
-      all.push({
-        name: `${pluginId}:${cmd.name}`,
-        kind: "skill",
-        description: commandHint(
-          `${pluginId}:${cmd.name}`,
-          cmd.metadata?.description || "Plugin command",
-        ),
-        ...(cmd.metadata?.argumentHint ? { argumentHint: cmd.metadata.argumentHint } : {}),
-      });
-    }
-  }
 
-  if (p.length === 0) return all.sort((a, b) => a.name.localeCompare(b.name));
-  return all
+  const listed = firstOfEachName(all);
+  if (p.length === 0) return listed.sort((a, b) => a.name.localeCompare(b.name));
+  return listed
     .filter((c) => c.name.toLowerCase().startsWith(p))
     .sort((a, b) => a.name.localeCompare(b.name));
+}
+
+function firstOfEachName(commands: readonly SlashCommand[]): SlashCommand[] {
+  const seen = new Set<string>();
+  return commands.filter((command) => {
+    if (seen.has(command.name)) return false;
+    seen.add(command.name);
+    return true;
+  });
 }
 
 function editDistance(a: string, b: string): number {
@@ -177,7 +197,7 @@ export function findClosestCommand(name: string): string | null {
     if (!pluginsRegistry.isRuntimeEnabled(pluginId)) continue;
     const resolved = resolvePluginComponents(plugin);
     for (const cmd of resolved.commands) {
-      allNames.add(`${pluginId}:${cmd.name}`);
+      allNames.add(pluginPartName(pluginId, cmd.name).name);
     }
   }
 
@@ -198,9 +218,7 @@ export async function dispatch(input: string, ctx: SlashContext): Promise<SlashR
   if (!name) return { kind: "unknown", feedback: "empty command" };
   const cmd = lookup(name);
   if (!cmd) {
-    if (!looksLikeCommand(name) || existsSync("/" + name)) {
-      return { kind: "unknown", shouldQuery: true };
-    }
+    if (slashCommandName(input) === null) return { kind: "unknown", shouldQuery: true };
     let feedback = `Unknown command: /${name}`;
     const suggestion = findClosestCommand(name);
     if (suggestion) {

@@ -24,7 +24,7 @@ export const getLocalConfigHomeDir = memoize(
   (): string => {
     return (process.env.OTHERSIDE_CONFIG_DIR ?? join(homedir(), ".otherside")).normalize("NFC");
   },
-  () => process.env.OTHERSIDE_CONFIG_DIR,
+  () => `${process.env.OTHERSIDE_CONFIG_DIR ?? ""}\0${process.env.HOME ?? ""}`,
 );
 
 export function getTeamsDir(): string {
@@ -171,88 +171,61 @@ export const JETBRAINS_IDES = [
   "androidstudio",
 ];
 
-function detectTerminal(): string | undefined {
-  if (process.env.CURSOR_TRACE_ID) return "cursor";
-
-  if (process.env.VSCODE_GIT_ASKPASS_MAIN?.includes("cursor")) {
-    return "cursor";
-  }
-  if (process.env.VSCODE_GIT_ASKPASS_MAIN?.includes("windsurf")) {
+export function detectTerminal(variables: NodeJS.ProcessEnv = process.env): string | undefined {
+  if (variables.CURSOR_TRACE_ID) return "cursor";
+  const askpass = variables.VSCODE_GIT_ASKPASS_MAIN?.toLowerCase() ?? "";
+  if (askpass.includes("cursor")) return "cursor";
+  if (
+    askpass.includes("windsurf") ||
+    askpass.includes("devin.app") ||
+    askpass.includes("devin desktop") ||
+    askpass.includes("devin-desktop") ||
+    /appdata[\\/]local[\\/](programs[\\/])?devin[\\/]/.test(askpass)
+  )
     return "windsurf";
-  }
-  if (process.env.VSCODE_GIT_ASKPASS_MAIN?.includes("antigravity")) {
-    return "antigravity";
-  }
-  const bundleId = process.env.__CFBundleIdentifier?.toLowerCase();
+  if (askpass.includes("antigravity")) return "antigravity";
+  const bundleId = variables.__CFBundleIdentifier?.toLowerCase();
   if (bundleId?.includes("vscodium")) return "codium";
-  if (bundleId?.includes("windsurf")) return "windsurf";
+  if (bundleId?.includes("windsurf") || bundleId?.includes("devin")) return "windsurf";
   if (bundleId?.includes("com.google.android.studio")) return "androidstudio";
-
   if (bundleId) {
     for (const ide of JETBRAINS_IDES) {
       if (bundleId.includes(ide)) return ide;
     }
   }
-
-  if (process.env.VisualStudioVersion) {
-    return "visualstudio";
+  if (variables.VisualStudioVersion) return "visualstudio";
+  if (variables.TERMINAL_EMULATOR === "JetBrains-JediTerm") return "pycharm";
+  if (variables.TERM === "xterm-ghostty") return "ghostty";
+  if (variables.TERM?.includes("kitty")) return "kitty";
+  if (variables.TERM_PROGRAM) {
+    return /^devin([ -]desktop)?$/i.test(variables.TERM_PROGRAM)
+      ? "windsurf"
+      : variables.TERM_PROGRAM;
   }
-
-  if (process.env.TERMINAL_EMULATOR === "JetBrains-JediTerm") {
-    if (process.platform === "darwin") return "pycharm";
-
-    return "pycharm";
-  }
-
-  if (process.env.TERM === "xterm-ghostty") {
-    return "ghostty";
-  }
-  if (process.env.TERM?.includes("kitty")) {
-    return "kitty";
-  }
-
-  if (process.env.TERM_PROGRAM) {
-    return process.env.TERM_PROGRAM;
-  }
-
-  if (process.env.TMUX) return "tmux";
-  if (process.env.STY) return "screen";
-
-  if (process.env.KONSOLE_VERSION) return "konsole";
-  if (process.env.GNOME_TERMINAL_SERVICE) return "gnome-terminal";
-  if (process.env.XTERM_VERSION) return "xterm";
-  if (process.env.VTE_VERSION) return "vte-based";
-  if (process.env.TERMINATOR_UUID) return "terminator";
-  if (process.env.KITTY_WINDOW_ID) {
-    return "kitty";
-  }
-  if (process.env.ALACRITTY_LOG) return "alacritty";
-  if (process.env.TILIX_ID) return "tilix";
-
-  if (process.env.WT_SESSION) return "windows-terminal";
-  if (process.env.SESSIONNAME && process.env.TERM === "cygwin") return "cygwin";
-  if (process.env.MSYSTEM) return process.env.MSYSTEM.toLowerCase();
-  if (process.env.ConEmuANSI || process.env.ConEmuPID || process.env.ConEmuTask) {
-    return "conemu";
-  }
-
-  if (process.env.WSL_DISTRO_NAME) return `wsl-${process.env.WSL_DISTRO_NAME}`;
-
-  if (isSSHSession()) {
-    return "ssh-session";
-  }
-
-  if (process.env.TERM) {
-    const term = process.env.TERM;
+  if (variables.TMUX) return "tmux";
+  if (variables.STY) return "screen";
+  if (variables.KONSOLE_VERSION) return "konsole";
+  if (variables.GNOME_TERMINAL_SERVICE) return "gnome-terminal";
+  if (variables.XTERM_VERSION) return "xterm";
+  if (variables.VTE_VERSION) return "vte-based";
+  if (variables.TERMINATOR_UUID) return "terminator";
+  if (variables.KITTY_WINDOW_ID) return "kitty";
+  if (variables.ALACRITTY_LOG) return "alacritty";
+  if (variables.TILIX_ID) return "tilix";
+  if (variables.WT_SESSION) return "windows-terminal";
+  if (variables.SESSIONNAME && variables.TERM === "cygwin") return "cygwin";
+  if (variables.MSYSTEM) return variables.MSYSTEM.toLowerCase();
+  if (variables.ConEmuANSI || variables.ConEmuPID || variables.ConEmuTask) return "conemu";
+  if (variables.WSL_DISTRO_NAME) return `wsl-${variables.WSL_DISTRO_NAME}`;
+  if (variables.SSH_CONNECTION || variables.SSH_CLIENT || variables.SSH_TTY) return "ssh-session";
+  if (variables.TERM) {
+    const term = variables.TERM;
     if (term.includes("alacritty")) return "alacritty";
     if (term.includes("rxvt")) return "rxvt";
     if (term.includes("termite")) return "termite";
-    return process.env.TERM;
+    return term;
   }
-
-  if (!process.stdout.isTTY) return "non-interactive";
-
-  return undefined;
+  return process.stdout.isTTY ? undefined : "non-interactive";
 }
 
 export const detectDeploymentEnvironment = memoize((): string => {

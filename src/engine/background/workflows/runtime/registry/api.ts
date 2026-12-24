@@ -19,6 +19,8 @@ export interface WorkflowApiOptions {
   /** Names offered back when a reference misses — the roster, not every resolvable workflow. */
   listWorkflows: (cwd: string) => Promise<WorkflowDefinition[]>;
   runChild: (run: WorkflowChildRun) => Promise<unknown>;
+  loadSource?: (key: string) => Promise<string | undefined>;
+  saveSource?: (key: string, script: string) => Promise<void>;
   recordPhase: (title: string) => void;
   log: (message: string) => void;
   getCurrentPhase: () => string | undefined;
@@ -29,10 +31,27 @@ export type WorkflowApiHook = (ref: unknown, args?: unknown) => Promise<unknown>
 
 export function createWorkflowApi(options: WorkflowApiOptions): WorkflowApiHook {
   const phaseCounts = new Map<string, number>();
+  const sourceCounts = new Map<string, number>();
 
   return async (ref: unknown, args?: unknown): Promise<unknown> => {
-    if (options.signal.aborted) return new Promise<never>(() => {});
-    const resolved = await resolveWorkflowReference(ref, options);
+    if (options.signal.aborted) throw toSandboxError("Workflow was aborted.");
+    const reference = typeof ref === "string" ? ref : readScriptPathReference(ref);
+    if (!reference) throw toSandboxError("workflow() expects a name or {scriptPath}.");
+    const occurrence = sourceCounts.get(reference) ?? 0;
+    sourceCounts.set(reference, occurrence + 1);
+    const sourceKey = JSON.stringify([
+      typeof ref === "string" ? "name" : "path",
+      reference,
+      occurrence,
+    ]);
+    const refresh =
+      typeof ref === "object" && ref !== null && "refresh" in ref && ref.refresh === true;
+    const pinned = refresh ? undefined : await options.loadSource?.(sourceKey);
+    const parsed = pinned === undefined ? undefined : parseWorkflowScript(pinned);
+    const resolved = parsed
+      ? { name: parsed.meta.name, body: parsed.body, script: pinned! }
+      : await resolveWorkflowReference(ref, options);
+    if (pinned === undefined) await options.saveSource?.(sourceKey, resolved.script);
     const compiled = compileWorkflowProgram(resolved.body);
     if (!compiled.ok) {
       throw toSandboxError(`workflow('${resolved.name}'): ${compiled.error}`);
@@ -71,7 +90,7 @@ export function createNestedWorkflowRejectHook(): WorkflowApiHook {
 async function resolveWorkflowReference(
   ref: unknown,
   options: WorkflowApiOptions,
-): Promise<{ name: string; body: string }> {
+): Promise<{ name: string; body: string; script: string }> {
   if (typeof ref === "string") {
     const resolved = await options.resolveWorkflow(ref, options.cwd);
     if (!resolved) {
@@ -82,7 +101,11 @@ async function resolveWorkflowReference(
         `workflow('${ref}'): no workflow with that name. Available: ${available || "(none)"}`,
       );
     }
-    return { name: resolved.name, body: parseWorkflowScript(resolved.script).body };
+    return {
+      name: resolved.name,
+      body: parseWorkflowScript(resolved.script).body,
+      script: resolved.script,
+    };
   }
   const scriptPath = readScriptPathReference(ref);
   if (scriptPath !== undefined) {
@@ -90,7 +113,7 @@ async function resolveWorkflowReference(
     if (!loaded.ok)
       throw toSandboxError(`workflow({scriptPath: '${scriptPath}'}): ${loaded.error}`);
     const parsed = parseWorkflowScript(loaded.script);
-    return { name: parsed.meta.name, body: parsed.body };
+    return { name: parsed.meta.name, body: parsed.body, script: loaded.script };
   }
   throw toSandboxError("workflow() expects a workflow name (string) or {scriptPath: string}.");
 }

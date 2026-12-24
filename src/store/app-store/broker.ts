@@ -1,5 +1,5 @@
+import type { ModelSwitchSource } from "@/kernel/hooks/events.ts";
 import { EFFORT_LEVEL_VALUES, type EffortLevel } from "@/kernel/std/types/effort.ts";
-import type { OrchestrationMode } from "@/kernel/std/types/orchestration-mode.ts";
 import { PERMISSION_MODES, type PermissionMode } from "@/kernel/std/types/permission-mode.ts";
 import type { ProviderId, ProviderModelRoute } from "@/kernel/std/types/provider-ids.ts";
 import type { BrokerState } from "@/kernel/std/types/request.ts";
@@ -18,6 +18,8 @@ export type BrokerEvent =
       kind: "set_route";
       route: ProviderModelRoute;
       fastMode?: boolean;
+      source?: ModelSwitchSource;
+      requestedModel?: string | null;
     }
   | { kind: "set_effort"; effort: EffortLevel | null }
   | { kind: "set_ultracode"; enabled: boolean; effort?: EffortLevel }
@@ -25,7 +27,7 @@ export type BrokerEvent =
   | { kind: "set_fast_mode"; enabled: boolean }
   | { kind: "set_permission_mode"; mode: PermissionMode }
   | { kind: "cycle_permission_mode" }
-  | { kind: "set_orchestration_mode"; mode: OrchestrationMode };
+  | { kind: "set_multi_provider"; enabled: boolean };
 
 const PERMISSION_CYCLE = PERMISSION_MODES;
 const EFFORT_RANK = EFFORT_LEVEL_VALUES;
@@ -98,10 +100,10 @@ export function reduce(
       return { ...state, fastMode: !state.fastMode };
     case "set_fast_mode":
       return { ...state, fastMode: event.enabled };
-    case "set_orchestration_mode":
-      return state.orchestrationMode === event.mode
+    case "set_multi_provider":
+      return state.multiProvider === event.enabled
         ? state
-        : { ...state, orchestrationMode: event.mode };
+        : { ...state, multiProvider: event.enabled };
     case "set_permission_mode":
       return event.mode === state.permissionMode ? state : { ...state, permissionMode: event.mode };
     case "cycle_permission_mode": {
@@ -131,6 +133,9 @@ export class Broker {
   private state: BrokerState;
   private readonly catalog: BrokerModelCatalog;
   private readonly stateSubs = new Set<Subscriber<BrokerState>>();
+  private readonly routeSubs = new Set<
+    (next: BrokerState, source: ModelSwitchSource, requested: string | null) => void
+  >();
   private readonly selectorSubs: {
     sel: Selector<unknown>;
     last: unknown;
@@ -159,6 +164,10 @@ export class Broker {
     const next = reduce(this.state, event, this.catalog);
     if (next === this.state) return;
     this.state = next;
+    if (event.kind === "set_route") {
+      for (const fn of this.routeSubs)
+        fn(next, event.source ?? "auto", event.requestedModel ?? null);
+    }
     for (const fn of this.stateSubs) fn(next);
     for (const sub of this.selectorSubs) {
       const v = sub.sel(next);
@@ -167,6 +176,15 @@ export class Broker {
         sub.fn(v);
       }
     }
+  }
+
+  subscribeRoute(
+    fn: (next: BrokerState, source: ModelSwitchSource, requested: string | null) => void,
+  ): () => void {
+    this.routeSubs.add(fn);
+    return () => {
+      this.routeSubs.delete(fn);
+    };
   }
 
   subscribe(fn: Subscriber<BrokerState>): () => void {

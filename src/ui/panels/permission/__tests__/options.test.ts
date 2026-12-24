@@ -25,7 +25,6 @@ const ROOMY = 200;
 function optionsFor(pending: PermissionOptionsInput["pending"], grantLabelWidth = ROOMY) {
   return buildGenericOptions({
     pending: { cwd: CWD, ...pending },
-    isDesign: false,
     mcp: null,
     grantLabelWidth,
   });
@@ -127,11 +126,11 @@ describe("permission options", () => {
       const pending = { toolName, rule: `${toolName}(//work/project/a.txt)` };
       expect(labels(pending)).toEqual([
         "allow: Yes",
-        "allow_session_edits: Yes, and switch to accept edits (auto-approve file edits and common file commands) for this session (shift+tab)",
+        "allow_session_edits: Yes, and switch to auto-accept edits for this session (shift+tab)",
         "deny: No",
       ]);
       expect(marked(pending, 1)).toBe(
-        "Yes, and switch to *accept edits (auto-approve file edits and common file commands)* for this session *(shift+tab)*",
+        "Yes, and switch to *auto-accept edits* for this session *(shift+tab)*",
       );
     }
   });
@@ -153,6 +152,11 @@ describe("permission options", () => {
       `allow_always: Yes, and don't ask again for Web Search commands in ${CWD}`,
       "deny: No",
     ]);
+    expect(labels({ toolName: "GenerateImage", rule: "GenerateImage" })).toEqual([
+      "allow: Yes",
+      `allow_always: Yes, and don't ask again for GenerateImage commands in ${CWD}`,
+      "deny: No",
+    ]);
     expect(labels({ toolName: "Skill", rule: "Skill(release)" })[1]).toBe(
       "allow_always: Yes, and don't ask again for Skill(release) in this project",
     );
@@ -171,5 +175,19 @@ describe("permission options", () => {
     );
     expect(search("/work/a-long-placeholder-project", lead.length + 10)).toBe(`${lead}/work/a-l…`);
     expect(search("/work/project", 0)).toBe("No");
+  });
+
+  it("offers only a single decision for window access, even for an existing application rule", () => {
+    for (const rule of [null, "ComputerUse(org.example.Editor)"]) {
+      expect(labels({ toolName: "ComputerUse", rule })).toEqual(["allow: Yes", "deny: No"]);
+    }
+  });
+
+  it("offers a command that carries a credential for this session only", () => {
+    const command =
+      'curl -H "Authorization: Bearer sk-ant-api03-FIXTUREFIXTUREFIXTURE" https://x.test';
+    const rows = labels({ toolName: "Bash", rule: `Bash(${command})`, readOnly: false });
+    expect(rows.some((row) => row.startsWith("allow_always"))).toBe(false);
+    expect(rows).toContain("allow_session: Yes, during this session");
   });
 });

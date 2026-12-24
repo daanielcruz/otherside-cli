@@ -1,9 +1,9 @@
 import { describe, expect, it } from "bun:test";
 import {
-  BETA_FEATURES,
   buildHeaders,
   CODEX_APP_VERSION,
   CODEX_CLI_VERSION,
+  macProductVersion,
   ORIGINATOR_HTTP,
   routingHint,
 } from "@/engine/providers/codex/fingerprint.ts";
@@ -13,7 +13,7 @@ import { buildWsFrame, buildWsPrewarmFrame } from "@/engine/providers/codex/tran
 import type { RequestContext } from "@/kernel/std/types/request.ts";
 
 /**
- * Header names the responses upgrade carries, as captured on the live wire.
+ * Header names the responses upgrade carries.
  * `Host` is set by the socket pool and `sec-websocket-extensions` is written by
  * the websocket library when it offers permessage-deflate, so neither is built here.
  */
@@ -53,7 +53,10 @@ const TURN_METADATA_KEYS = [
   "sandbox_mode",
   "session_id",
   "thread_id",
-  "thread_source",
+  "root_turn_id",
+  "analytics_enabled",
+  "model",
+  "reasoning_effort",
   "turn_id",
   "window_id",
   "window_number",
@@ -100,9 +103,7 @@ describe("codex responses upgrade fingerprint", () => {
     const headers = upgradeHeaders();
 
     expect(headers.version).toBe(CODEX_CLI_VERSION);
-    expect(CODEX_CLI_VERSION).toBe("0.159.2");
     expect(headers["x-codex-beta-features"]).toBe("remote_compaction_v2");
-    expect(BETA_FEATURES).toBe("remote_compaction_v2");
   });
 
   it.each([
@@ -157,9 +158,29 @@ describe("codex responses upgrade fingerprint", () => {
     expect(body.input).toHaveLength(1);
   });
 
+  it("tells how the main thread's history began and leaves it out for a subagent", () => {
+    const historyInitialization = (ctx: RequestContext) =>
+      buildCodexRequestMetadata({
+        ctx,
+        installationId: "fixture",
+        mainSessionId: CTX.sessionId,
+        mainThreadId: CTX.sessionId,
+        windowGeneration: 0,
+        requestKind: "turn",
+      }).turnMetadata.history_initialization;
+
+    expect(historyInitialization({ ...CTX, historyOrigin: "new" })).toBe("new");
+    expect(historyInitialization({ ...CTX, historyOrigin: "cold_resume" })).toBe("cold_resume");
+    expect(historyInitialization({ ...CTX, historyOrigin: "cleared" })).toBe("cleared");
+    expect(
+      historyInitialization({ ...CTX, historyOrigin: "cold_resume", subagentLabel: "review" }),
+    ).toBeUndefined();
+  });
+
   it("routes on the wire model", () => {
     expect(upgradeHeaders()["x-codex-routing-hint"]).toBe("model=gpt-6-astra");
-    expect(routingHint("gpt-5.6-terra")).toBe("model=gpt-5.6-terra");
+    expect(routingHint("gpt-6.2-astra", "priority")).toBe("model=gpt-6.2-astra;tier=priority");
+    expect(routingHint("gpt-6.1-terra")).toBe("model=gpt-6.1-terra");
   });
 
   it("keeps the Desktop identity in the originator and user agent", () => {
@@ -168,7 +189,52 @@ describe("codex responses upgrade fingerprint", () => {
     expect(headers.originator).toBe(ORIGINATOR_HTTP);
     expect(headers["User-Agent"]).toContain(`${ORIGINATOR_HTTP}/${CODEX_CLI_VERSION}`);
     expect(headers["User-Agent"]).toContain(`(${ORIGINATOR_HTTP}; ${CODEX_APP_VERSION})`);
-    expect(CODEX_APP_VERSION).toBe("26.928.40906");
+  });
+
+  it("names the macOS product version in three parts, not the kernel release", () => {
+    const plist = (version: string) =>
+      `<plist version="1.0"><dict><key>ProductName</key><string>macOS</string><key>ProductVersion</key><string>${version}</string></dict></plist>`;
+
+    expect(macProductVersion(plist("27.2.1"))).toBe("27.2.1");
+    expect(macProductVersion(plist("27.2"))).toBe("27.2.0");
+    expect(macProductVersion(plist("27"))).toBe("27.0.0");
+    expect(macProductVersion(plist("27.2 beta"))).toBeNull();
+    expect(macProductVersion("<plist></plist>")).toBeNull();
+    expect(macProductVersion(null)).toBeNull();
+  });
+
+  it("includes x-codex-turn-state in HTTP headers and WebSocket client_metadata when present", () => {
+    const metadata = buildCodexRequestMetadata({
+      ctx: CTX,
+      installationId: "installation-fixture",
+      mainSessionId: CTX.sessionId,
+      mainThreadId: "thread-fixture",
+      windowGeneration: 0,
+      requestKind: "turn",
+    });
+    const httpWithout = buildHeaders({
+      bearer: "Bearer fixture-token",
+      requestMetadata: metadata,
+      transport: "http",
+      model: CTX.model,
+    });
+    expect(httpWithout["x-codex-turn-state"]).toBeUndefined();
+
+    const httpWith = buildHeaders({
+      bearer: "Bearer fixture-token",
+      requestMetadata: metadata,
+      transport: "http",
+      model: CTX.model,
+      turnState: "sticky-token-1",
+    });
+    expect(httpWith["x-codex-turn-state"]).toBe("sticky-token-1");
+
+    const wsFrame = buildWsFrame({ model: CTX.model, input: [] }, metadata, {
+      turnState: "sticky-token-1",
+    });
+    expect(wsFrame.client_metadata).toMatchObject({
+      "x-codex-turn-state": "sticky-token-1",
+    });
   });
 
   it("carries hyphenated identity headers and no installation id", () => {

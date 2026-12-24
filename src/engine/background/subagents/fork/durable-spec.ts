@@ -1,8 +1,7 @@
-import { existsSync } from "node:fs";
 import { mkdir, rename, unlink, writeFile } from "node:fs/promises";
 import { dirname } from "node:path";
-import { forkSpecPathForCwd, forkStopPathForCwd } from "@/engine/session/paths.ts";
-import { atomicWriteFileSync, mkdirSecure } from "@/kernel/std/fs/secure-fs.ts";
+import { forkSpecPathForCwd } from "@/engine/session/paths.ts";
+import type { AssembledTurnSnapshot } from "@/engine/translator/index.ts";
 import { EFFORT_LEVEL_VALUES, type EffortLevel } from "@/kernel/std/types/effort.ts";
 import type { Message } from "@/kernel/std/types/message.ts";
 import { type PermissionMode, parsePermissionMode } from "@/kernel/std/types/permission-mode.ts";
@@ -34,9 +33,13 @@ export interface DurableForkSpecV1 {
   model: string;
   sessionId: string;
   parentToolCallId?: string;
+  /** The spawning agent's inbox id, or the root session id for a top-level spawn. */
+  parentAgentId?: string;
   allowSet: string[] | null;
   deferredAllow?: string[];
   initialMessages?: Message[];
+  /** What the parent's last request opened with, which every request of the fork repeats. */
+  parentTurn?: AssembledTurnSnapshot;
 }
 
 export interface DurableForkSpecRef {
@@ -49,18 +52,6 @@ const DURABLE_FORK_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
 
 export function isDurableForkId(value: string): boolean {
   return DURABLE_FORK_ID_PATTERN.test(value);
-}
-
-export function markDurableForkStopped(ref: DurableForkSpecRef): void {
-  if (!isDurableForkId(ref.forkId)) throw new Error(`invalid durable fork id: ${ref.forkId}`);
-  const path = forkStopPathForCwd(ref.cwd, ref.sessionId, ref.forkId);
-  mkdirSecure(dirname(path), 0o700);
-  atomicWriteFileSync(path, "stopped\n", 0o600);
-}
-
-export function isDurableForkStopped(ref: DurableForkSpecRef): boolean {
-  if (!isDurableForkId(ref.forkId)) return false;
-  return existsSync(forkStopPathForCwd(ref.cwd, ref.sessionId, ref.forkId));
 }
 
 export function serializeDurableForkSpec(
@@ -88,10 +79,12 @@ export function serializeDurableForkSpec(
     provider: ctx.provider,
     model: ctx.model,
     sessionId: ctx.sessionId,
+    parentAgentId: ctx.parentAgentOwnerId ?? ctx.sessionId,
     ...(spec.parentToolCallId !== undefined ? { parentToolCallId: spec.parentToolCallId } : {}),
     allowSet: spec.allowSet === null ? null : [...spec.allowSet].sort(),
     ...(spec.deferredAllow !== undefined ? { deferredAllow: [...spec.deferredAllow].sort() } : {}),
     ...(spec.initialMessages !== undefined ? { initialMessages: spec.initialMessages } : {}),
+    ...(spec.parentTurn !== undefined ? { parentTurn: spec.parentTurn } : {}),
   };
 }
 
@@ -113,6 +106,20 @@ export async function writeDurableForkSpec(
     await unlink(temporaryPath).catch(() => {});
     throw error;
   }
+}
+
+/**
+ * Records the route a resume moved the agent onto, so every later resume rebuilds
+ * it there rather than on the route it was spawned with. An agent with no sidecar
+ * keeps its route only for as long as it stays in memory.
+ */
+export async function recordDurableForkRoute(
+  ref: DurableForkSpecRef,
+  route: Pick<DurableForkSpecV1, "provider" | "model" | "effort">,
+): Promise<void> {
+  const durable = await readDurableForkSpec(ref);
+  if (durable === null) return;
+  await writeDurableForkSpec(ref, { ...durable, ...route });
 }
 
 export async function readDurableForkSpec(
@@ -168,8 +175,13 @@ function parseDurableForkSpec(value: unknown): DurableForkSpecV1 | null {
     !isOptionalString(value.worktreeRoot) ||
     !(value.isolation === undefined || value.isolation === "worktree") ||
     !isOptionalString(value.parentToolCallId) ||
+    !(
+      value.parentAgentId === undefined ||
+      (typeof value.parentAgentId === "string" && value.parentAgentId.length > 0)
+    ) ||
     !(value.deferredAllow === undefined || isStringArray(value.deferredAllow)) ||
-    !(value.initialMessages === undefined || isMessageArray(value.initialMessages))
+    !(value.initialMessages === undefined || isMessageArray(value.initialMessages)) ||
+    !(value.parentTurn === undefined || isAssembledTurn(value.parentTurn))
   ) {
     return null;
   }
@@ -178,6 +190,22 @@ function parseDurableForkSpec(value: unknown): DurableForkSpecV1 | null {
 
 function isOptionalString(value: unknown): boolean {
   return value === undefined || typeof value === "string";
+}
+
+function isAssembledTurn(value: unknown): value is AssembledTurnSnapshot {
+  return (
+    isRecord(value) &&
+    Array.isArray(value.tools) &&
+    value.tools.every((tool) => isRecord(tool) && typeof tool.name === "string") &&
+    isRecord(value.route) &&
+    typeof value.route.provider === "string" &&
+    typeof value.route.model === "string" &&
+    isRecord(value.harness) &&
+    typeof value.harness.combined === "string" &&
+    typeof value.harness.midSystemPromotion === "string" &&
+    Array.isArray(value.harness.systemBlocks) &&
+    Array.isArray(value.harness.userPrepend)
+  );
 }
 
 function isMessageArray(value: unknown): value is Message[] {

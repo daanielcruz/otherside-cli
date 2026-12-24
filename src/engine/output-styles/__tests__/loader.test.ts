@@ -1,8 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { listOutputStyles, resolveOutputStyle } from "@/engine/output-styles/loader.ts";
+import { removeScratch } from "@/kernel/std/testing/remove-scratch.ts";
 
 let base: string;
 let cwd: string;
@@ -32,7 +33,7 @@ beforeEach(() => {
 afterEach(() => {
   if (savedConfigDir === undefined) delete process.env.OTHERSIDE_CONFIG_DIR;
   else process.env.OTHERSIDE_CONFIG_DIR = savedConfigDir;
-  rmSync(base, { recursive: true, force: true });
+  removeScratch(base);
 });
 
 describe("resolveOutputStyle", () => {

@@ -3,16 +3,17 @@ import { type FileHandle, open, unlink } from "node:fs/promises";
 const BACKWARD_SCAN_CHUNK_BYTES = 256 * 1024;
 const FORWARD_SCAN_CHUNK_BYTES = 1024 * 1024;
 const MAX_LINE_BYTES = 32 * 1024 * 1024;
-const TITLE_LINE_MAX_BYTES = 64 * 1024;
+const METADATA_LINE_MAX_BYTES = 64 * 1024;
 const NEWLINE_BYTE = 0x0a;
 const TAIL_SPLICE_CHUNK_BYTES = 4 * 1024 * 1024;
 
-const TITLE_PREFIXES = ['{"type":"ai-title"', '{"type":"custom-title"'] as const;
+/** Lines about the session rather than its conversation; a cut or a rewrite keeps the last of each. */
+const METADATA_LINE_TYPES = ["ai-title", "custom-title", "archive", "last-client"] as const;
+export type MetadataLineType = (typeof METADATA_LINE_TYPES)[number];
+const METADATA_LINE_PREFIXES = METADATA_LINE_TYPES.map((type) => `{"type":"${type}"`);
 
-export function titleLineType(line: string): "ai-title" | "custom-title" | null {
-  if (line.startsWith('{"type":"ai-title"')) return "ai-title";
-  if (line.startsWith('{"type":"custom-title"')) return "custom-title";
-  return null;
+export function metadataLineType(line: string): MetadataLineType | null {
+  return METADATA_LINE_TYPES.find((type) => line.startsWith(`{"type":"${type}"`)) ?? null;
 }
 
 export function parseLineEnvelope(line: string): Record<string, unknown> | null {
@@ -152,7 +153,7 @@ async function readLineAt(
   return { start, end, text };
 }
 
-export async function collectTitleLines(
+export async function collectMetadataLines(
   handle: FileHandle,
   range: { start: number; end: number },
 ): Promise<string[]> {
@@ -168,30 +169,31 @@ export async function collectTitleLines(
       const slice = chunk.subarray(cursor, nl === -1 ? chunk.length : nl);
       if (pending !== null) {
         pending = pending.length === 0 ? slice : Buffer.concat([pending, slice]);
-        if (pending.length > TITLE_LINE_MAX_BYTES || !isTitleCandidate(pending)) pending = null;
+        if (pending.length > METADATA_LINE_MAX_BYTES || !isMetadataCandidate(pending))
+          pending = null;
       }
       if (nl === -1) break;
-      if (pending !== null && pending.length > 0) recordTitleLine(lastByPrefix, pending);
+      if (pending !== null && pending.length > 0) recordMetadataLine(lastByPrefix, pending);
       pending = Buffer.alloc(0);
       cursor = nl + 1;
     }
     pos = to;
   }
-  if (pending !== null && pending.length > 0) recordTitleLine(lastByPrefix, pending);
+  if (pending !== null && pending.length > 0) recordMetadataLine(lastByPrefix, pending);
   return [...lastByPrefix.values()];
 }
 
-function isTitleCandidate(buf: Buffer): boolean {
-  for (const prefix of TITLE_PREFIXES) {
+function isMetadataCandidate(buf: Buffer): boolean {
+  for (const prefix of METADATA_LINE_PREFIXES) {
     const cmp = Math.min(buf.length, prefix.length);
     if (buf.toString("utf8", 0, cmp) === prefix.slice(0, cmp)) return true;
   }
   return false;
 }
 
-function recordTitleLine(lastByPrefix: Map<string, string>, buf: Buffer): void {
+function recordMetadataLine(lastByPrefix: Map<string, string>, buf: Buffer): void {
   const line = buf.toString("utf8");
-  for (const prefix of TITLE_PREFIXES) {
+  for (const prefix of METADATA_LINE_PREFIXES) {
     if (line.startsWith(prefix)) {
       lastByPrefix.set(prefix, line);
       return;
@@ -199,13 +201,16 @@ function recordTitleLine(lastByPrefix: Map<string, string>, buf: Buffer): void {
   }
 }
 
+/** Rewrites one transcript line; null drops the line and its newline. */
+export type LinePatch = (line: string) => string | null;
+
 export interface TailSpliceRequest {
   path: string;
   truncateAt: number;
   head: Buffer;
   tailStart: number;
   fileSize: number;
-  patchLine?: (line: string) => string;
+  patchLine?: LinePatch;
 }
 
 export async function spliceTailStreaming(
@@ -217,10 +222,13 @@ export async function spliceTailStreaming(
   try {
     if (request.head.length > 0) writer.write(request.head);
     let carry = "";
+    const decoder = new TextDecoder();
     let pos = request.tailStart;
     while (pos < request.fileSize) {
       const to = Math.min(request.fileSize, pos + TAIL_SPLICE_CHUNK_BYTES);
-      const chunk = (await readRange(handle, { start: pos, end: to })).toString("utf8");
+      const chunk = decoder.decode(await readRange(handle, { start: pos, end: to }), {
+        stream: true,
+      });
       const combined = carry + chunk;
       const lastNewline = combined.lastIndexOf("\n");
       if (lastNewline === -1) {
@@ -232,6 +240,7 @@ export async function spliceTailStreaming(
       }
       pos = to;
     }
+    carry += decoder.decode();
     if (carry.length > 0) writer.write(patchSegment(carry, request.patchLine));
     await writer.end();
 
@@ -254,11 +263,16 @@ export async function spliceTailStreaming(
   }
 }
 
-function patchSegment(segment: string, patchLine: ((line: string) => string) | undefined): string {
+export function patchSegment(segment: string, patchLine: LinePatch | undefined): string {
   if (!patchLine) return segment;
   const endsWithNewline = segment.endsWith("\n");
   const body = endsWithNewline ? segment.slice(0, -1) : segment;
-  const patched = body.split("\n").map(patchLine).join("\n");
+  const kept = body.split("\n").flatMap((line) => {
+    const patched = patchLine(line);
+    return patched === null ? [] : [patched];
+  });
+  if (kept.length === 0) return "";
+  const patched = kept.join("\n");
   return endsWithNewline ? `${patched}\n` : patched;
 }
 

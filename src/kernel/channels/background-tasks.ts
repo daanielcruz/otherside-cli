@@ -2,10 +2,7 @@ export type BackgroundTaskState = "running" | "completed" | "error" | "killed";
 
 export interface BackgroundTaskSnapshot {
   id: string;
-  subject?: string;
   status: BackgroundTaskState;
-  owner?: string | null;
-  blockedBy?: readonly string[];
   isBackgrounded?: boolean;
   parentToolCallId?: string;
   agentName?: string;
@@ -18,8 +15,6 @@ export interface BackgroundTaskSnapshot {
 }
 
 export interface BackgroundTaskProvider {
-  list(): BackgroundTaskSnapshot[];
-  subscribe(fn: () => void): () => void;
   subscribeCompletion(fn: (task: BackgroundTaskSnapshot) => void): () => void;
 }
 
@@ -34,14 +29,6 @@ function requireBackgroundTaskProvider(): BackgroundTaskProvider {
     throw new Error("Background task provider is not registered");
   }
   return provider;
-}
-
-export function listBackgroundTasks(): BackgroundTaskSnapshot[] {
-  return requireBackgroundTaskProvider().list();
-}
-
-export function subscribeBackgroundTasks(fn: () => void): () => void {
-  return requireBackgroundTaskProvider().subscribe(fn);
 }
 
 export function subscribeBackgroundTaskCompletion(

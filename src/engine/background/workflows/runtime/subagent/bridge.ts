@@ -5,11 +5,6 @@ import { createWorkflowCombinators } from "./combinators.ts";
 
 export { setWorkflowForkRunnerForTests } from "./agent-execution.ts";
 export {
-  resolveEffectiveTier,
-  resolveWorkflowAgentModelContext,
-  resolveWorkflowAgentModelContextDetailed,
-} from "./agent-routing.ts";
-export {
   WORKFLOW_MAX_AGENTS,
   WORKFLOW_MAX_PARALLEL_ITEMS,
   type WorkflowAgentEvent,
@@ -24,8 +19,23 @@ export async function createWorkflowSubagentBridge(
   const cacheReplay = createWorkflowCacheReplay();
   const execution = createWorkflowAgentExecution(options, cacheReplay);
   const combinators = createWorkflowCombinators(options, cacheReplay);
+  let closed = false;
+  const pending = new Set<Promise<unknown>>();
   return {
-    agent: execution.runAgent,
+    close: async () => {
+      closed = true;
+      await Promise.allSettled([...pending]);
+    },
+    agent: (prompt, agentOptions) => {
+      if (closed) return Promise.reject(new Error("Workflow bridge is closed."));
+      const work = execution.runAgent(prompt, agentOptions);
+      pending.add(work);
+      void work.then(
+        () => pending.delete(work),
+        () => pending.delete(work),
+      );
+      return work;
+    },
     parallel: combinators.runParallel,
     pipeline: combinators.runPipeline,
     agentCount: execution.agentCount,

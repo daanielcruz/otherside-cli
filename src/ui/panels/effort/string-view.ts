@@ -1,47 +1,51 @@
-import { setEffortFeedback } from "@/commands/handlers/effort.ts";
+import { setEffortFeedback, ultracodeFeedback } from "@/commands/handlers/effort.ts";
 import { isWorkflowEnabled } from "@/engine/background/workflows/runtime/gate.ts";
-import { effortLevelsForModel } from "@/engine/model/catalog.ts";
+import { EFFORT_MAX_WARNING, effortLevelsForModel } from "@/engine/model/catalog.ts";
 import { loadConfigSync, updateConfig } from "@/kernel/config/config.ts";
 import type { EffortLevel } from "@/kernel/std/types/effort.ts";
-import type { ProviderId } from "@/kernel/std/types/provider-ids.ts";
-import { overlayStack } from "@/store/overlay-stack/index.ts";
 import { applyBrokerEvent } from "@/store/subscribers/broker.ts";
 import { recordPanelCommitRef } from "@/store/turn-run/index.ts";
 import type { KeyEventData } from "@/terminal-runtime/input/key-decoder.js";
 import type { StringViewContext } from "@/terminal-runtime/string-view/component.js";
+import { wrapProse } from "@/terminal-runtime/text/ansi-wrap.js";
+import { stringWidth } from "@/terminal-runtime/text/cell-width.js";
 import { renderTextWithStyles } from "@/terminal-runtime/text/color-codes.js";
 import { readStringViewBrokerState } from "@/ui/chrome/status/string-view-state.ts";
-import { type FooterPanelSpec, renderFooterPanel } from "@/ui/chrome/string-view-panel.ts";
+import {
+  FALLBACK_TERMINAL_ROWS,
+  type FooterPanelSpec,
+  footerPanelBodyBudget,
+  footerPanelScrollState,
+  panelContentWidth,
+  renderFooterPanel,
+  scrollKeyAction,
+} from "@/ui/chrome/string-view-panel.ts";
 import type { StringViewPanel } from "@/ui/panels/string-view-types.ts";
 import { effortColor } from "@/ui/theme/effort-color.ts";
 import { Color, Glyph } from "@/ui/theme/theme.ts";
 
-const TRACK_WIDTH_DEFAULT = 42;
-const ULTRACODE_LABEL = "ultracode";
-const DEFAULT_LABEL = "default";
-const LABEL_MIN_GAP = 1;
+const LABEL_GAPS = [5, 5, 5, 6];
+const MODE_WIDTH = 14;
+const MODE_GAP = 6;
+const MODE_DESCRIPTION = "Ultracode: dynamic workflows on every task";
+const HINT = "←/→ to adjust · Enter to confirm · s for this session only · Esc to cancel";
 
-type SliderLevel = EffortLevel | typeof ULTRACODE_LABEL | typeof DEFAULT_LABEL;
-type SliderLayout = { positions: number[]; trackWidth: number };
-
-/**
- * Effort selector on the string model — a Speed↔Intelligence slider whose marker
- * moves with ←/→ (and ↑/↓). Enter applies: a real level updates the session broker
- * state and persists `effortLevel`; `ultracode` opens its sub-overlay when the model
- * has effort levels, else flips the session flag. Escape closes.
- */
 class EffortPanel implements StringViewPanel {
   private ctx: StringViewContext | undefined;
-  private readonly levels: SliderLevel[];
-  private readonly layout: SliderLayout;
+  private readonly levels: EffortLevel[];
+  private readonly ultracodeAvailable: boolean;
+  private ultracode: boolean;
   private idx: number;
+  private scrollOffset = 0;
+  private maxScrollOffset = 0;
+  private scrollPageSize = 1;
 
   constructor(private readonly close: () => void) {
     const state = readStringViewBrokerState();
-    const ultracodeAvailable = isWorkflowEnabled(loadConfigSync());
-    this.levels = buildLevels(state.model, state.provider, ultracodeAvailable);
-    this.idx = resolveInitialIdx(this.levels, state.effort, state.ultracode === true);
-    this.layout = sliderLayout(this.levels);
+    this.ultracodeAvailable = isWorkflowEnabled(loadConfigSync());
+    this.ultracode = state.ultracode === true;
+    this.levels = effortLevelsForModel({ provider: state.provider, model: state.model });
+    this.idx = Math.max(0, state.effort ? this.levels.indexOf(state.effort) : 0);
   }
 
   mount(ctx: StringViewContext): void {
@@ -54,46 +58,116 @@ class EffortPanel implements StringViewPanel {
   }
 
   render(width: number): string[] {
+    const contentWidth = panelContentWidth(width);
+    const layout = sliderLayout(this.levels);
+    const horizontal =
+      this.levels.length > 0 &&
+      this.ultracodeAvailable &&
+      contentWidth >= layout.width + MODE_GAP + MODE_WIDTH;
+    const groupWidth = layout.width + (horizontal ? MODE_GAP + MODE_WIDTH : 0);
+    const sliderInset = Math.max(2, Math.ceil((width - groupWidth) / 2));
+    const indent = " ".repeat(sliderInset);
+    const mode = `Ultracode  ${this.ultracode ? "on" : "off"}`;
     const body: string[] = [];
-    if (this.levels.length === 0) {
+
+    if (this.levels.length > 0) {
+      body.push(`${indent}Faster${" ".repeat(Math.max(1, layout.width - 13))}Smarter`);
+      const marker = layout.positions[this.idx] ?? 0;
+      const track = Array.from({ length: layout.width }, (_, col) =>
+        col === marker ? "▲" : Glyph.boxHLine,
+      ).join("");
+      const modeGap = " ".repeat(MODE_GAP);
+      body.push(`${indent}${track}${horizontal ? modeGap + mode : ""}`);
       body.push(
-        renderTextWithStyles("no effort controls for this provider", { color: Color.muted }),
+        `${indent}${labelLine(this.levels, this.idx)}${horizontal ? modeGap + muted("Tab to toggle") : ""}`,
       );
-    } else {
-      if (!isTwoPositionSelector(this.levels)) {
-        body.push(
-          ` ${renderTextWithStyles(header(this.layout.trackWidth), { color: Color.muted })}`,
-        );
+      body.push(this.ultracode ? indent + muted(MODE_DESCRIPTION) : "");
+      if (this.levels[this.idx] === "max") {
+        const warning = wrapProse(EFFORT_MAX_WARNING, contentWidth).map((line) => line.trimEnd());
+        const warningWidth = Math.max(...warning.map((line) => stringWidth(line)));
+        const warningIndent = " ".repeat(Math.max(2, Math.ceil((width - warningWidth) / 2)));
+        for (const line of warning) body.push(warningIndent + muted(line));
       }
-      body.push(` ${renderTextWithStyles(track(this.idx, this.layout), { color: Color.text })}`);
-      body.push(` ${labelLine(this.levels, this.layout, this.idx)}`);
     }
 
+    if (this.ultracodeAvailable && !horizontal) {
+      if (this.levels.length > 0) body.push("");
+      const modeIndent = " ".repeat(Math.max(2, Math.floor((width - MODE_WIDTH) / 2)));
+      body.push(modeIndent + mode, modeIndent + muted("Tab to toggle"));
+      if (this.levels.length === 0 && this.ultracode) {
+        body.push(
+          " ".repeat(Math.max(2, Math.floor((width - MODE_DESCRIPTION.length) / 2))) +
+            muted(MODE_DESCRIPTION),
+        );
+      }
+    }
+    if (this.levels.length === 0 && !this.ultracodeAvailable) {
+      body.push(`  ${muted("no effort controls for this provider")}`);
+    }
+    body.push("");
+    for (const line of wrapProse(HINT, contentWidth)) body.push(`  ${muted(line)}`);
+
+    const maxRows = this.ctx?.terminalRows?.() ?? FALLBACK_TERMINAL_ROWS;
     const spec: FooterPanelSpec = {
       command: "/effort",
       title: "Effort",
-      footerHints: [
-        ["←/→", "to change effort"],
-        ["Enter", "to confirm"],
-        ["Esc", "to close"],
-      ],
+      bodyPaddingX: 0,
+      maxRows,
+      scrollOffset: this.scrollOffset,
       body,
     };
+    const budget = footerPanelBodyBudget(spec, maxRows, width);
+    if (body.length > budget && this.levels.length > 0) {
+      // Keep the slider track and current level visible on short terminals.
+      const trackLine = body[1]!;
+      const levelLine = body[2]!;
+      spec.body =
+        budget === 1
+          ? [levelLine]
+          : budget <= 3
+            ? [trackLine, levelLine]
+            : [trackLine, levelLine, ...body.slice(3)];
+    }
+    const scroll = footerPanelScrollState(spec, width);
+    this.scrollOffset = scroll.offset;
+    this.maxScrollOffset = scroll.maxOffset;
+    this.scrollPageSize = scroll.pageSize;
+    spec.scrollOffset = this.scrollOffset;
     return renderFooterPanel(spec, width);
   }
 
   handleKey(key: KeyEventData): void {
+    if (key.isPasted) return;
+    const nextScroll = scrollKeyAction(key, {
+      offset: this.scrollOffset,
+      maxOffset: this.maxScrollOffset,
+      pageSize: this.scrollPageSize,
+    });
+    if (nextScroll !== undefined && nextScroll !== this.scrollOffset) {
+      this.scrollOffset = nextScroll;
+      this.ctx?.requestRender();
+      return;
+    }
+    if (key.ctrl || key.meta) return;
+    if (key.sequence === "s") {
+      this.commit(false);
+      return;
+    }
     switch (key.name) {
-      case "up":
       case "left":
         this.move(-1);
         return;
-      case "down":
       case "right":
         this.move(1);
         return;
+      case "tab":
+        if (this.ultracodeAvailable) {
+          this.ultracode = !this.ultracode;
+          this.ctx?.requestRender();
+        }
+        return;
       case "return":
-        this.activate();
+        this.commit(true);
         return;
       case "escape":
         this.close();
@@ -106,136 +180,72 @@ class EffortPanel implements StringViewPanel {
     this.ctx?.requestRender();
   }
 
-  private activate(): void {
+  private commit(persistDefault: boolean): void {
     const level = this.levels[this.idx];
-    if (level === undefined) return;
     const state = readStringViewBrokerState();
-
-    if (level === ULTRACODE_LABEL) {
-      if (effortLevelsForModel({ provider: state.provider, model: state.model }).length > 0) {
-        this.close();
-        overlayStack.open("ultracode-effort");
-        return;
+    if (this.ultracode) {
+      applyBrokerEvent(
+        { kind: "set_ultracode", enabled: true, ...(level ? { effort: level } : {}) },
+        { ultracode: true, effort: level ?? null },
+      );
+      if (level) {
+        void updateConfig((config) => {
+          config.ultracodeEffort = level;
+        });
       }
-      applyBrokerEvent({ kind: "set_ultracode", enabled: true }, { ultracode: true });
-      if (state.ultracode !== true) recordPanelCommitRef.current("effort", "ultracode");
-      this.close();
-      return;
-    }
-
-    if (level === DEFAULT_LABEL) {
+      if (state.ultracode !== true || state.effort !== level) {
+        const feedback =
+          level && state.effort !== level
+            ? setEffortFeedback(level, false)
+            : ultracodeFeedback(true, level ?? null);
+        recordPanelCommitRef.current("effort", feedback);
+      }
+    } else if (level) {
+      applyBrokerEvent({ kind: "set_effort", effort: level }, { effort: level, ultracode: false });
+      if (persistDefault) {
+        void updateConfig((config) => {
+          config.effortLevel = level;
+        });
+      }
+      if (state.effort !== level || state.ultracode === true) {
+        recordPanelCommitRef.current("effort", setEffortFeedback(level, persistDefault));
+      }
+    } else if (state.ultracode === true) {
       applyBrokerEvent({ kind: "set_ultracode", enabled: false }, { ultracode: false });
-      if (state.ultracode === true) recordPanelCommitRef.current("effort", "ultracode off");
-      this.close();
-      return;
-    }
-
-    applyBrokerEvent({ kind: "set_effort", effort: level }, { effort: level, ultracode: false });
-    void updateConfig((config) => {
-      config.effortLevel = level;
-    });
-    if (state.effort !== level || state.ultracode === true) {
-      recordPanelCommitRef.current("effort", setEffortFeedback(level));
+      recordPanelCommitRef.current("effort", ultracodeFeedback(false, null));
     }
     this.close();
   }
 }
 
-function buildLevels(
-  model: string,
-  provider: ProviderId,
-  ultracodeAvailable: boolean,
-): SliderLevel[] {
-  const levels = effortLevelsForModel({ provider, model });
-  if (levels.length === 0) {
-    return ultracodeAvailable ? [DEFAULT_LABEL, ULTRACODE_LABEL] : [];
-  }
-  return ultracodeAvailable ? [...levels, ULTRACODE_LABEL] : levels;
+function muted(text: string): string {
+  return renderTextWithStyles(text, { color: Color.muted });
 }
 
-function resolveInitialIdx(
-  levels: SliderLevel[],
-  effort: EffortLevel | null,
-  ultracodeActive: boolean,
-): number {
-  if (ultracodeActive) {
-    const ultracodeIdx = levels.indexOf(ULTRACODE_LABEL);
-    if (ultracodeIdx >= 0) return ultracodeIdx;
-  }
-  const effortIdx = effort !== null ? levels.indexOf(effort) : -1;
-  return Math.max(0, effortIdx);
-}
-
-function isTwoPositionSelector(levels: SliderLevel[]): boolean {
-  return levels.length === 2 && levels[0] === DEFAULT_LABEL && levels[1] === ULTRACODE_LABEL;
-}
-
-function header(trackWidth: number): string {
-  const gap = Math.max(1, trackWidth - "Speed".length - "Intelligence".length);
-  return `Speed${" ".repeat(gap)}Intelligence`;
-}
-
-function track(idx: number, layout: SliderLayout): string {
-  const marker = layout.positions[Math.max(0, Math.min(idx, layout.positions.length - 1))] ?? 0;
-  return Array.from({ length: layout.trackWidth }, (_, index) =>
-    index === marker ? "▲" : Glyph.boxHLine,
-  ).join("");
-}
-
-function labelLine(levels: SliderLevel[], layout: SliderLayout, idx: number): string {
-  let cursor = 0;
-  let line = "";
+function sliderLayout(levels: EffortLevel[]): { width: number; positions: number[] } {
+  const positions: number[] = [];
+  let width = 0;
   levels.forEach((level, index) => {
-    const position = layout.positions[index] ?? 0;
-    const idealStart = Math.max(
-      0,
-      Math.min(layout.trackWidth - level.length, position - Math.floor(level.length / 2)),
-    );
-    // Never let labels collide — pack forward with a minimum gap if the ideal
-    // center would overlap the previous label (dense scales like ultra+ultracode).
-    const start = index === 0 ? idealStart : Math.max(idealStart, cursor + LABEL_MIN_GAP);
-    line += " ".repeat(Math.max(0, start - cursor));
-    line += renderTextWithStyles(level, {
-      color: index === idx ? effortColor(level) : Color.muted,
-      bold: index === idx,
-    });
-    cursor = start + level.length;
+    if (index > 0) width += LABEL_GAPS[index - 1] ?? 1;
+    positions.push(width + Math.floor((level.length - 1) / 2));
+    width += level.length;
   });
-  return line;
+  return { width: Math.max(width, 14), positions };
 }
 
-function sliderLayout(levels: SliderLevel[]): SliderLayout {
-  if (levels.length === 0) return { positions: [], trackWidth: TRACK_WIDTH_DEFAULT };
-  if (levels.length === 1) {
-    const width = Math.max(TRACK_WIDTH_DEFAULT, levels[0]?.length ?? 0);
-    return { positions: [Math.floor(width / 2)], trackWidth: width };
-  }
-
-  // Pack labels left-to-right with a minimum gap so they never collide, then
-  // expand to at least TRACK_WIDTH_DEFAULT by distributing leftover space evenly
-  // into the gaps (keeps the Speed↔Intelligence track readable).
-  const widths = levels.map((level) => level.length);
-  const minContent = widths.reduce((sum, w) => sum + w, 0) + LABEL_MIN_GAP * (levels.length - 1);
-  const trackWidth = Math.max(TRACK_WIDTH_DEFAULT, minContent);
-  const gapCount = levels.length - 1;
-  const baseExtra = Math.floor((trackWidth - minContent) / gapCount);
-  let remainder = (trackWidth - minContent) % gapCount;
-
-  const starts: number[] = [];
-  let cursor = 0;
-  for (let index = 0; index < levels.length; index++) {
-    starts.push(cursor);
-    const width = widths[index] ?? 0;
-    if (index < gapCount) {
-      const gap = LABEL_MIN_GAP + baseExtra + (remainder > 0 ? 1 : 0);
-      if (remainder > 0) remainder -= 1;
-      cursor += width + gap;
-    } else {
-      cursor += width;
-    }
-  }
-  const positions = starts.map((start, index) => start + Math.floor((widths[index] ?? 0) / 2));
-  return { positions, trackWidth };
+function labelLine(levels: EffortLevel[], idx: number): string {
+  return levels
+    .map((level, index) => {
+      const gap = index === 0 ? "" : " ".repeat(LABEL_GAPS[index - 1] ?? 1);
+      return (
+        gap +
+        renderTextWithStyles(level, {
+          color: index === idx ? effortColor(level) : Color.muted,
+          bold: index === idx,
+        })
+      );
+    })
+    .join("");
 }
 
 export function createEffortPanel(close: () => void): StringViewPanel {

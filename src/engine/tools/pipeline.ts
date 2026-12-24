@@ -5,10 +5,14 @@ import { isWriteEscapingWorktree } from "@/engine/background/subagents/worktree.
 import { QuotaExhaustedError } from "@/engine/providers/_shared/retry.ts";
 import { TOOL_RESULT_INTERRUPTED } from "@/engine/queue/runtime/interruption-text.ts";
 import { formatValidationError } from "@/engine/tools/_infra/format.ts";
-import { validateToolInput } from "@/engine/tools/_infra/validate.ts";
+import { validateToolInput, withSchemaDefaults } from "@/engine/tools/_infra/validate.ts";
+import StructuredOutputSchema from "@/harness/tools/StructuredOutput/tool.json" with {
+  type: "json",
+};
 import { appendPostToolUseFeedback } from "@/kernel/hooks/handler.ts";
 import type { HookHandler } from "@/kernel/hooks/index.ts";
 import { isMcpToolName } from "@/kernel/mcp/index.ts";
+import { resolveCompletedMcpAuthentication } from "@/kernel/mcp/runtime/manager.ts";
 import type { ToolCall, ToolResult } from "@/kernel/std/types/message.ts";
 import type { RequestContext, ScopedToolHandler } from "@/kernel/std/types/request.ts";
 import { schemaNotSentHint } from "./deferred.ts";
@@ -28,6 +32,11 @@ export type PermissionDecision =
       message: string;
       /** The user turned the call down without directions: the turn stops with it. */
       stopsTurn?: true;
+      /**
+       * The user turned the call down at its prompt without directions: the rest of its
+       * response does not run.
+       */
+      declinedByUser?: true;
     };
 
 export interface PipelineDeps {
@@ -35,7 +44,9 @@ export interface PipelineDeps {
   hooks: HookHandler[];
 }
 
-type Verdict = { kind: "allow" } | { kind: "deny"; message: string; stopsTurn?: true };
+type Verdict =
+  | { kind: "allow" }
+  | { kind: "deny"; message: string; stopsTurn?: true; declinedByUser?: true };
 
 type PreToolUseHookOutcome = Awaited<ReturnType<NonNullable<HookHandler["preToolUse"]>>>;
 
@@ -73,7 +84,22 @@ function combineHookPermission(
 export const PERMISSION_DENIED_MESSAGE = "permission denied";
 
 function handlerFor(callName: string, ctx: RequestContext): ScopedToolHandler | undefined {
-  return ctx.scopedToolHandlers?.get(callName) ?? registry.get(callName);
+  const handler = ctx.scopedToolHandlers?.get(callName) ?? registry.get(callName);
+  // A model can repeat a Workflow call from history even after the opt-in expired.
+  if (handler?.schema.name === "Workflow" && !ctx.declaredToolNames?.has("Workflow")) {
+    return undefined;
+  }
+  return handler;
+}
+
+function unavailableToolResult(call: ToolCall): ToolResult {
+  return (
+    resolveCompletedMcpAuthentication(call) ?? {
+      tool_use_id: call.id,
+      content: `unknown tool: ${call.name}`,
+      is_error: true,
+    }
+  );
 }
 
 async function decide(call: ToolCall, ctx: RequestContext, deps: PipelineDeps): Promise<Verdict> {
@@ -111,6 +137,38 @@ function coerceCallInput(call: ToolCall, ctx: RequestContext): ToolCall {
   const coerced = handler.coerceInput(call.input);
   if (coerced === call.input) return call;
   return { ...call, input: coerced };
+}
+
+/**
+ * A server's tool and a StructuredOutput held to the caller's own schema take
+ * their input as it came: no default the schema declares is filled.
+ */
+function inputPassesThrough(name: string): boolean {
+  return isMcpToolName(name) || name === StructuredOutputSchema.name;
+}
+
+/**
+ * An Edit without `replace_all` keeps the key absent, though its schema declares a
+ * default, and Edit reads it as false.
+ */
+const DEFAULTS_LEFT_ABSENT: ReadonlyMap<string, ReadonlySet<string>> = new Map([
+  ["Edit", new Set(["replace_all"])],
+]);
+
+// Defaults are filled before anything else sees a call's input, so a property the
+// model left out arrives filled: validation never reports it missing, and hooks, permission and the
+// handler all get the default.
+function withDeclaredDefaults(call: ToolCall, ctx: RequestContext): ToolCall {
+  if (inputPassesThrough(call.name)) return call;
+  const handler = handlerFor(call.name, ctx);
+  if (!handler) return call;
+  const input = withSchemaDefaults(
+    handler.schema.inputSchema,
+    call.input,
+    DEFAULTS_LEFT_ABSENT.get(call.name),
+  );
+  if (input === call.input) return call;
+  return { ...call, input };
 }
 
 // Input-shape validation and worktree-escape checks are pre-hook preconditions,
@@ -172,6 +230,7 @@ async function resolvePermissionDecision(
       content: verdict.message,
       is_error: true,
       ...(verdict.stopsTurn ? { stopsTurn: true as const } : {}),
+      ...(verdict.declinedByUser ? { declinedByUser: true as const } : {}),
     };
   }
   // Permission can resolve at the same time as turn cancellation. Never let an
@@ -182,7 +241,30 @@ async function resolvePermissionDecision(
   return null;
 }
 
+/**
+ * Runs one call through its checks, hooks and handler. Whatever throws on the way is
+ * that call's own failure: it comes back to the model as the tool's error result and
+ * the turn goes on. Only an exhausted quota leaves, since it ends the turn.
+ */
 export async function dispatch(
+  rawCall: ToolCall,
+  ctx: RequestContext,
+  deps: PipelineDeps,
+): Promise<ToolResult> {
+  try {
+    return await dispatchCall(rawCall, ctx, deps);
+  } catch (err) {
+    if (err instanceof QuotaExhaustedError) throw err;
+    const message = err instanceof Error ? err.message : String(err ?? "unknown error");
+    return {
+      tool_use_id: rawCall.id,
+      content: `<tool_use_error>Error calling tool (${rawCall.name}): ${message}</tool_use_error>`,
+      is_error: true,
+    };
+  }
+}
+
+async function dispatchCall(
   rawCall: ToolCall,
   ctx: RequestContext,
   deps: PipelineDeps,
@@ -205,7 +287,7 @@ export async function dispatch(
       content: "Raw stream replay suppressed tool execution.",
     };
   }
-  const call = coerceCallInput(rawCall, ctx);
+  const call = withDeclaredDefaults(coerceCallInput(rawCall, ctx), ctx);
   const preconditionFailure = await validatePreconditions(call, rawCall.input, ctx);
   if (preconditionFailure) return preconditionFailure;
 
@@ -236,22 +318,22 @@ export async function dispatch(
   }
   current = coerceCallInput(current, ctx);
 
+  // A vanished tool has nothing to approve. Its error must not become a denial.
+  if (!handlerFor(current.name, ctx)) return unavailableToolResult(current);
+
   // Permission is asked exactly once, after hooks have had their say, so a
   // hook that blocks or rewrites the call is honored before the user is ever
   // prompted.
   const permissionFailure = await resolvePermissionDecision(current, ctx, deps, hookPermission);
+  if (permissionFailure && ctx.abortSignal?.aborted) return permissionFailure;
+
+  // Approval can yield while a reconnect publishes a different catalog.
+  const handler = handlerFor(current.name, ctx);
+  if (!handler) return unavailableToolResult(current);
   if (permissionFailure) return permissionFailure;
 
-  const handler = handlerFor(current.name, ctx);
-  if (!handler) {
-    return {
-      tool_use_id: call.id,
-      content: `unknown tool: ${current.name}`,
-      is_error: true,
-    };
-  }
-
   let result: ToolResult;
+  ctx.onExecutionStart?.();
   try {
     result = await handler.run(current, ctx);
   } catch (err) {

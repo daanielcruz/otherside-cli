@@ -1,4 +1,7 @@
 import { providerEndpoint } from "@/devtools/config.ts";
+import type { QuotaSubject } from "@/engine/accounts/quota-account.ts";
+import { type SessionSignIn, STANDARD_SIGN_IN } from "@/engine/accounts/session-sign-in.ts";
+import { signInConnectionInit } from "@/engine/providers/_shared/connection.ts";
 import { saveProviderPlan } from "@/engine/providers/_shared/plan.ts";
 import { usageFetchSignal } from "@/engine/providers/_shared/usage-fetch.ts";
 import { currentApiKey } from "@/engine/providers/minimax/auth.ts";
@@ -17,9 +20,12 @@ const QUOTA_URL = providerEndpoint(
 const UNLIMITED_WEEKLY_STATUS = 3;
 const FULL_PERCENT = 100;
 
-export async function fetchMinimaxUsage(): Promise<PlanQuotaData | null> {
-  const apiKey = await currentApiKey();
+export async function fetchMinimaxUsage(
+  signIn: SessionSignIn = STANDARD_SIGN_IN,
+): Promise<PlanQuotaData | null> {
+  const apiKey = await currentApiKey(signIn);
   const resp = await fetch(QUOTA_URL, {
+    ...signInConnectionInit("minimax", signIn),
     method: "GET",
     headers: {
       Authorization: `Bearer ${apiKey}`,
@@ -32,12 +38,15 @@ export async function fetchMinimaxUsage(): Promise<PlanQuotaData | null> {
     throw new Error(`HTTP ${resp.status}: ${truncateEllipsis(text, 240)}`);
   }
   const parsed = parseMinimaxUsagePayload(await resp.json());
-  if (parsed?.level) void saveProviderPlan("minimax", parsed.level);
+  if (signIn.kind === "standard" && parsed?.level) void saveProviderPlan("minimax", parsed.level);
   return parsed;
 }
 
-export function applyMinimaxQuotaWarning(usage: PlanQuotaData | null): void {
-  applyPlanQuotaWarning("minimax", usage, "MiniMax");
+export function applyMinimaxQuotaWarning(
+  usage: PlanQuotaData | null,
+  subject: QuotaSubject = "minimax",
+): void {
+  applyPlanQuotaWarning(subject, usage, "MiniMax");
 }
 
 export function parseMinimaxUsagePayload(value: unknown): PlanQuotaData | null {

@@ -1,7 +1,7 @@
 import { b64uEncode, wrapEnvBroadcast } from "@/backend/shared/e2ee.ts";
 import type { BroadcastFrame } from "@/backend/shared/realtime.ts";
 import type { UsageSnapshot } from "@/kernel/storage/provider-usage.ts";
-import type { AvailableModelsProviders } from "./snapshot.ts";
+import type { AvailableModelsProviders, PanelCommand } from "./snapshot.ts";
 
 const ENC = new TextEncoder();
 
@@ -12,29 +12,29 @@ export type EnvBroadcastEntries = {
 };
 
 export interface EnvBroadcastDeps {
-  peers: Array<{ deviceId: string; pub: Uint8Array }>;
+  recipients: Array<{ deviceId: string; pub: Uint8Array }>;
   senderPriv: Uint8Array;
   senderDeviceId: string;
   salt: Uint8Array;
 }
 
 // Every env-channel broadcast shares the same encrypted envelope: the
-// plaintext wrapped once per peer, addressed by device id, under one salt.
+// plaintext wrapped once per recipient, addressed by its id, under one salt.
 export function buildEncryptedEnvBroadcast(
   event: string,
   plaintext: Uint8Array,
   deps: EnvBroadcastDeps,
 ): BroadcastFrame {
-  const entries = deps.peers.map((peer) => {
+  const entries = deps.recipients.map((recipient) => {
     const wrapped = wrapEnvBroadcast({
       senderPriv: deps.senderPriv,
-      recipientPub: peer.pub,
+      recipientPub: recipient.pub,
       salt: deps.salt,
       senderDeviceId: deps.senderDeviceId,
-      recipientDeviceId: peer.deviceId,
+      recipientDeviceId: recipient.deviceId,
       plaintext,
     });
-    return { device_id: peer.deviceId, n: wrapped.n, ct: wrapped.ct };
+    return { device_id: recipient.deviceId, n: wrapped.n, ct: wrapped.ct };
   });
   return {
     event,
@@ -42,10 +42,14 @@ export function buildEncryptedEnvBroadcast(
   };
 }
 
+// The relay accepts only known event names, and this is the snapshot the app
+// keeps per CLI, so the commands that open a panel here ride along with it.
 export function buildAvailableModelsBroadcast(
-  deps: EnvBroadcastDeps & { providers: AvailableModelsProviders },
+  deps: EnvBroadcastDeps & { providers: AvailableModelsProviders; panelCommands: PanelCommand[] },
 ): BroadcastFrame {
-  const plaintext = ENC.encode(JSON.stringify({ providers: deps.providers }));
+  const plaintext = ENC.encode(
+    JSON.stringify({ providers: deps.providers, panel_commands: deps.panelCommands }),
+  );
   return buildEncryptedEnvBroadcast("available_models", plaintext, deps);
 }
 

@@ -1,3 +1,6 @@
+import type { QuotaSubject } from "@/engine/accounts/quota-account.ts";
+import { type SessionSignIn, STANDARD_SIGN_IN } from "@/engine/accounts/session-sign-in.ts";
+import { signInConnectionInit } from "@/engine/providers/_shared/connection.ts";
 import { usageFetchSignal } from "@/engine/providers/_shared/usage-fetch.ts";
 import { currentTokens, forceRefreshTokens } from "@/engine/providers/xai/auth.ts";
 import {
@@ -26,33 +29,41 @@ interface BillingIdentity {
   accountId: string;
 }
 
-export async function fetchXaiUsage(): Promise<PlanQuotaData | null> {
-  const tokens = await currentTokens();
-  if (!tokens.accountId) throw new Error("xai billing requires an account identity");
+export async function fetchXaiUsage(
+  signIn: SessionSignIn = STANDARD_SIGN_IN,
+): Promise<PlanQuotaData | null> {
+  const tokens = await currentTokens(signIn);
+  if (!tokens.accountId) return null;
   let identity: BillingIdentity = { accessToken: tokens.accessToken, accountId: tokens.accountId };
+  const connection = signInConnectionInit("xai", signIn);
 
-  let resp = await fetchBilling(CREDITS_BILLING_URL, identity);
+  let resp = await fetchBilling(CREDITS_BILLING_URL, identity, connection);
   if (resp.status === 401) {
     // Reload first — another flow may have already refreshed; only hit the
     // OAuth endpoint when the stored token is the one the server rejected.
-    let newTokens = await currentTokens().catch(() => null);
+    let newTokens = await currentTokens(signIn).catch(() => null);
     if (!newTokens || newTokens.accessToken === tokens.accessToken) {
-      newTokens = await forceRefreshTokens(tokens).catch(() => null);
+      newTokens = await forceRefreshTokens(tokens, signIn).catch(() => null);
     }
     if (newTokens && newTokens.accessToken !== tokens.accessToken && newTokens.accountId) {
       identity = { accessToken: newTokens.accessToken, accountId: newTokens.accountId };
-      resp = await fetchBilling(CREDITS_BILLING_URL, identity);
+      resp = await fetchBilling(CREDITS_BILLING_URL, identity, connection);
     }
   }
   const credits = parseXaiBillingPayload(await parseXaiBillingResponse(resp));
   if (credits) return credits;
 
-  const monthly = await fetchBilling(MONTHLY_BILLING_URL, identity);
+  const monthly = await fetchBilling(MONTHLY_BILLING_URL, identity, connection);
   return parseXaiMonthlyBillingPayload(await parseXaiBillingResponse(monthly));
 }
 
-function fetchBilling(url: string, identity: BillingIdentity): Promise<Response> {
+function fetchBilling(
+  url: string,
+  identity: BillingIdentity,
+  connection: RequestInit,
+): Promise<Response> {
   return fetch(url, {
+    ...connection,
     method: "GET",
     headers: {
       Authorization: authHeaderValue(identity.accessToken),
@@ -76,8 +87,11 @@ async function parseXaiBillingResponse(resp: Response): Promise<unknown> {
   return resp.json();
 }
 
-export function applyXaiQuotaWarning(usage: PlanQuotaData | null): void {
-  applyPlanQuotaWarning("xai", usage, "xAI");
+export function applyXaiQuotaWarning(
+  usage: PlanQuotaData | null,
+  subject: QuotaSubject = "xai",
+): void {
+  applyPlanQuotaWarning(subject, usage, "xAI");
 }
 
 export function parseXaiBillingPayload(value: unknown): PlanQuotaData | null {

@@ -6,6 +6,7 @@ import {
 } from "@/engine/agents/inbox.ts";
 import { forkRouteFromRoutingField } from "@/engine/background/subagents/fork/route-override.ts";
 import { resumeForkWithMessage } from "@/engine/background/subagents/lifecycle.ts";
+import { get as getBackgroundTask } from "@/engine/background/tasks/background.ts";
 import type { ToolHandler } from "@/engine/tools/contract.ts";
 import SendMessageSchema from "@/harness/tools/SendMessage/tool.json" with { type: "json" };
 import type { ToolCall, ToolResult } from "@/kernel/std/types/message.ts";
@@ -26,6 +27,25 @@ function ok(toolUseId: string, payload: unknown): ToolResult {
   return { tool_use_id: toolUseId, content: JSON.stringify(payload) };
 }
 
+function recipientId(to: string, ctx: RequestContext): string {
+  if (to === "main") return ctx.sessionId;
+  if (to === "parent") return parentRecipientId(ctx);
+  return to;
+}
+
+/**
+ * The agent that spawned the caller while its run lasts: its task is running, or
+ * its record left memory while its inbox is still open. Once that run has ended,
+ * "parent" is main, where the caller's own completion goes too.
+ */
+function parentRecipientId(ctx: RequestContext): string {
+  const parentId = ctx.parentAgentOwnerId;
+  if (parentId === undefined) return ctx.sessionId;
+  const runs =
+    getBackgroundTask(parentId)?.status === "running" || resolveAgentId(parentId) !== null;
+  return runs ? parentId : ctx.sessionId;
+}
+
 export const SendMessage: ToolHandler = {
   schema: {
     name: SendMessageSchema.name,
@@ -42,7 +62,14 @@ export const SendMessage: ToolHandler = {
     const routing = forkRouteFromRoutingField(args.routing);
     if (!routing.ok) return err(call.id, routing.error);
 
-    const resolvedTargetId = resolveAgentId(to);
+    if (to === "parent" && ctx.agentId === undefined) {
+      return err(
+        call.id,
+        "SendMessage cannot target parent from the main conversation — it has no parent",
+      );
+    }
+    const target = recipientId(to, ctx);
+    const resolvedTargetId = resolveAgentId(target);
     const callerId = ctx.agentId ?? ctx.sessionId;
     if (resolvedTargetId === callerId) {
       const selfMsgErr =
@@ -57,7 +84,7 @@ export const SendMessage: ToolHandler = {
     // A routing field is a decision about the target's route, and the inbox
     // fast path cannot make it — such a message always goes through the
     // lifecycle, which owns the gate, the prompt, and the no-op warning.
-    const result = routing.route === undefined ? enqueue(to, message, replyTo, from) : null;
+    const result = routing.route === undefined ? enqueue(target, message, replyTo, from) : null;
     if (result?.delivered === true) {
       return ok(call.id, {
         delivered: true,
@@ -68,7 +95,7 @@ export const SendMessage: ToolHandler = {
     }
 
     const resumePrompt = addressedMessageText({ message, from, replyTo });
-    const resumed = await resumeForkWithMessage(to, resumePrompt, ctx, routing.route);
+    const resumed = await resumeForkWithMessage(target, resumePrompt, ctx, routing.route);
     if (resumed.delivered) {
       return ok(call.id, {
         delivered: true,

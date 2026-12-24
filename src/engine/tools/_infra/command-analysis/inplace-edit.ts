@@ -1,9 +1,10 @@
-import { isAbsolute, resolve } from "node:path/posix";
+import { resolve } from "node:path";
 import {
   isQuoted,
   tokenizeSegment,
   unquote,
 } from "@/engine/tools/_infra/command-analysis/shell-tokens.ts";
+import { pathFromShell } from "@/kernel/std/fs/shell-path.ts";
 
 const SEGMENT_SPLIT = /\s*(?:&&|\|\||;|\|)\s*/;
 const LEADING_ENV = /^[A-Z_][A-Z0-9_]*=\S*$/;
@@ -103,8 +104,7 @@ export function detectInplaceEditTargets(command: string, cwd: string): string[]
     if (trimmed.length === 0) continue;
     const targets = extractTargetsForSegment(trimmed);
     for (const t of targets) {
-      const abs = isAbsolute(t) ? t : resolve(cwd, t);
-      out.add(abs);
+      out.add(resolve(cwd, pathFromShell(t)));
     }
   }
   return Array.from(out);

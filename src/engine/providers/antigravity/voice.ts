@@ -1,5 +1,7 @@
-import http2 from "node:http2";
+import type { ClientHttp2Session } from "node:http2";
 import { providerEndpoint } from "@/devtools/config.ts";
+import { signInGuidance } from "@/engine/accounts/sign-in-guidance.ts";
+import { connectHttp2 } from "@/engine/transport/http2-session.ts";
 import type { VoiceTranscriber, VoiceTranscriberCallbacks } from "@/engine/voice/index.ts";
 import { currentTokens, resolveProjectId } from "./auth.ts";
 import { backendHost, userAgent } from "./fingerprint.ts";
@@ -30,13 +32,15 @@ async function audioModel(
   });
   if (!response.ok) {
     if (response.status === 403 && /insufficient authentication scopes/i.test(response.text)) {
-      throw new Error("Gemini voice needs additional Google authorization.");
+      throw new Error("Antigravity voice needs additional Google authorization.");
     }
     const suffix =
       response.status === 401 || response.status === 403
-        ? " — run `otherside login --provider antigravity` to grant voice access"
+        ? ` — ${signInGuidance("antigravity")} to grant voice access`
         : "";
-    throw new Error(`Gemini voice model discovery failed with HTTP ${response.status}${suffix}`);
+    throw new Error(
+      `Antigravity voice model discovery failed with HTTP ${response.status}${suffix}`,
+    );
   }
   const payload = (replyJson(response) ?? {}) as { audioTranscriptionModelIds?: unknown };
   const model = Array.isArray(payload.audioTranscriptionModelIds)
@@ -44,18 +48,29 @@ async function audioModel(
         (candidate): candidate is string => typeof candidate === "string" && candidate.length > 0,
       )
     : undefined;
-  if (!model) throw new Error("no Gemini voice transcription model is available for this account");
+  if (!model)
+    throw new Error("no Antigravity voice transcription model is available for this account");
   return model;
+}
+
+async function openSession(signal: AbortSignal | undefined): Promise<ClientHttp2Session> {
+  try {
+    return await connectHttp2(GRPC_ORIGIN, signal ? { signal } : {});
+  } catch (error) {
+    if (signal?.aborted) throw new Error("voice transcription aborted");
+    throw error;
+  }
 }
 
 export async function connectVoice(
   callbacks: VoiceTranscriberCallbacks,
   signal?: AbortSignal,
 ): Promise<VoiceTranscriber> {
+  signal?.throwIfAborted();
   const tokens = await currentTokens();
-  const project = await resolveProjectId(tokens);
+  const project = await resolveProjectId(tokens, undefined, signal);
   const model = await audioModel(tokens.accessToken, project, signal);
-  const client = http2.connect(GRPC_ORIGIN);
+  const client = await openSession(signal);
   const stream = client.request({
     ":method": "POST",
     ":path": GRPC_PATH,
@@ -114,7 +129,7 @@ export async function connectVoice(
     const status = headers["grpc-status"];
     if (status !== undefined && status !== "0") {
       const error = new Error(
-        String(headers["grpc-message"] ?? `Gemini voice gRPC status ${status}`),
+        String(headers["grpc-message"] ?? `Antigravity voice gRPC status ${status}`),
       );
       if (connecting) rejectReady?.(error);
       else callbacks.onError(error.message);
@@ -142,7 +157,7 @@ export async function connectVoice(
   stream.write(grpcFrame(setupMessage(model)));
   await new Promise<void>((resolve, reject) => {
     const timer = setTimeout(
-      () => rejectReady?.(new Error("Gemini voice setup timed out")),
+      () => rejectReady?.(new Error("Antigravity voice setup timed out")),
       15_000,
     );
     resolveReady = () => {

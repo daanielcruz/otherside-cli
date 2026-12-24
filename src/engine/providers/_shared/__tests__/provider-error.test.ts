@@ -9,14 +9,65 @@ import { classifyProviderError } from "@/engine/transport/_infra/classify/classi
 import { StreamSilenceError } from "@/kernel/std/stream/idle-timeout.ts";
 import { AccountVerificationError } from "@/kernel/std/types/error-meta.ts";
 
-const GLM_CONCURRENT_LIMIT =
+const ZAI_CONCURRENT_LIMIT =
   '{"type":"error","error":{"type":"rate_limit_error","code":"1302","message":"[1302][Rate limit reached for requests]"}}';
 
 describe("provider error classification", () => {
+  it("does not classify an HTML access rejection as expired credentials", () => {
+    const body =
+      '<html><head><meta name="viewport" content="width=device-width"/><style global>body{font-family:Arial}</style></head><body>Forbidden</body></html>';
+    const error = new ProviderHttpError({
+      provider: "codex",
+      status: 403,
+      body,
+      headers: { "content-type": "text/html" },
+    });
+    const decision = classifyProviderError(error, { provider: "codex", model: "gpt-6.1-sol" });
+    expect(decision).toMatchObject({ kind: "fail", failure: "rejected", status: 403 });
+    expect(decision.message).toContain("HTML access-denied page");
+    expect(decision.message).not.toContain("<html");
+    expect(decision.message).not.toContain("font-family");
+    expect(
+      formatProviderError(
+        resolveProviderError({ provider: "codex", status: 403, body: error.body }),
+      ),
+    ).not.toContain("auth (");
+    expect(error.body).toBe(body);
+  });
+
+  it("names a confirmed browser challenge without automatically retrying it", () => {
+    const result = resolveProviderError({
+      provider: "codex",
+      status: 403,
+      body: "challenge",
+      headers: new Headers({ "cf-mitigated": "challenge", "x-should-retry": "true" }),
+    });
+    expect(result).toMatchObject({
+      class: "invalid_request",
+      failure: "rejected",
+      retryable: false,
+    });
+    expect(result.detail).toContain("browser challenge");
+    expect(result.detail).not.toContain("Session expired");
+  });
+
+  it("preserves API authentication errors and JSON content mentioning HTML", () => {
+    for (const body of [
+      '{"error":{"type":"authentication_error","message":"Invalid token"}}',
+      '{"error":{"message":"Input <html> is not allowed"}}',
+    ]) {
+      expect(resolveProviderError({ provider: "codex", status: 403, body })).toMatchObject({
+        class: "auth",
+        failure: "auth",
+        retryable: false,
+      });
+    }
+  });
+
   it("classifies Anthropic overload envelopes and retry headers", () => {
     const result = resolveProviderError({
       provider: "anthropic",
-      model: "claude-fable-5-1",
+      model: "claude-fable-5-2",
       status: 529,
       body: '{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}',
       headers: { "retry-after": "1.5" },
@@ -27,7 +78,7 @@ describe("provider error classification", () => {
       retryable: true,
       retryAfterMs: 1500,
       provider: "anthropic",
-      model: "claude-fable-5-1",
+      model: "claude-fable-5-2",
       detail: "Overloaded",
     });
   });
@@ -86,11 +137,11 @@ describe("provider error classification", () => {
     });
   });
 
-  it("keeps the captured GLM concurrent rejection retryable", () => {
+  it("keeps the captured Z.AI concurrent rejection retryable", () => {
     const result = resolveProviderError({
-      provider: "glm",
+      provider: "zai",
       status: 429,
-      body: GLM_CONCURRENT_LIMIT,
+      body: ZAI_CONCURRENT_LIMIT,
       headers: {
         "anthropic-ratelimit-unified-status": "rejected",
         "x-should-retry": "true",
@@ -149,13 +200,13 @@ describe("provider error classification", () => {
       {
         class: "overloaded",
         provider: "anthropic",
-        model: "claude-fable-5-1",
+        model: "claude-fable-5-2",
         detail: "Overloaded",
       },
       { retries: 4, elapsedMs: 31_000 },
     );
 
-    expect(text).toBe("overloaded (anthropic/claude-fable-5-1): overloaded — 4 retries over 31s");
+    expect(text).toBe("overloaded (anthropic/claude-fable-5-2): overloaded — 4 retries over 31s");
   });
 
   it("does not retry authentication or certificate failures", () => {
@@ -172,7 +223,7 @@ describe("provider error classification", () => {
   it("classifies a silent stream as retryable network, never unknown", () => {
     const result = resolveProviderError({
       provider: "codex",
-      model: "gpt-5.6-terra",
+      model: "gpt-6.1-terra",
       error: new StreamSilenceError(300_000),
     });
 
@@ -180,8 +231,18 @@ describe("provider error classification", () => {
       class: "network",
       retryable: true,
       provider: "codex",
-      model: "gpt-5.6-terra",
+      model: "gpt-6.1-terra",
     });
+  });
+
+  it("names a content-silent stream as a network failure, never unknown", () => {
+    const result = resolveProviderError({
+      provider: "antigravity",
+      model: "gemini-4-carbon",
+      error: new StreamSilenceError(180_000, "content"),
+    });
+
+    expect(result).toMatchObject({ class: "network", failure: "transient" });
   });
 
   it("classifies a wrapped silent stream through the error cause chain", () => {
@@ -204,10 +265,10 @@ describe("provider code tables", () => {
     ["1303", "rate_limit"],
     ["1305", "overloaded"],
     ["1312", "rate_limit"],
-  ] as const)("keeps GLM business code %s retryable", (code, errorClass) => {
+  ] as const)("keeps Z.AI business code %s retryable", (code, errorClass) => {
     expect(
       resolveProviderError({
-        provider: "glm",
+        provider: "zai",
         status: 429,
         body: JSON.stringify({ error: { code, message: "Request rejected" } }),
       }),
@@ -230,10 +291,10 @@ describe("provider code tables", () => {
     "1319",
     "1320",
     "1321",
-  ])("makes GLM terminal business code %s quota exhaustion", (code) => {
+  ])("makes Z.AI terminal business code %s quota exhaustion", (code) => {
     expect(
       resolveProviderError({
-        provider: "glm",
+        provider: "zai",
         status: 429,
         body: JSON.stringify({ error: { code, message: "Request rejected" } }),
       }),
@@ -250,11 +311,24 @@ describe("provider code tables", () => {
     [1024, "server", true],
     [1026, "invalid_request", false],
     [1027, "invalid_request", false],
+    [1028, "quota_exhausted", false],
+    [1030, "quota_exhausted", false],
     [1033, "server", true],
     [1039, "context_overflow", false],
     [1041, "rate_limit", true],
+    [1045, "rate_limit", true],
+    [1046, "invalid_request", false],
+    [2014, "invalid_request", false],
+    [2022, "invalid_request", false],
     [2045, "rate_limit", true],
+    [2046, "rate_limit", true],
+    [2047, "rate_limit", true],
+    [2053, "quota_exhausted", false],
     [2056, "quota_exhausted", false],
+    [2057, "auth", false],
+    [2066, "server", true],
+    [2068, "invalid_request", false],
+    [2069, "invalid_request", false],
   ] as const)("maps MiniMax base_resp status %i", (statusCode, errorClass, retryable) => {
     const result = resolveProviderError({
       provider: "minimax",
@@ -265,6 +339,24 @@ describe("provider code tables", () => {
     if (statusCode === 1026 || statusCode === 1027) {
       expect(result.detail).toContain("content filtered");
     }
+  });
+
+  it.each([
+    [2022, "model_unavailable"],
+    [2053, "billing"],
+    [2057, "auth"],
+    [2068, "model_unavailable"],
+    [2069, "model_unavailable"],
+  ] as const)("preserves the MiniMax failure meaning for trailing code %i", (code, failure) => {
+    expect(
+      resolveProviderError({
+        provider: "minimax",
+        status: 400,
+        body: JSON.stringify({
+          error: { type: "invalid_request_error", message: `Request rejected (${code})` },
+        }),
+      }),
+    ).toMatchObject({ failure, retryable: false });
   });
 });
 
@@ -323,6 +415,26 @@ describe("provider wire fixtures", () => {
         body: '{"error":{"status":"RESOURCE_EXHAUSTED","details":[{"retryDelay":"1.5m"}]}}',
       }).retryAfterMs,
     ).toBe(90_000);
+  });
+
+  it("reads the error of a Claude model that Antigravity passes through as its message", () => {
+    const upstream = {
+      type: "error",
+      error: { type: "invalid_request_error", message: "messages.3: fixture rejection" },
+      request_id: "req_fixture",
+    };
+    const resolved = resolveProviderError({
+      provider: "antigravity",
+      status: 400,
+      body: JSON.stringify({
+        error: { code: 400, status: "INVALID_ARGUMENT", message: JSON.stringify(upstream) },
+      }),
+    });
+    expect(resolved).toMatchObject({
+      class: "invalid_request",
+      retryable: false,
+      detail: "messages.3: fixture rejection",
+    });
   });
 
   it.each([
@@ -405,23 +517,48 @@ describe("provider wire fixtures", () => {
     ).toMatchObject({ class: "overloaded", retryable: true });
   });
 
-  it("keeps a Codex model at capacity terminal until the provider says when to come back", () => {
+  describe("Codex model at capacity", () => {
     const body = JSON.stringify({
       error: { code: "server_is_overloaded", message: "Capacity unavailable" },
     });
-    expect(resolveProviderError({ provider: "codex", status: 503, body })).toMatchObject({
-      class: "overloaded",
-      retryable: false,
-      failure: "transient",
+
+    it("retries without a server-named wait", () => {
+      expect(resolveProviderError({ provider: "codex", status: 503, body })).toMatchObject({
+        class: "overloaded",
+        retryable: true,
+        failure: "transient",
+        retrySchedule: { maxAttempts: 4 },
+      });
     });
-    expect(
-      resolveProviderError({
-        provider: "codex",
+
+    it("bounds the retries to four attempts spread over about a minute", () => {
+      const error = new ProviderHttpError({ provider: "codex/responses", status: 503, body });
+      const decisions = [1, 2, 3].map((attempt) =>
+        classifyProviderError(error, { attempt, provider: "codex", model: "fixture-model" }),
+      );
+      expect(decisions.map((decision) => decision.kind)).toEqual(["retry", "retry", "retry"]);
+      expect(
+        decisions.map((decision) => (decision.kind === "retry" ? decision.maxAttempts : 0)),
+      ).toEqual([4, 4, 4]);
+      const totalDelayMs = decisions.reduce(
+        (sum, decision) => sum + (decision.kind === "retry" ? decision.delayMs : 0),
+        0,
+      );
+      expect(totalDelayMs).toBeGreaterThanOrEqual(50_000);
+      expect(totalDelayMs).toBeLessThanOrEqual(75_000);
+    });
+
+    it("honors a wait the server names", () => {
+      const error = new ProviderHttpError({
+        provider: "codex/responses",
         status: 503,
         body,
-        headers: { "retry-after": "2" },
-      }),
-    ).toMatchObject({ class: "overloaded", retryable: true, retryAfterMs: 2_000 });
+        headers: { "retry-after": "45" },
+      });
+      expect(
+        classifyProviderError(error, { attempt: 1, provider: "codex", model: "fixture-model" }),
+      ).toMatchObject({ kind: "retry", delayMs: 45_000, maxAttempts: 4 });
+    });
   });
 
   it("retries a Codex slow_down as a throttle", () => {

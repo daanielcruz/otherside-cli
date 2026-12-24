@@ -1,7 +1,6 @@
 import type { CodexUsage } from "@/engine/providers/codex/usage.ts";
 import type { UsageWarning } from "@/engine/session/usage/limits.ts";
 import type { TokenTotals, UsageByProvider } from "@/engine/session/usage/provider.ts";
-import type { ErrorMeta } from "@/engine/transport/error-meta.ts";
 import type { RightRegionAction, RightRegionSlice } from "@/store/app-store/slices/right-region.ts";
 import type { ContextUsageSnapshot, UsageSlice } from "@/store/app-store/slices/usage.ts";
 import type {
@@ -26,10 +25,6 @@ export type AppAction =
   | { readonly type: "engine/setSlice"; readonly key: string; readonly value: unknown }
   | { readonly type: "view/showQuota" }
   | { readonly type: "view/hideQuota" }
-  | { readonly type: "view/showErrorPanel"; readonly meta: ErrorMeta }
-  | { readonly type: "view/bumpErrorAttempt"; readonly meta: ErrorMeta }
-  | { readonly type: "view/toggleErrorRaw" }
-  | { readonly type: "view/hideErrorPanel" }
   | { readonly type: "view/setUsageWarning"; readonly warning: UsageWarning | null }
   | { readonly type: "view/clearUsageWarningIfKey"; readonly key: string }
   | { readonly type: "view/bumpLogEpoch" }
@@ -52,13 +47,13 @@ export type AppAction =
   | { readonly type: "view/setBgPillFocused"; readonly focused: boolean }
   | { readonly type: "view/setPanelFocused"; readonly focused: boolean }
   | { readonly type: "view/setPanelSelection"; readonly value: number }
-  | { readonly type: "view/setTasksExpanded"; readonly value: boolean }
   | { readonly type: "view/setBgTasksOpen"; readonly open: boolean }
   | {
       readonly type: "view/setConfigInitialTab";
       readonly tab: "details" | "config" | undefined;
     }
   | { readonly type: "view/setBusy"; readonly busy: boolean }
+  | { readonly type: "view/queryCompleted"; readonly at: number }
   | { readonly type: "view/setProgressStartedAt"; readonly startedAt: number | null }
   | { readonly type: "usage/setByProvider"; readonly value: UsageByProvider }
   | {

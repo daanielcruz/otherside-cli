@@ -20,39 +20,16 @@ export function sessionModelFields(broker: Broker): {
   };
 }
 
-export async function getSessionRow(
-  sessionId: string,
-  accessToken: string,
-  _select: string,
-): Promise<Response> {
-  try {
-    const data = await cortexFetch<Record<string, unknown>>(`/v1/sessions/${sessionId}`, {
-      method: "GET",
-      token: accessToken,
-    });
-    return new Response(JSON.stringify([data]), {
-      status: 200,
-      headers: { "content-type": "application/json" },
-    });
-  } catch (err) {
-    if (err instanceof CortexApiError) {
-      return new Response(JSON.stringify({ message: err.message, code: err.code }), {
-        status: err.httpStatus || 500,
-        headers: { "content-type": "application/json" },
-      });
-    }
-    throw err;
-  }
-}
-
 export async function remoteSessionExists(
   sessionId: string,
   accessToken: string,
+  signal?: AbortSignal,
 ): Promise<boolean | null> {
   try {
     await cortexFetch(`/v1/sessions/${sessionId}`, {
       method: "GET",
       token: accessToken,
+      ...(signal ? { signal } : {}),
     });
     return true;
   } catch (err) {
@@ -69,12 +46,14 @@ export async function patchSessionRow(
   sessionId: string,
   accessToken: string,
   body: Record<string, unknown>,
+  signal?: AbortSignal,
 ): Promise<Response> {
   try {
     const data = await cortexFetch(`/v1/sessions/${sessionId}`, {
       method: "PATCH",
       token: accessToken,
       body,
+      ...(signal ? { signal } : {}),
     });
     return new Response(JSON.stringify(data), {
       status: 200,
@@ -82,9 +61,13 @@ export async function patchSessionRow(
     });
   } catch (err) {
     if (err instanceof CortexApiError) {
+      const headers: Record<string, string> = { "content-type": "application/json" };
+      if (err.retryAfterMs !== undefined) {
+        headers["retry-after"] = String(Math.ceil(err.retryAfterMs / 1000));
+      }
       return new Response(JSON.stringify({ message: err.message, code: err.code }), {
         status: err.httpStatus || 500,
-        headers: { "content-type": "application/json" },
+        headers,
       });
     }
     throw err;
@@ -94,6 +77,7 @@ export async function patchSessionRow(
 export async function upsertSessionRow(
   accessToken: string,
   body: Record<string, unknown>,
+  signal?: AbortSignal,
 ): Promise<void> {
   try {
     await cortexFetch("/v1/sessions", {
@@ -101,31 +85,11 @@ export async function upsertSessionRow(
       token: accessToken,
       body,
       idempotencyKey: crypto.randomUUID(),
+      ...(signal ? { signal } : {}),
     });
   } catch (err) {
     if (err instanceof CortexApiError) {
-      throw httpError(err.httpStatus || 500, err.message, err.code);
-    }
-    throw err;
-  }
-}
-
-export async function deleteSessionRow(sessionId: string, accessToken: string): Promise<Response> {
-  try {
-    const data = await cortexFetch(`/v1/sessions/${sessionId}`, {
-      method: "DELETE",
-      token: accessToken,
-    });
-    return new Response(JSON.stringify(data), {
-      status: 200,
-      headers: { "content-type": "application/json" },
-    });
-  } catch (err) {
-    if (err instanceof CortexApiError) {
-      return new Response(JSON.stringify({ message: err.message, code: err.code }), {
-        status: err.httpStatus || 500,
-        headers: { "content-type": "application/json" },
-      });
+      throw httpError(err.httpStatus || 500, err.message, err.code, err.retryAfterMs);
     }
     throw err;
   }

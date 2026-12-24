@@ -1,10 +1,11 @@
 import type { MergedPhase } from "@/engine/background/workflows/runtime/progress/merge.ts";
+import { workflowCountText } from "@/engine/background/workflows/runtime/store/progress.ts";
 import type { WorkflowAgentStatus } from "@/engine/background/workflows/runtime/store/types.ts";
-import { computeRowBudgetWindow } from "@/kernel/std/list-window.ts";
 import { pluralize } from "@/kernel/std/text/pluralize.ts";
 import { renderTextWithStyles } from "@/terminal-runtime/text/color-codes.js";
 import { agentStatusGlyph } from "@/ui/chrome/progress/glyphs.ts";
 import { renderSplitPane, type SplitPaneColumn, splitPaneWidths } from "@/ui/chrome/split-pane.ts";
+import { windowedListBody } from "@/ui/chrome/string-view-panel.ts";
 import { agentRowMeta, agentStatusLabel, phaseGlyph } from "@/ui/panels/workflows/items.ts";
 import { Color, Glyph } from "@/ui/theme/theme.ts";
 
@@ -73,7 +74,10 @@ export function phasePaneRows(
 ): string[] {
   return phases.map((phase, index) => {
     const selected = focused && index === cursor;
-    const counts = phase.totalCount > 0 ? `${phase.doneCount}/${phase.totalCount}` : "";
+    const counts =
+      phase.totalCount > 0
+        ? workflowCountText(phase.doneCount, phase.totalCount, phase.skippedCount)
+        : "";
     const head = renderTextWithStyles(selected ? Glyph.chevron : "  ", {
       color: selected ? Color.panelAccent : Color.muted,
     });
@@ -140,21 +144,16 @@ export function fitListRows(input: {
   previousStart: number;
 }): FittedListRows {
   const { rows, cursor, height, previousStart } = input;
-  const window = computeRowBudgetWindow({
+  const windowed = windowedListBody({
+    items: rows,
     cursor,
-    itemRows: rows.map(() => 1),
     budgetRows: Math.max(1, height),
     previousStart,
+    renderItem: (row) => [row],
   });
-  const marker = (text: string | undefined): string[] =>
-    text === undefined ? [] : [renderTextWithStyles(text, { color: Color.muted })];
   return {
-    rows: [
-      ...marker(window.markerAbove),
-      ...rows.slice(window.from, window.to),
-      ...marker(window.markerBelow),
-    ],
-    start: window.from,
+    rows: windowed.lines,
+    start: windowed.from,
   };
 }
 

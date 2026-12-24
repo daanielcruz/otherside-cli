@@ -1,10 +1,6 @@
 import { spawn } from "node:child_process";
-import {
-  decodeTokenResponse,
-  type RemoteAuth,
-  saveAuth,
-  type TokenResponse,
-} from "@/backend/shared/auth.ts";
+import { saveAccountSignIn } from "@/backend/shared/account-sign-in.ts";
+import { decodeTokenResponse, type RemoteAuth, type TokenResponse } from "@/backend/shared/auth.ts";
 import { CortexApiError, cortexFetch } from "@/backend/shared/cortex.ts";
 import { oauthSuccessResponse } from "@/kernel/std/oauth-success-page.ts";
 
@@ -80,7 +76,7 @@ export async function oauthLogin(_provider: OAuthProvider = "google"): Promise<R
           body: { device_code: start.device_code },
         });
         const auth = decodeTokenResponse(tokens);
-        saveAuth(auth);
+        await saveAccountSignIn(auth);
         // best-effort success page not available without loopback — CLI message is enough
         void oauthSuccessResponse("device");
         return auth;

@@ -3,10 +3,17 @@ import * as providers from "@/engine/providers/registry.ts";
 import { runTurn } from "@/engine/queue/runtime/turn/loop.ts";
 import type { TurnLoopHost } from "@/engine/queue/runtime/turn/types.ts";
 import { makeQueue } from "@/harness/composer/queue.ts";
-import type { AgentEvent } from "@/kernel/std/types/events.ts";
+import type { AgentEvent, ProviderEvent } from "@/kernel/std/types/events.ts";
+import type { PermissionMode } from "@/kernel/std/types/permission-mode.ts";
 
 /** One provider call: a reply to stream, or an error the call throws. */
-export type ScriptedCall = string | Error;
+export type ScriptedCall = string | Error | readonly ProviderEvent[];
+
+/** Where the turn runs and how its tool calls are permitted. */
+export interface TurnHostOptions {
+  cwd?: string;
+  permissionMode?: PermissionMode;
+}
 
 /** A provider that answers each call with the next scripted reply. */
 export function scriptedProvider(script: readonly ScriptedCall[]): {
@@ -25,6 +32,10 @@ export function scriptedProvider(script: readonly ScriptedCall[]): {
       return {
         events: (async function* () {
           yield { kind: "message_start", id: `msg-${calls}` };
+          if (typeof step !== "string") {
+            yield* step;
+            return;
+          }
           yield { kind: "text_delta", text: step };
           yield { kind: "message_stop", stop_reason: "stop" };
         })(),
@@ -35,7 +46,10 @@ export function scriptedProvider(script: readonly ScriptedCall[]): {
   return { provider, calls: () => calls };
 }
 
-export function turnHost(sessionId: string): TurnLoopHost {
+export function turnHost(
+  sessionId: string,
+  { cwd = process.cwd(), permissionMode = "default" }: TurnHostOptions = {},
+): TurnLoopHost {
   return {
     cancelled: false,
     currentTurnId: null,
@@ -45,7 +59,8 @@ export function turnHost(sessionId: string): TurnLoopHost {
     deps: {
       session: {
         id: sessionId,
-        cwd: process.cwd(),
+        cwd,
+        storageCwd: cwd,
         messages: [],
         records: [],
       } as never,
@@ -54,7 +69,7 @@ export function turnHost(sessionId: string): TurnLoopHost {
           provider: "xai",
           model: "grok-4.6",
           effort: null,
-          permissionMode: "default",
+          permissionMode,
           ultracode: false,
         }),
       } as never,
@@ -68,11 +83,8 @@ export function turnHost(sessionId: string): TurnLoopHost {
       lastAutoCompactAttemptTurnId: null,
     },
     sessionAllowedToolPatterns: new Set(),
-    loadedNestedMemoryPaths: new Set(),
-    nestedMemoryByPath: new Map(),
-    pendingUserInputDrainer: () => [],
+    pendingUserInputDrainer: async () => [],
     cancel: () => {},
-    getNestedMemorySnapshot: () => [],
   };
 }
 

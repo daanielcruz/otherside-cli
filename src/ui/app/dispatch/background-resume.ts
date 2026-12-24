@@ -1,8 +1,12 @@
 import { emitQueue } from "@/engine/queue/emit.ts";
+import { hasPendingMetaMessages } from "@/engine/queue/meta-messages.ts";
+import { appendRecord, nowIso } from "@/engine/session/index.ts";
 import { getQueueMessages } from "@/store/index.ts";
 import { handleSlashRef, runSubmittedTurnRef } from "@/store/turn-run/index.ts";
 import { compactTerminalRef } from "@/store/turn-status/index.ts";
+import { showEscapedFailure } from "@/ui/app/dispatch/dismissible-error.ts";
 import { createPromoteContinuation } from "@/ui/app/dispatch/promote-continuation.ts";
+import { screeningFingerprint } from "@/ui/app/dispatch/prompt-screening.ts";
 import type { DispatchLoopDeps } from "@/ui/app/dispatch/types.ts";
 
 export function createRequestBackgroundResume(
@@ -13,74 +17,61 @@ export function createRequestBackgroundResume(
     | "autoResumeDispatch"
     | "turnGuard"
     | "postTurnDrain"
-    | "runtimeConfig"
     | "setTranscript"
-  >,
+    | "showDismissibleError"
+  > & { broker: Pick<DispatchLoopDeps["broker"], "read"> },
 ): () => void {
-  const { agent, autoResumeDispatch, turnGuard, postTurnDrain, runtimeConfig, setTranscript } =
-    deps;
-
-  // Single resume driver for queued user input, pending background-task results,
-  // and parked auto-turn notifications. Gated on `turnGuard.active` rather than
-  // the UI's `runningRef` flag: runningRef can go stale-false while a cancelled
-  // turn is still unwinding (the cancellation grace timer flips it early), which
-  // would let this driver dispatch a second, concurrent turn on top of the one
-  // still finishing. turnGuard.active is the synchronous source of truth for
-  // "live or about to be" and can't be fooled by that gap. The debounce
-  // (autoResumeDispatch) collapses concurrent triggers into one re-dispatch;
-  // reserve() right before dispatching closes the remaining window between the
-  // debounce firing and the guard actually being claimed.
+  const {
+    agent,
+    autoResumeDispatch,
+    turnGuard,
+    postTurnDrain,
+    setTranscript,
+    showDismissibleError,
+  } = deps;
   const requestBackgroundResume = (): void => {
     const canResume = (): boolean =>
       !turnGuard.active &&
       (getQueueMessages().length > 0 ||
-        (agent.injections.peek().length > 0 && !compactTerminalRef.current) ||
-        emitQueue.hasPendingAutoTurn());
+        ((agent.injections.peek().length > 0 || hasPendingMetaMessages(agent.deps.session.id)) &&
+          !compactTerminalRef.current) ||
+        emitQueue.hasPendingAutoTurn(agent.deps.session.id));
     if (!canResume()) return;
     autoResumeDispatch.arm({
       onTimeout: () => {
         if (!canResume()) return;
+        // Nobody awaits the wake, so what escapes it is shown rather than ending the process.
         if (getQueueMessages().length > 0) {
-          // Standing queue processor: promote queued input
-          // directly instead of dispatching an empty resume. An empty resume
-          // after e.g. a compact ends in a user-role message, so it would fire
-          // a full unprompted provider request (owesAssistantResponse,
-          // src/engine/queue/runtime/turn/loop.ts:162) before the queued slash
-          // ever got a chance to run — the "invisible until an extra turn"
-          // symptom this driver now avoids.
-          const continuation = postTurnDrain();
-          if (continuation.nextText === null) {
-            if (!canResume() || !turnGuard.reserve()) return;
-            void runSubmittedTurnRef.current("");
-            return;
-          }
-          const isSlash = continuation.nextText.trim().startsWith("/");
-          // A slash needs no guard: compact begin()s the guard itself, and any
-          // other slash command runs synchronously with no turn involved.
-          if (!isSlash && !turnGuard.reserve()) return;
-          void promoteContinuation(continuation).then((dispatched) => {
-            if (isSlash || dispatched) return;
-            turnGuard.cancelReservation();
-            requestBackgroundResume();
-          });
+          showEscapedFailure(promoteContinuation(postTurnDrain()), showDismissibleError);
           return;
         }
-        if (!turnGuard.reserve()) return;
-        void runSubmittedTurnRef.current("");
+        const reservation = turnGuard.reserve();
+        if (!reservation) return;
+        const resumed = runSubmittedTurnRef.current("", { reservation }).finally(() => {
+          turnGuard.cancelReservation(reservation);
+        });
+        showEscapedFailure(resumed, showDismissibleError);
       },
     });
   };
-
-  // handleSlash is created after this factory (loop.ts wires
-  // requestBackgroundResume before handleSlash), so it's read through a module
-  // ref, mirroring the existing runSubmittedTurnRef pattern.
   const promoteContinuation = createPromoteContinuation({
-    runtimeConfig,
+    session: agent.deps.session,
+    turnGuard,
+    currentConfig: () => agent.deps.config,
+    readScreening: () => screeningFingerprint(agent.deps.config, deps.broker.read().permissionMode),
     setTranscript,
-    handleSlash: (text) => handleSlashRef.current(text),
+    handleSlash: (text, reservation, origin) => handleSlashRef.current(text, reservation, origin),
     runSubmittedTurn: (text, opts) => runSubmittedTurnRef.current(text, opts),
     requestBackgroundResume,
+    showDismissibleError,
+    acknowledgeCommand: (queueId, text) => {
+      void appendRecord(agent.deps.session, {
+        type: "injection_dequeued",
+        ts: nowIso(),
+        text,
+        queueId,
+      }).catch(() => {});
+    },
   });
-
   return requestBackgroundResume;
 }

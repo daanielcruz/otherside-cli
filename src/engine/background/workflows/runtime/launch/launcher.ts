@@ -1,12 +1,22 @@
 import { randomUUID } from "node:crypto";
 import { mkdir } from "node:fs/promises";
+import { join } from "node:path";
+import { bundledWorkflowMultiProvider } from "@/engine/background/workflows/bundled/index.ts";
 import { compileWorkflowProgram } from "@/engine/background/workflows/runtime/compiler/compile.ts";
 import { callsNonDeterministicApi } from "@/engine/background/workflows/runtime/compiler/determinism.ts";
 import {
   loadWorkflowFromPath,
   persistWorkflowProgram,
+  persistWorkflowRevision,
+  registerWorkflowRun,
+  resolveWorkflowRun,
   workflowTranscriptDir,
 } from "@/engine/background/workflows/runtime/history/paths.ts";
+import {
+  acquireWorkflowRunLease,
+  reserveWorkflowRun,
+  type WorkflowRunLease,
+} from "@/engine/background/workflows/runtime/history/run-lease.ts";
 import { WorkflowRunLedger } from "@/engine/background/workflows/runtime/history/run-ledger.ts";
 import {
   persistWorkflowRun,
@@ -25,21 +35,77 @@ import {
 import { cloneWorkflowBoundaryValue } from "@/engine/background/workflows/runtime/sandbox/clone.ts";
 import {
   enrollWorkflowTask,
+  failWorkflowTask,
   getRunningWorkflowByRunId,
   listWorkflowTasks,
   removeWorkflowTask,
 } from "@/engine/background/workflows/runtime/store/store.ts";
 import type { WorkflowTaskLifecycle } from "@/engine/background/workflows/runtime/store/types.ts";
+import { errorMessage } from "@/kernel/std/errno.ts";
 import { generateTaskId } from "@/kernel/std/id.ts";
 import type { RequestContext } from "@/kernel/std/types/request.ts";
 import { runLaunchedWorkflow } from "./execute.ts";
 
 export const WORKFLOW_RUN_ID_PATTERN = /^wf_[a-z0-9-]{6,}$/;
+const executions = new Map<string, Promise<void>>();
+export async function waitForWorkflowSettlement(taskId: string): Promise<void> {
+  await executions.get(taskId);
+}
 
 export async function launchWorkflow(
   input: unknown,
   ctx: RequestContext,
   parentToolCallId: string,
+): Promise<WorkflowLaunchOutcome> {
+  const args = readWorkflowInput(input);
+  if (args === null) return { ok: false, error: "Workflow input must be an object." };
+  const runId =
+    typeof args.resumeFromRunId === "string" && args.resumeFromRunId
+      ? args.resumeFromRunId
+      : `wf_${randomUUID().slice(0, 12)}`;
+  if (!WORKFLOW_RUN_ID_PATTERN.test(runId)) return { ok: false, error: "Invalid workflow run id." };
+  let releaseReservation: (() => void) | undefined;
+  let lease: WorkflowRunLease | undefined;
+  let launched = false;
+  try {
+    releaseReservation = reserveWorkflowRun(runId);
+    if (args.resumeFromRunId) {
+      const origin = await resolveWorkflowRun(ctx.cwd, runId);
+      if (!origin)
+        return {
+          ok: false,
+          error: `Unknown workflow run ${runId}; resume never starts a fresh run.`,
+        };
+      ctx = { ...ctx, sessionId: origin.sessionId };
+    }
+    lease = await acquireWorkflowRunLease(workflowTranscriptDir(ctx.cwd, ctx.sessionId, runId));
+    const result = await launchReservedWorkflow(
+      input,
+      ctx,
+      parentToolCallId,
+      runId,
+      lease,
+      releaseReservation,
+    );
+    launched = result.ok;
+    return result;
+  } catch (error) {
+    return { ok: false, error: errorMessage(error) };
+  } finally {
+    if (!launched) {
+      await lease?.release();
+      releaseReservation?.();
+    }
+  }
+}
+
+async function launchReservedWorkflow(
+  input: unknown,
+  ctx: RequestContext,
+  parentToolCallId: string,
+  runId: string,
+  lease: WorkflowRunLease,
+  releaseReservation: () => void,
 ): Promise<WorkflowLaunchOutcome> {
   const args = readWorkflowInput(input);
   if (args === null) return { ok: false, error: "Workflow input must be an object." };
@@ -85,8 +151,6 @@ export async function launchWorkflow(
   const compiled = compileWorkflowProgram(parsed.body);
   if (!compiled.ok) return { ok: false, error: compiled.error };
 
-  const runId = resumeFromRunId ?? `wf_${randomUUID().slice(0, 12)}`;
-
   if (resumeFromRunId !== undefined) {
     for (const task of listWorkflowTasks()) {
       if (
@@ -114,6 +178,46 @@ export async function launchWorkflow(
   const abortController = new AbortController();
   const summary = `Workflow "${parsed.meta.title ?? parsed.meta.name}" launched.`;
   const effectiveArgs = resolveEffectiveWorkflowArgs({ args, resume: resumeState });
+  const runLedger = new WorkflowRunLedger(transcriptDir);
+  const recoveryIndex = await runLedger.recoverIndex();
+  const revision = await persistWorkflowRevision(transcriptDir, script);
+  const priorManifest = recoveryIndex.events.find((event) => event.type === "manifest");
+  // A run started with Multi-provider on resumes with it on; manifests written by
+  // earlier builds record that state as the routing mode "default".
+  const multiProvider =
+    priorManifest?.multiProvider === true ||
+    priorManifest?.mode === "default" ||
+    bundledWorkflowMultiProvider(script);
+  await registerWorkflowRun({
+    cwd: ctx.cwd,
+    sessionId: ctx.sessionId,
+    runId,
+    journalPath: join(transcriptDir, "journal.jsonl"),
+  });
+  if (!recoveryIndex.events.some((event) => event.type === "manifest")) {
+    await runLedger.storeRecord({
+      type: "manifest",
+      revision,
+      ...(multiProvider ? { multiProvider: true } : {}),
+      data: {
+        project: ctx.cwd,
+        originSession: ctx.sessionId,
+        journalPath: join(transcriptDir, "journal.jsonl"),
+      },
+    });
+  }
+  await runLedger.storeRecord({
+    type: resumeFromRunId ? "attempt_resumed" : "attempt_started",
+    attemptId: taskId,
+    revision,
+    data: {
+      owner: lease.owner,
+      generation: lease.generation,
+      argsPresent: effectiveArgs.present,
+      args: effectiveArgs.value,
+    },
+  });
+  const usage = recoveryIndex.events.filter((event) => event.type === "usage_delta");
   const task: WorkflowTaskLifecycle = {
     id: taskId,
     type: "local_workflow",
@@ -138,26 +242,73 @@ export async function launchWorkflow(
     workflowProgress: [],
     progressVersion: 0,
     agentCount: 0,
-    totalTokens: resumeState?.totalTokens ?? 0,
+    totalTokens: usage.length
+      ? usage.reduce((sum, event) => sum + (event.tokens ?? 0), 0)
+      : (resumeState?.totalTokens ?? 0),
+    historicalSuccesses: new Set(
+      [...recoveryIndex.outputsByCacheKey.values()].map((output) => output.agentId),
+    ).size,
+    attemptUsage: [],
     totalToolCalls: 0,
-    logs: [],
+    logs: [
+      ...recoveryIndex.diagnostics,
+      ...recoveryIndex.events.flatMap((event) =>
+        event.type === "log_line" && event.message ? [event.message] : [],
+      ),
+    ],
+    degradedRouting: recoveryIndex.events.flatMap((event) =>
+      event.type === "degraded_routing" && event.message ? [event.message] : [],
+    ),
     startedAt: Date.now(),
     abortController,
     agentControllers: new Map(),
     ...(ctx.agentOwnerId !== undefined ? { ownerId: ctx.agentOwnerId } : {}),
   };
-  enrollWorkflowTask(task);
-  const vmArgs = task.args ?? null;
-  const runLedger = new WorkflowRunLedger(transcriptDir);
-  await runLedger.storeRecord({ type: "meta", args: vmArgs, scriptPath });
-  await persistWorkflowRun({ cwd: ctx.cwd, sessionId: ctx.sessionId, runId, task });
-  const recoveryIndex = await runLedger.recoverIndex();
-  void runLaunchedWorkflow(taskId, compiled.vmScript, vmArgs, ctx, {
-    persistRecord: (record) => runLedger.storeRecord(record),
-    outputsByCacheKey: recoveryIndex.outputsByCacheKey,
-    dispatchesByCacheKey: recoveryIndex.dispatchesByCacheKey,
+  const vmArgs = task.args;
+  await runLedger.storeRecord({
+    type: "meta",
+    ...(effectiveArgs.present ? { args: vmArgs } : {}),
+    scriptPath,
   });
+  await persistWorkflowRun({ cwd: ctx.cwd, sessionId: ctx.sessionId, runId, task });
+  await lease.assertOwned();
+  if (getRunningWorkflowByRunId(runId))
+    return { ok: false, error: `Workflow ${runId} is already running.` };
+  enrollWorkflowTask(task);
+  const runCtx = multiProvider ? { ...ctx, multiProvider: true } : ctx;
+  const execution = runLaunchedWorkflow(
+    taskId,
+    compiled.vmScript,
+    vmArgs,
+    runCtx,
+    {
+      persistRecord: async (record) => {
+        await lease.assertOwned();
+        await runLedger.storeRecord(record);
+      },
+      events: recoveryIndex.events,
+      legacyInputs: recoveryIndex.legacyInputs,
+      outputsByCacheKey: recoveryIndex.outputsByCacheKey,
+      dispatchesByCacheKey: recoveryIndex.dispatchesByCacheKey,
+    },
+    () => lease.release(),
+  )
+    .finally(async () => {
+      try {
+        await lease.release();
+      } finally {
+        releaseReservation();
+      }
+    })
+    .catch((error) => {
+      const message = `Workflow persistence or cleanup failed: ${errorMessage(error)}`;
+      task.logs.push(message);
+      failWorkflowTask(task.id, message, task.outputFile ?? "");
+    });
+  executions.set(taskId, execution);
+  void execution.then(() => executions.delete(taskId));
 
+  releaseReservation();
   const result: WorkflowLaunchResult = {
     status: "async_launched",
     taskId,
@@ -239,7 +390,7 @@ async function loadResumeState(options: {
   if (runMetadata !== undefined) {
     const resumeScriptPath = runMetadata.scriptPath ?? snapshot?.scriptPath;
     return {
-      argsPresent: true,
+      argsPresent: Object.hasOwn(runMetadata, "args"),
       args: runMetadata.args,
       ...(snapshot?.script !== undefined ? { script: snapshot.script } : {}),
       ...(resumeScriptPath !== undefined ? { scriptPath: resumeScriptPath } : {}),

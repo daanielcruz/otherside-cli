@@ -2,41 +2,53 @@ import { readScheduledTaskFire } from "@/engine/background/cron/fire-record.ts";
 import { loopTickUserBlocks, readLoopTick } from "@/engine/background/loop/tick.ts";
 import { wrapNotificationForModel } from "@/engine/background/tasks/notification.ts";
 import { buildPostCompactRehydration } from "@/engine/queue/index.ts";
+import { readInstructionsLoaded } from "@/engine/queue/runtime/nested-memory.ts";
+import {
+  availabilityNoticeBlocks,
+  readAvailabilityNoticeAttachment,
+} from "@/engine/session/availability/delivery.ts";
 import { isPreservedImageBlock } from "@/engine/session/compact/preserved-image-ledger.ts";
 import { readCompactionSummaryText } from "@/engine/session/compact/summary-spill.ts";
+import {
+  openingNoticeBlocks,
+  readOpeningNoticeAttachment,
+} from "@/engine/session/opening/index.ts";
 import type { AssistantMessageRecord, SessionRecord } from "@/engine/session/record/index.ts";
 import { isCompactionBoundary } from "@/engine/session/record/index.ts";
 import { usageSnapshotFromAssistantUsage } from "@/engine/session/state.ts";
-import {
-  formatToolInput,
-  taskNotificationFromAttachment,
-} from "@/engine/session/transcript/record-format.ts";
+import { taskNotificationFromAttachment } from "@/engine/session/transcript/record-format.ts";
 import {
   foldTextIntoToolResult,
   isFoldableToolResult,
   type ToolResultBlock,
 } from "@/engine/session/transcript/tool-result-fold.ts";
 import { mergeContextUsageSnapshot } from "@/engine/session/usage/snapshot.ts";
+import { nestedInstructionsReminder } from "@/harness/reminders/nested-instructions.ts";
 import { compactSummaryUserMessage } from "@/harness/routines/compact/index.ts";
-import type { ImageDimensions, ImageMediaType } from "@/kernel/std/types/image.ts";
-import type {
-  ContentBlock,
-  Message,
-  MessageUsageSnapshot,
-  ToolResultContentBlock,
+import { preserveResultBlocks } from "@/kernel/std/readable-result.ts";
+import {
+  assistantTextBlocksFromRuns,
+  type ContentBlock,
+  type Message,
+  type MessageUsageSnapshot,
+  toolResultIsErrorField,
 } from "@/kernel/std/types/message.ts";
-import { toolResultIsErrorField } from "@/kernel/std/types/message.ts";
 import type { ProviderId } from "@/kernel/std/types/provider-ids.ts";
 import { isProviderId } from "@/kernel/std/types/provider-ids.ts";
 
-export function sessionRecordsToMessages(records: SessionRecord[]): Message[] {
+export function sessionRecordsToMessages(
+  records: SessionRecord[],
+  options?: { readScope?: string | null; taskOwnerId?: string | null; cwd?: string },
+): Message[] {
   const replacements = new Map<string, string>();
   for (const record of records) {
     if (record.type === "content_replacement") {
       replacements.set(record.toolUseId, record.replacement);
     }
   }
-  const filtered = records.filter((r) => !("isSidechain" in r && r.isSidechain));
+  const filtered = records.filter(
+    (r) => r.type !== "api_error" && !("isSidechain" in r && r.isSidechain),
+  );
   const resultByCallId = new Map<string, ContentBlock>();
   for (const record of filtered) {
     if (record.type !== "tool_result") continue;
@@ -123,7 +135,11 @@ export function sessionRecordsToMessages(records: SessionRecord[]): Message[] {
   };
   for (const record of filtered) {
     if (record.type === "tool_call") {
-      if (pendingToolCalls === null) pendingToolCalls = [];
+      if (pendingToolCalls === null) {
+        // Deferred user blocks precede the next assistant batch, including tool-only rounds.
+        flushUserBlocks();
+        pendingToolCalls = [];
+      }
       pendingToolCalls.push({
         id: record.call_id,
         block: {
@@ -165,10 +181,11 @@ export function sessionRecordsToMessages(records: SessionRecord[]): Message[] {
     if (record.type === "user_message") {
       const baseBlocks = textBlocks(record.content);
       const imageBlocks = Array.isArray(record.inlineImages) ? record.inlineImages : [];
-      const merged: ContentBlock[] = [...baseBlocks, ...imageBlocks];
-      if (merged.length > 0 && record.queueId !== undefined) {
+      const merged: ContentBlock[] = record.modelContent ?? [...baseBlocks, ...imageBlocks];
+      const inputId = record.submissionId ?? record.queueId;
+      if (merged.length > 0 && inputId !== undefined) {
         flushUserBlocks();
-        messages.push({ role: "user", content: merged, id: record.queueId });
+        messages.push({ role: "user", content: merged, id: inputId });
       } else {
         if (merged.length > 0) pendingUserBlocks.push(...merged);
         flushUserBlocks();
@@ -178,6 +195,24 @@ export function sessionRecordsToMessages(records: SessionRecord[]): Message[] {
       if (loopTick !== null) {
         pendingUserBlocks.push(...loopTickUserBlocks(loopTick));
         flushUserBlocks();
+        continue;
+      }
+      const availability = readAvailabilityNoticeAttachment(record.attachment);
+      if (availability !== null) {
+        pendingUserBlocks.push(...availabilityNoticeBlocks(availability));
+        continue;
+      }
+      const openingNotice = readOpeningNoticeAttachment(record.attachment);
+      if (openingNotice !== null) {
+        pendingUserBlocks.push(...openingNoticeBlocks(openingNotice));
+        continue;
+      }
+      const instructions = readInstructionsLoaded(record.attachment);
+      if (instructions !== null) {
+        if (instructions.content !== undefined) {
+          const text = nestedInstructionsReminder(instructions.path, instructions.content);
+          pendingUserBlocks.push({ type: "text", text });
+        }
         continue;
       }
       const scheduledFire = readScheduledTaskFire(record.attachment);
@@ -207,21 +242,33 @@ export function sessionRecordsToMessages(records: SessionRecord[]): Message[] {
       pendingProducedBy = undefined;
       pendingProducedModel = undefined;
       pendingUsage = undefined;
+      const [summaryText, ...restoredTexts] = record.continuationTexts ?? [];
       messages.push({
         role: "user",
         content: [
           {
             type: "text",
-            text: compactSummaryUserMessage(readCompactionSummaryText(record.summary_ref)),
+            text:
+              summaryText ??
+              compactSummaryUserMessage(readCompactionSummaryText(record.summary_ref), {
+                includedVoiceCallTalk: record.includedVoiceCallTalk === true,
+              }),
           },
         ],
       });
       const preserved = Array.isArray(record.preservedImages)
         ? record.preservedImages.filter(isPreservedImageBlock)
         : [];
-      const { blocks: rehydrationBlocks } = buildPostCompactRehydration(preserved);
-      if (rehydrationBlocks.length > 0) {
-        messages.push({ role: "user", content: rehydrationBlocks });
+      const { blocks: rehydrationBlocks } = buildPostCompactRehydration(
+        preserved,
+        summaryText === undefined ? options : { readScope: null, taskOwnerId: null },
+      );
+      const restoredBlocks: ContentBlock[] = [
+        ...restoredTexts.map((text): ContentBlock => ({ type: "text", text })),
+        ...rehydrationBlocks,
+      ];
+      if (restoredBlocks.length > 0) {
+        messages.push({ role: "user", content: restoredBlocks });
       }
     }
   }
@@ -242,7 +289,7 @@ function coalesceConsecutiveSameRole(messages: Message[]): Message[] {
   const out: Message[] = [];
   for (const msg of messages) {
     const last = out[out.length - 1];
-    if (last && last.role === msg.role && last.id === undefined && msg.id === undefined) {
+    if (last && last.role === msg.role && last.id === msg.id) {
       out[out.length - 1] = {
         ...last,
         content: [...last.content, ...msg.content],
@@ -337,7 +384,7 @@ function assistantRecordBlocks(record: AssistantMessageRecord): ContentBlock[] {
       ...(record.producedAccount ? { producedAccount: record.producedAccount } : {}),
     });
   }
-  blocks.push(...textBlocks(record.content));
+  blocks.push(...assistantTextBlocksFromRuns(record.textRuns, record.content));
   return blocks;
 }
 
@@ -355,72 +402,4 @@ function lastUserMessageTailBlock(messages: Message[]): ContentBlock | undefined
   const last = messages[messages.length - 1];
   if (!last || last.role !== "user") return undefined;
   return last.content[last.content.length - 1];
-}
-
-function preserveResultBlocks(result: unknown): string | ToolResultContentBlock[] {
-  if (typeof result === "string") return result;
-  if (Array.isArray(result)) {
-    const blocks: ToolResultContentBlock[] = [];
-    let valid = true;
-    for (const item of result) {
-      if (!item || typeof item !== "object") {
-        valid = false;
-        break;
-      }
-      const obj = item as Record<string, unknown>;
-      if (obj.type === "text" && typeof obj.text === "string") {
-        blocks.push({ type: "text", text: obj.text });
-      } else if (obj.type === "image" && obj.source && typeof obj.source === "object") {
-        const src = obj.source as Record<string, unknown>;
-        if (
-          src.type === "base64" &&
-          typeof src.media_type === "string" &&
-          typeof src.data === "string" &&
-          src.data.length > 0
-        ) {
-          blocks.push({
-            type: "image",
-            source: {
-              type: "base64",
-              media_type: src.media_type as ImageMediaType,
-              data: src.data,
-            },
-            ...(obj.dimensions && typeof obj.dimensions === "object"
-              ? { dimensions: obj.dimensions as ImageDimensions }
-              : {}),
-          });
-        } else {
-          valid = false;
-          break;
-        }
-      } else if (obj.type === "pdf" && obj.source && typeof obj.source === "object") {
-        const src = obj.source as Record<string, unknown>;
-        if (
-          src.type === "base64" &&
-          src.media_type === "application/pdf" &&
-          typeof src.data === "string" &&
-          src.data.length > 0 &&
-          typeof obj.filename === "string" &&
-          typeof obj.pageCount === "number" &&
-          typeof obj.bytes === "number"
-        ) {
-          blocks.push({
-            type: "pdf",
-            source: { type: "base64", media_type: "application/pdf", data: src.data },
-            filename: obj.filename,
-            pageCount: obj.pageCount,
-            bytes: obj.bytes,
-          });
-        } else {
-          valid = false;
-          break;
-        }
-      } else {
-        valid = false;
-        break;
-      }
-    }
-    if (valid && blocks.length > 0) return blocks;
-  }
-  return formatToolInput(result);
 }

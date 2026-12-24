@@ -3,6 +3,27 @@ export interface EncodedPcm {
   level: number;
 }
 
+/** Float samples in [-1, 1] to signed 16-bit little-endian PCM, clamped. */
+export function encodePcm16(samples: ArrayLike<number>): Buffer {
+  const pcm = Buffer.allocUnsafe(samples.length * 2);
+  for (let index = 0; index < samples.length; index += 1) {
+    const sample = Math.max(-1, Math.min(1, samples[index] ?? 0));
+    pcm.writeInt16LE(Math.round(sample < 0 ? sample * 32768 : sample * 32767), index * 2);
+  }
+  return pcm;
+}
+
+/** Signed 16-bit little-endian PCM to float samples; a trailing odd byte is ignored. */
+export function decodePcm16(pcm: Uint8Array): Float32Array {
+  const view = new DataView(pcm.buffer, pcm.byteOffset, pcm.byteLength);
+  const samples = new Float32Array(Math.floor(pcm.byteLength / 2));
+  for (let index = 0; index < samples.length; index += 1) {
+    const value = view.getInt16(index * 2, true);
+    samples[index] = value < 0 ? value / 32768 : value / 32767;
+  }
+  return samples;
+}
+
 export class Pcm16Resampler {
   private readonly ratio: number;
   private samples: number[] = [];
@@ -34,11 +55,7 @@ export class Pcm16Resampler {
       this.samples.splice(0, consumed);
       this.position -= consumed;
     }
-    const pcm = Buffer.allocUnsafe(output.length * 2);
-    for (let index = 0; index < output.length; index += 1) {
-      const sample = Math.max(-1, Math.min(1, output[index] ?? 0));
-      pcm.writeInt16LE(Math.round(sample < 0 ? sample * 32768 : sample * 32767), index * 2);
-    }
+    const pcm = encodePcm16(output);
     // RMS in 16-bit sample units, normalized against 2000 with a sqrt curve
     // so quiet speech still spans the visualizer's full range.
     const rms = input.length > 0 ? Math.sqrt(energy / input.length) * 32768 : 0;

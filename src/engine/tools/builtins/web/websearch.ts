@@ -1,8 +1,9 @@
-import { getProviderConfig } from "@/engine/contract/registry.ts";
 import { invalid, parseInput } from "@/engine/tools/common.ts";
 import type { ToolHandler } from "@/engine/tools/contract.ts";
-import { searchDuckDuckGo } from "@/engine/tools/duckduckgo.ts";
 import { WebSearchSchema } from "@/engine/tools/dynamic/WebSearch.ts";
+import { searchToolResult } from "@/engine/tools/websearch/common.ts";
+import { searchFor } from "@/engine/tools/websearch/fallback.ts";
+import { AccountSuspendedError } from "@/kernel/std/types/error-meta.ts";
 import type { ToolCall, ToolResult } from "@/kernel/std/types/message.ts";
 
 export const WebSearch: ToolHandler = {
@@ -16,12 +17,12 @@ export const WebSearch: ToolHandler = {
     const input = parseInput(call as ToolCall);
     if (typeof input === "string") return invalid(call.id, input);
     try {
-      const fn = getProviderConfig(ctx.provider)?.webSearch ?? searchDuckDuckGo;
-      const payload = await fn(input, ctx);
-      return { tool_use_id: call.id, content: JSON.stringify(payload) };
+      const payload = await searchFor(input, ctx);
+      return searchToolResult(payload, call.id);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      return invalid(call.id, msg);
+      const result = invalid(call.id, msg);
+      return err instanceof AccountSuspendedError ? { ...result, stopsTurn: true } : result;
     }
   },
 };

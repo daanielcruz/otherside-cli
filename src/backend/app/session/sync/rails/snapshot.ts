@@ -1,11 +1,11 @@
 import type { Device } from "@/backend/shared/device.ts";
 import { appPermissionMode } from "@/backend/shared/permission-mode.ts";
-import { isProviderId, type ProviderId } from "@/kernel/std/types/provider-ids.ts";
+import { CATALOG } from "@/commands/catalog.ts";
+import { isProviderId } from "@/kernel/std/types/provider-ids.ts";
 import type { Broker, Session } from "@/kernel/std/types/session.ts";
 import {
   type CredentialsBundle,
-  hasConfiguredCredential,
-  type ProviderSlug,
+  hasConfiguredProviderCredential,
 } from "@/kernel/storage/credentials.ts";
 import {
   catalogModels,
@@ -13,24 +13,11 @@ import {
   findCatalogModel,
 } from "@/kernel/storage/model-catalog.ts";
 
-// Exhaustive over ProviderId so adding a provider without a credential slug
-// is a compile error instead of the provider silently missing from the app.
-const CATALOG_PROVIDER_SLUGS: Record<ProviderId, ProviderSlug> = {
-  anthropic: "anthropic",
-  "anthropic-cloud": "anthropic-cloud",
-  antigravity: "antigravity",
-  codex: "codex",
-  deepseek: "deepseek",
-  xai: "xai",
-  kimi: "kimi",
-  minimax: "minimax",
-  glm: "glm",
-  openai: "openai",
-};
-
-function providerSlugForCatalog(providerId: string): ProviderSlug | null {
-  if (!isProviderId(providerId)) return null;
-  return CATALOG_PROVIDER_SLUGS[providerId];
+function providerIsConfiguredForCatalog(
+  credentials: CredentialsBundle,
+  providerId: string,
+): boolean {
+  return isProviderId(providerId) && hasConfiguredProviderCredential(credentials, providerId);
 }
 
 export function compileAvailableModels(credentials: CredentialsBundle): Array<{
@@ -44,11 +31,10 @@ export function compileAvailableModels(credentials: CredentialsBundle): Array<{
     { id: string; name: string; models: Array<{ id: string; name: string }> }
   >();
   for (const m of catalog) {
-    const slug = providerSlugForCatalog(m.provider);
-    if (!slug || !hasConfiguredCredential(credentials, slug)) continue;
+    if (!providerIsConfiguredForCatalog(credentials, m.provider)) continue;
     const config = catalogProviderConfig(m.provider);
     const gate = config?.modelAvailable ?? (() => true);
-    if (!gate(m.id)) continue;
+    if (!gate(m.id, null)) continue;
     let providerSnapshot = providers.get(m.provider);
     if (!providerSnapshot) {
       providerSnapshot = {
@@ -65,9 +51,32 @@ export function compileAvailableModels(credentials: CredentialsBundle): Array<{
 
 export type AvailableModelsProviders = ReturnType<typeof compileAvailableModels>;
 
+export interface PanelCommand {
+  name: string;
+  aliases?: string[];
+  opens: "always" | "bare";
+  subcommands?: string[];
+}
+
+/** The commands that open a panel only the terminal can show, so the app can decide before sending one. */
+export function compilePanelCommands(): PanelCommand[] {
+  return CATALOG.flatMap((command) => {
+    if (!command.panel) return [];
+    return [
+      {
+        name: command.name,
+        ...(command.aliases ? { aliases: [...command.aliases] } : {}),
+        opens: command.panel,
+        ...(command.panelSubcommands ? { subcommands: [...command.panelSubcommands] } : {}),
+      },
+    ];
+  });
+}
+
 export function sessionLivePayload(args: {
   device: Device;
   session: Session;
+  sessionId?: string;
   broker: Broker;
   sessionSyncStatus: string;
 }): {
@@ -82,10 +91,11 @@ export function sessionLivePayload(args: {
   updated_at: string;
 } {
   const { device, session, broker, sessionSyncStatus } = args;
+  const sessionId = args.sessionId ?? session.id;
   const brokerState = broker.read();
   const modelEntry = findCatalogModel({ provider: brokerState.provider, model: brokerState.model });
   return {
-    id: session.id,
+    id: sessionId,
     environment_id: device.id,
     provider: brokerState.provider,
     model: modelEntry?.displayName ?? brokerState.model,

@@ -1,8 +1,9 @@
-import { afterEach, describe, expect, it } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { afterEach, describe, expect, it, spyOn } from "bun:test";
+import { appendFileSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import {
+  appendAssistantText,
   clear as clearBackgroundTasks,
   removeTask,
   resetEmitThrottleForTests,
@@ -10,6 +11,7 @@ import {
   startTask,
 } from "@/engine/background/tasks/background.ts";
 import { agentTranscriptPathForCwd } from "@/engine/session/paths.ts";
+import { removeScratch } from "@/kernel/std/testing/remove-scratch.ts";
 import { appStore, dispatch } from "@/store/app-store/index.ts";
 import { stripAnsi } from "@/terminal-runtime/text/presentation-sequences.js";
 import { StringViewAgentDocument } from "@/ui/app/string-view-agent-document.ts";
@@ -22,7 +24,7 @@ afterEach(() => {
   appStore.setState(() => initialAppState);
   clearBackgroundTasks();
   resetEmitThrottleForTests();
-  if (workspace !== undefined) rmSync(workspace, { recursive: true, force: true });
+  if (workspace !== undefined) removeScratch(workspace);
   workspace = undefined;
 });
 
@@ -88,6 +90,52 @@ describe("StringViewAgentDocument", () => {
     expect(rows).toContain("audit the emitter");
     expect(rows).toContain("the emitter drifts on settle");
     document.unmount();
+  });
+
+  it("keeps a running tool live across progress ticks and archives its result once", async () => {
+    const taskId = agentWithTranscript();
+    if (workspace === undefined) throw new Error("Missing fixture workspace");
+    const path = agentTranscriptPathForCwd(workspace, "parent-session", "fork-1");
+    const ts = new Date().toISOString();
+    appendFileSync(
+      path,
+      `${JSON.stringify({ type: "tool_call", ts, call_id: "slow-tool", tool_name: "Bash", args: { command: "bun test" } })}\n`,
+    );
+    const document = new StringViewAgentDocument();
+    document.mount(context);
+    const now = spyOn(Date, "now");
+    try {
+      dispatch({ type: "view/setViewingAgent", id: taskId });
+      await settle();
+      expect(document.snapshotScrollback(80).map(stripAnsi).join("\n")).not.toContain("Bash");
+      expect(document.render(80).map(stripAnsi).join("\n")).toContain("Bash");
+      expect(document.render(80).map(stripAnsi).join("\n")).not.toContain("ctrl+b");
+      for (let tick = 1; tick <= 3; tick++) {
+        now.mockReturnValue(Date.parse(ts) + tick * 10_000);
+        resetEmitThrottleForTests();
+        appendAssistantText(taskId, "progress");
+        await settle();
+        expect(document.takeScrollbackBatch(80)).toEqual({ mode: "idle" });
+        expect(document.render(80).map(stripAnsi).join("\n")).toContain("Bash");
+      }
+      appendFileSync(
+        path,
+        `${JSON.stringify({ type: "tool_result", ts, call_id: "slow-tool", result: "tests passed" })}\n`,
+      );
+      resetEmitThrottleForTests();
+      appendAssistantText(taskId, "done");
+      await settle();
+      const completed = document.takeScrollbackBatch(80);
+      expect(completed.mode).toBe("add");
+      expect(completed.mode === "add" ? completed.rows.map(stripAnsi).join("\n") : "").toContain(
+        "tests passed",
+      );
+      expect(document.takeScrollbackBatch(80)).toEqual({ mode: "idle" });
+      expect(document.render(80)).toEqual([]);
+    } finally {
+      now.mockRestore();
+      document.unmount();
+    }
   });
 
   it("closes when the selection returns to the main conversation", async () => {

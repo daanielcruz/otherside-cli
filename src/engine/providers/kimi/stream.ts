@@ -1,3 +1,4 @@
+import { noteRequestSigner } from "@/engine/accounts/quota-account.ts";
 import { connectionHeaders, connectionInit } from "@/engine/providers/_shared/connection.ts";
 import {
   detectQuotaExhaustion,
@@ -5,7 +6,7 @@ import {
   parseRetryAfterHeader,
 } from "@/engine/providers/_shared/retry.ts";
 import { readResponseBody } from "@/engine/providers/_shared/stream-body.ts";
-import { currentApiKey as currentKimiApiKey } from "@/engine/providers/kimi/auth.ts";
+import { requestSigning } from "@/engine/providers/kimi/auth.ts";
 import {
   API_MESSAGES_URL as KIMI_MESSAGES_URL,
   authHeader as kimiAuthHeader,
@@ -20,7 +21,8 @@ export const kimiStream: StreamFn = async function* kimiStreamFn(
   body: unknown,
   signal: AbortSignal,
 ): AsyncIterable<Uint8Array> {
-  const apiKey = await currentKimiApiKey();
+  const { signIn, apiKey, connection } = await requestSigning(ctx);
+  noteRequestSigner(ctx, "kimi", signIn);
   const fp = kimiFingerprint(ctx);
 
   const headers: Record<string, string> = {
@@ -37,6 +39,7 @@ export const kimiStream: StreamFn = async function* kimiStreamFn(
     headers,
     body: JSON.stringify(body),
     signal,
+    ...connection,
     ...connectionInit(ctx),
   });
 
@@ -75,5 +78,5 @@ export const kimiStream: StreamFn = async function* kimiStreamFn(
   }
 
   yield* readResponseBody(resp.body);
-  void refreshKimiQuotaWarning().catch(() => {});
+  void refreshKimiQuotaWarning(signIn).catch(() => {});
 };

@@ -1,4 +1,5 @@
 import * as agentsRegistry from "@/engine/agents/registry.ts";
+import { providerUsageDetails } from "@/engine/contract/provider-fields.ts";
 import { getProviderConfig } from "@/engine/contract/registry.ts";
 import { findModel } from "@/engine/model/catalog.ts";
 import { harnessBaselineBreakdown } from "@/engine/session/compact/harness-baseline.ts";
@@ -56,7 +57,7 @@ export function contextWindowWarning({
   suppressed,
 }: ContextWindowWarningArgs): UsageWarning | null {
   if (suppressed) return null;
-  if (getProviderConfig(provider)?.usageDetails?.hasPlanPanel) return null;
+  if (providerUsageDetails(getProviderConfig(provider), null)?.hasPlanPanel) return null;
   const contextTokens = contextUsageTotal(totals);
   if (contextTokens === null || contextTokens <= 0) return null;
   return providerContextWarning(provider, model, contextTokens);

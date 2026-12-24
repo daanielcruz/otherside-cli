@@ -18,8 +18,10 @@ type ScreenRow = string[];
  */
 export class ModelTerminal {
   private readonly screen: ScreenRow[];
+  private readonly history: string[] = [];
   private row: number;
   private col = 0;
+  private autoWrap = true;
 
   constructor(
     private readonly height: number,
@@ -29,6 +31,10 @@ export class ModelTerminal {
   ) {
     this.screen = Array.from({ length: height }, (_, index) => cellsOf(shell[index] ?? ""));
     this.row = Math.max(0, Math.min(height - 1, startRow));
+  }
+
+  scrollback(): readonly string[] {
+    return this.history;
   }
 
   visible(): string[] {
@@ -78,6 +84,11 @@ export class ModelTerminal {
   }
 
   private applyEscape(bytes: string, start: number): number {
+    if (bytes[start + 1] === "E") {
+      this.col = 0;
+      this.lineFeed();
+      return start + 2;
+    }
     // CSI: ESC [ params... finalByte
     if (bytes[start + 1] !== "[") return start + 1;
     let index = start + 2;
@@ -89,6 +100,10 @@ export class ModelTerminal {
     const final = bytes[index];
     index += 1;
     switch (final) {
+      case "h":
+      case "l":
+        if (params === "?7") this.autoWrap = final === "h";
+        break;
       case "A":
         this.row = Math.max(0, this.row - numParam(params, 1));
         break;
@@ -106,10 +121,14 @@ export class ModelTerminal {
         if (params === "2") this.screen[this.row] = [];
         break;
       case "J":
+        if (params === "0" || params === "") {
+          this.screen[this.row] = this.screen[this.row]?.slice(0, this.col) ?? [];
+          for (let row = this.row + 1; row < this.height; row++) this.screen[row] = [];
+        }
         if (params === "2") this.eraseScreen();
+        if (params === "3") this.history.length = 0;
         break;
-      // SGR ("m"), synchronized output ("?2026h"/"?2026l"), scrollback erase ("3J")
-      // move nothing on the visible grid.
+      // SGR and synchronized output move nothing on the visible grid.
     }
     return index;
   }
@@ -120,7 +139,7 @@ export class ModelTerminal {
 
   private lineFeed(): void {
     if (this.row >= this.height - 1) {
-      this.screen.shift();
+      this.history.push(this.screen.shift()?.join("").trimEnd() ?? "");
       this.screen.push([]);
       this.row = this.height - 1;
     } else {
@@ -133,10 +152,12 @@ export class ModelTerminal {
       const cells = stringWidth(segment);
       if (cells === 0) continue;
       if (this.col + cells > this.columns) {
+        if (!this.autoWrap) continue;
         this.col = 0;
         this.lineFeed();
       }
       this.writeCell(segment, cells);
+      if (!this.autoWrap) this.col = Math.min(this.col, this.columns - 1);
     }
   }
 

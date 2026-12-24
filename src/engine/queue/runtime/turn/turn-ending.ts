@@ -1,5 +1,6 @@
 import { classifyProviderError } from "@/engine/transport/_infra/classify/classify.ts";
 import { classifyError } from "@/engine/transport/_infra/classify/error-classifier.ts";
+import { ImageUnsendableError } from "@/kernel/std/image-resize.ts";
 import {
   type ErrorMeta,
   QuotaExhaustedError,
@@ -19,13 +20,30 @@ export type GoalCheckOutcome =
 export type TurnEnding =
   | { reason: "completed"; goalCheck?: GoalCheckOutcome }
   | { reason: "cancelled" }
+  | { reason: "hook_stopped" }
   | { reason: "context_full" }
   | { reason: "model_failed" }
   | { reason: "tool_call_unreadable" }
+  /** The response kept reaching the output token limit after every continuation. */
+  | { reason: "output_limit" }
+  /** An image in the conversation could not be fitted into a request. */
+  | { reason: "image_unsendable" }
   | { reason: "request_failed"; failure: RequestFailure };
 
 export function requestFailed(failure: RequestFailure): TurnEnding {
   return { reason: "request_failed", failure };
+}
+
+/** How a turn ended when its rounds threw instead of returning. */
+export function thrownTurnEnding(
+  err: unknown,
+  route: { provider: string; model: string },
+): TurnEnding {
+  const cause = err instanceof Error && err.cause !== undefined ? err.cause : err;
+  if (err instanceof ImageUnsendableError || cause instanceof ImageUnsendableError) {
+    return { reason: "image_unsendable" };
+  }
+  return requestFailed(requestFailureOfThrown(err, route));
 }
 
 /** The failure a classified provider error stands for. */

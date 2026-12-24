@@ -1,10 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { sessionPathForCwd } from "@/engine/session/paths.ts";
 import { Session } from "@/engine/session/record/index.ts";
 import { rewriteSession } from "@/engine/session/rewrite.ts";
+import { removeScratch } from "@/kernel/std/testing/remove-scratch.ts";
 
 const SESSION_ID = "rewrite-guard-session";
 const TS = "2026-07-29T00:00:00.000Z";
@@ -16,7 +17,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
-  rmSync(base, { recursive: true, force: true });
+  removeScratch(base);
 });
 
 /** A session holding one real turn, with the transcript already on disk. */

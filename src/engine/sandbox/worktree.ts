@@ -1,12 +1,6 @@
 import { readFileSync, statSync } from "node:fs";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 
-let cachedWorktreeMainRepo: string | null | undefined;
-
-export function resetWorktreeCacheForTests(): void {
-  cachedWorktreeMainRepo = undefined;
-}
-
 function readGitFile(gitPath: string): string | null {
   try {
     const info = statSync(gitPath);
@@ -33,20 +27,12 @@ function resolveMainRepoFromGitDir(gitdirRef: string, cwd: string): string | nul
   return segments.slice(0, gitDirIdx).join("/");
 }
 
-export function locateWorktreeMainRepo(cwd: string = process.cwd()): string | null {
-  if (cachedWorktreeMainRepo !== undefined) return cachedWorktreeMainRepo;
-  const gitPath = join(cwd, ".git");
+/** The main checkout of the linked worktree at `projectDir`, or null when it is not one. */
+export function locateWorktreeMainRepo(projectDir: string): string | null {
+  const gitPath = join(projectDir, ".git");
   const content = readGitFile(gitPath);
-  if (!content) {
-    cachedWorktreeMainRepo = null;
-    return null;
-  }
+  if (!content) return null;
   const gitdirRef = extractGitDirRef(content);
-  if (!gitdirRef) {
-    cachedWorktreeMainRepo = null;
-    return null;
-  }
-  const mainRepo = resolveMainRepoFromGitDir(gitdirRef, dirname(gitPath));
-  cachedWorktreeMainRepo = mainRepo;
-  return mainRepo;
+  if (!gitdirRef) return null;
+  return resolveMainRepoFromGitDir(gitdirRef, dirname(gitPath));
 }

@@ -13,16 +13,21 @@ export interface ClipboardImage {
 
 const SCREENSHOT_PATH = join(tmpdir(), `otherside_clipboard_${process.pid}.png`);
 
-function spawnSync(cmd: string[]): { code: number; stdout: string } {
+function spawnRawSync(cmd: string[]): { code: number; stdout: string } {
   try {
     const proc = Bun.spawnSync({ cmd, stdout: "pipe", stderr: "ignore" });
     return {
       code: proc.exitCode ?? 0,
-      stdout: (proc.stdout?.toString?.("utf8") ?? "").trim(),
+      stdout: proc.stdout?.toString?.("utf8") ?? "",
     };
   } catch {
     return { code: 1, stdout: "" };
   }
+}
+
+function spawnSync(cmd: string[]): { code: number; stdout: string } {
+  const res = spawnRawSync(cmd);
+  return { code: res.code, stdout: res.stdout.trim() };
 }
 
 function shellSync(command: string): { code: number; stdout: string } {
@@ -116,6 +121,56 @@ async function writeViaStdin(cmd: string[], text: string): Promise<boolean> {
     return (code ?? 0) === 0;
   } catch {
     return false;
+  }
+}
+
+const BINARY_SAMPLE_CHARS = 4_096;
+const MIN_REPLACEMENT_SAMPLE_CHARS = 32;
+const MAX_REPLACEMENT_RATIO = 0.05;
+
+export function isBinaryGarbage(text: string): boolean {
+  if (text.includes("\x00")) return true;
+  const sample = text.slice(0, BINARY_SAMPLE_CHARS);
+  if (sample.length < MIN_REPLACEMENT_SAMPLE_CHARS) return false;
+  let replacements = 0;
+  for (const ch of sample) {
+    if (ch === "\uFFFD") replacements++;
+  }
+  return replacements / sample.length > MAX_REPLACEMENT_RATIO;
+}
+
+export function readTextFromClipboard(): string {
+  switch (getPlatform()) {
+    case "macos": {
+      const r = spawnRawSync(["pbpaste"]);
+      return r.code === 0 ? r.stdout : "";
+    }
+    case "windows":
+    case "wsl": {
+      const exe = getPlatform() === "wsl" ? "powershell.exe" : "powershell";
+      const r = spawnRawSync([
+        exe,
+        "-NoProfile",
+        "-NonInteractive",
+        "-Command",
+        "Get-Clipboard -Raw",
+      ]);
+      return r.code === 0 ? r.stdout.replace(/\r\n/g, "\n").replace(/\n$/, "") : "";
+    }
+    case "linux": {
+      const tools: string[][] = [
+        ["wl-paste", "--no-newline"],
+        ["xclip", "-selection", "clipboard", "-o"],
+        ["xsel", "--clipboard", "--output"],
+      ];
+      for (const cmd of tools) {
+        const r = spawnRawSync(cmd);
+        if (r.code === 0) return r.stdout;
+      }
+      return "";
+    }
+    default:
+      return "";
   }
 }
 

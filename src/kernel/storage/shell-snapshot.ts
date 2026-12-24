@@ -3,8 +3,8 @@ import { mkdir, stat, unlink } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { shellSnapshotsDir } from "@/kernel/std/fs/paths.ts";
-import { interruptIsClaimed } from "@/kernel/std/proc/interrupt-claim.ts";
 import { isWindows } from "@/kernel/std/proc/platform.ts";
+import { installProcessSignalHandlers } from "@/kernel/std/proc/process-shutdown.ts";
 import { findShell } from "@/kernel/std/proc/shell.ts";
 
 const SNAPSHOT_CREATION_TIMEOUT_MS = 10_000;
@@ -135,19 +135,7 @@ function registerCleanupOnce(): void {
     } catch {}
   };
   process.on("exit", cleanup);
-  process.on("SIGINT", () => {
-    if (interruptIsClaimed()) return;
-    cleanup();
-    process.exit(130);
-  });
-  process.on("SIGTERM", () => {
-    cleanup();
-    process.exit(143);
-  });
-  process.on("SIGHUP", () => {
-    cleanup();
-    process.exit(129);
-  });
+  installProcessSignalHandlers(cleanup);
 }
 
 async function runSnapshotScript(

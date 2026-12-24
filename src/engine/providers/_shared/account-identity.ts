@@ -1,8 +1,21 @@
 import { createHash } from "node:crypto";
-import { readFileSync, statSync } from "node:fs";
 import type { ProviderId } from "@/kernel/std/types/provider-ids.ts";
-import type { CredentialsBundle } from "@/kernel/storage/credentials.ts";
-import { credentialsPath } from "@/kernel/storage/credentials.ts";
+import {
+  type AnthropicSignIn,
+  type BedrockCredential,
+  type CodexCredential,
+  credentialsSnapshot,
+  type GoogleCloudCredential,
+  type GoogleOauthTokens,
+  isBedrockSsoCredential,
+  isCodexApiKeyCredential,
+  isGoogleCloudApiKeyCredential,
+  isOpenCodeGoApiKeyCredential,
+  isOpenCodeGoOAuthCredential,
+  type OpenCodeGoCredential,
+  resolveAnthropicSignIn,
+  type ZaiCreds,
+} from "@/kernel/storage/credentials.ts";
 
 // Thinking/reasoning signatures are bound to the credential that produced
 // them. The fingerprint below is the stable per-account identity used to
@@ -10,47 +23,21 @@ import { credentialsPath } from "@/kernel/storage/credentials.ts";
 // It must stay stable across token refreshes (never derive from access or
 // refresh tokens) and must never leak raw key material into session files.
 
-interface BundleCacheEntry {
-  path: string;
-  mtimeMs: number;
-  size: number;
-  bundle: CredentialsBundle;
-}
-
-let bundleCache: BundleCacheEntry | null = null;
-
-function freshBundle(): CredentialsBundle {
-  const path = credentialsPath();
-  let mtimeMs = 0;
-  let size = 0;
-  try {
-    const stat = statSync(path);
-    mtimeMs = stat.mtimeMs;
-    size = stat.size;
-  } catch {
-    bundleCache = null;
-    return {};
-  }
-  if (
-    bundleCache &&
-    bundleCache.path === path &&
-    bundleCache.mtimeMs === mtimeMs &&
-    bundleCache.size === size
-  ) {
-    return bundleCache.bundle;
-  }
-  try {
-    const bundle = JSON.parse(readFileSync(path, "utf8")) as CredentialsBundle;
-    bundleCache = { path, mtimeMs, size, bundle };
-    return bundle;
-  } catch {
-    return {};
-  }
-}
-
 function keyDigest(material: string | undefined): string {
   if (!material) return "";
   return createHash("sha256").update(material).digest("hex").slice(0, 16);
+}
+
+/** The account an API key names: a short digest, never the key itself. */
+export function apiKeyFingerprint(apiKey: string): string {
+  return keyDigest(apiKey);
+}
+
+/** The account Z.AI credentials name: the signed-in user, else a digest of the key. */
+export function zaiAccount(creds: ZaiCreds | undefined): string {
+  return (
+    creds?.user?.user_id ?? creds?.user?.email ?? keyDigest(creds?.apiKey ?? creds?.zcodeJwtToken)
+  );
 }
 
 function firstEnv(...keys: string[]): string | undefined {
@@ -61,29 +48,74 @@ function firstEnv(...keys: string[]): string | undefined {
   return undefined;
 }
 
+function bedrockIdentity(credential: BedrockCredential): string {
+  if ("apiKey" in credential) return `api-key:${keyDigest(credential.apiKey)}`;
+  if (isBedrockSsoCredential(credential)) {
+    return `sso:${keyDigest(`${credential.startUrl}\0${credential.accountId}\0${credential.roleName}`)}`;
+  }
+  return `access-key:${keyDigest(credential.accessKeyId)}`;
+}
+
+/** The account an Anthropic sign-in names: stable across renewals, never key material. */
+export function anthropicSignInFingerprint(signIn: AnthropicSignIn | null): string {
+  if (signIn?.lane === "api_key") {
+    const { apiKey, workspaceId } = signIn.credential;
+    return `api-key:${keyDigest(workspaceId ? `${apiKey}\0${workspaceId}` : apiKey)}`;
+  }
+  if (signIn?.lane === "bedrock") return `bedrock:${bedrockIdentity(signIn.credential)}`;
+  return signIn?.lane === "oauth" ? (signIn.credential.accountUuid ?? "") : "";
+}
+
+/** What tells two Anthropic plans apart: a subscription's user beside its organization, else the fingerprint. */
+export function anthropicAccountKey(signIn: AnthropicSignIn | null): string {
+  if (signIn?.lane !== "oauth") return anthropicSignInFingerprint(signIn);
+  const { accountUuid, organizationUuid } = signIn.credential;
+  return accountUuid ? `${accountUuid}/${organizationUuid ?? ""}` : "";
+}
+
+/** The account a Codex credential names: the ChatGPT account, or a digest of a Platform key. */
+export function codexAccount(credential: CodexCredential | undefined): string {
+  if (isCodexApiKeyCredential(credential)) return `api-key:${keyDigest(credential.apiKey)}`;
+  return credential?.accountId ?? "";
+}
+
+/** The account a Google Cloud credential names: the gcloud project and account, or a digest of a Gemini API key. */
+export function googleCloudAccount(credential: GoogleCloudCredential): string {
+  if (isGoogleCloudApiKeyCredential(credential)) return `api-key:${keyDigest(credential.apiKey)}`;
+  return keyDigest(`${credential.project}\0${credential.account}`);
+}
+
+export function antigravityAccount(credential: GoogleOauthTokens | undefined): string {
+  return credential?.email ?? credential?.projectId ?? "";
+}
+
+/** The account an OpenCode Go sign-in names: stable across token rotations, never raw key material. */
+export function openCodeGoAccount(credential: OpenCodeGoCredential | undefined): string {
+  if (isOpenCodeGoApiKeyCredential(credential)) return `api-key:${keyDigest(credential.apiKey)}`;
+  if (!isOpenCodeGoOAuthCredential(credential)) return "";
+  const account = credential.accountId ?? credential.accountEmail ?? "";
+  if (account && credential.orgId) return `${account}:${credential.orgId}`;
+  return account || credential.orgId || "";
+}
+
 export function accountFingerprint(provider: ProviderId): string {
-  const bundle = freshBundle();
+  const bundle = credentialsSnapshot();
   switch (provider) {
-    case "anthropic": {
-      // accountUuid only: this value is also emitted verbatim as the wire
-      // metadata account_uuid, so no other field may substitute for it.
-      const tokens = bundle.anthropic;
-      return tokens?.accountUuid ?? "";
-    }
-    case "anthropic-cloud": {
-      return bundle["anthropic-cloud"]?.accountUuid ?? "";
-    }
-    case "codex": {
-      const tokens = bundle.codex;
-      return tokens?.accountId ?? "";
-    }
+    case "anthropic":
+      return anthropicSignInFingerprint(resolveAnthropicSignIn(bundle));
+    case "codex":
+      return codexAccount(bundle.codex);
     case "xai": {
       return bundle.xai?.accountId ?? "";
     }
-    case "antigravity": {
-      const tokens = bundle.antigravity;
-      return tokens?.email ?? tokens?.projectId ?? "";
+    case "aws-bedrock":
+      return bundle["aws-bedrock"] ? `bedrock:${bedrockIdentity(bundle["aws-bedrock"])}` : "";
+    case "google-cloud": {
+      const entry = bundle["google-cloud"];
+      return entry ? googleCloudAccount(entry) : "";
     }
+    case "antigravity":
+      return antigravityAccount(bundle.antigravity);
     // Env-first for api-key providers — mirrors makeApiKeyAuth.currentApiKey,
     // so the fingerprint always names the credential that signs the request.
     case "deepseek":
@@ -96,10 +128,13 @@ export function accountFingerprint(provider: ProviderId): string {
       return keyDigest(
         firstEnv("OTHERSIDE_MINIMAX_API_KEY", "MINIMAX_API_KEY") ?? bundle.minimax?.apiKey,
       );
-    case "glm":
-      return (
-        bundle.glm?.user?.user_id ?? bundle.glm?.user?.email ?? keyDigest(bundle.glm?.zcodeJwtToken)
-      );
+    case "zai":
+      return zaiAccount(bundle.zai);
+    case "opencode-go": {
+      const envKey = firstEnv("OTHERSIDE_OPENCODE_GO_API_KEY", "OPENCODE_API_KEY");
+      if (envKey) return `api-key:${keyDigest(envKey)}`;
+      return openCodeGoAccount(bundle["opencode-go"]);
+    }
     case "openai":
       return keyDigest(
         firstEnv("OTHERSIDE_OPENAI_API_KEY", "OPENAI_API_KEY") ?? bundle.openai?.apiKey,
@@ -107,6 +142,11 @@ export function accountFingerprint(provider: ProviderId): string {
     default:
       return "";
   }
+}
+
+/** The account id a subscription sign-in names on the wire; empty for a key or Bedrock. */
+export function anthropicAccountUuid(signIn: AnthropicSignIn | null): string {
+  return signIn?.lane === "oauth" ? (signIn.credential.accountUuid ?? "") : "";
 }
 
 // Strict equality with unknown treated as its own identity: two unknowns

@@ -1,15 +1,14 @@
 import { join } from "node:path";
 import { remoteHome } from "@/backend/shared/paths.ts";
 import { mkdirSecure, writeFileSecure } from "@/kernel/std/fs/secure-fs.ts";
-import type { ImageMediaType } from "@/kernel/std/types/image.ts";
+import {
+  isImageMediaType,
+  type MessageAttachment,
+  parseMessageAttachment,
+} from "@/kernel/std/types/attachment.ts";
 import type { ContentBlock } from "@/kernel/std/types/message.ts";
 
-export interface RemoteAttachment {
-  name: string;
-  mimeType: string;
-  base64: string;
-  size?: number;
-}
+export type RemoteAttachment = MessageAttachment;
 
 export interface IncomingMessage {
   text: string;
@@ -17,7 +16,6 @@ export interface IncomingMessage {
   attachments: RemoteAttachment[];
 }
 
-const IMAGE_MEDIA_TYPES = new Set(["image/png", "image/jpeg", "image/gif", "image/webp"]);
 const SAFE_NAME_RE = /[^a-zA-Z0-9._-]+/g;
 
 export interface BuildIncomingMessageDeps {
@@ -113,23 +111,8 @@ function parseIncomingPayload(
 }
 
 function parseAttachment(value: unknown): RemoteAttachment[] {
-  const record = objectRecord(value);
-  if (!record) return [];
-  if (
-    typeof record.name !== "string" ||
-    typeof record.mimeType !== "string" ||
-    typeof record.base64 !== "string"
-  ) {
-    return [];
-  }
-  return [
-    {
-      name: record.name,
-      mimeType: record.mimeType,
-      base64: record.base64,
-      ...(typeof record.size === "number" ? { size: record.size } : {}),
-    },
-  ];
+  const attachment = parseMessageAttachment(value);
+  return attachment ? [attachment] : [];
 }
 
 interface PersistedAttachment {
@@ -177,10 +160,6 @@ function imageExtension(mediaType: string): string {
 function sanitizeFileName(name: string, index: number): string {
   const cleaned = name.replace(SAFE_NAME_RE, "_").replace(/^\.+/, "").slice(0, 120);
   return cleaned || `attachment-${index}`;
-}
-
-function isImageMediaType(value: string): value is ImageMediaType {
-  return IMAGE_MEDIA_TYPES.has(value);
 }
 
 function objectRecord(value: unknown): Record<string, unknown> | null {

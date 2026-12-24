@@ -5,11 +5,6 @@ import type { ToolHandler } from "@/engine/tools/contract.ts";
 import { WriteSchema } from "@/engine/tools/dynamic/Write.ts";
 import { emitEnvBroadcast } from "@/kernel/channels/session-events.ts";
 import { chmodIfPosix, renameReplaceSync } from "@/kernel/std/fs/secure-fs.ts";
-import {
-  applyLineEndings,
-  defaultLineEndings,
-  detectLineEndings,
-} from "@/kernel/std/text/line-endings.ts";
 import type { ToolCall, ToolResult } from "@/kernel/std/types/message.ts";
 import type { RequestContext } from "@/kernel/std/types/request.ts";
 import {
@@ -17,7 +12,12 @@ import {
   snapshotBeforeFileMutation,
 } from "@/kernel/storage/file-history.ts";
 import { isNetworkSharePath, NETWORK_SHARE_PATH_ERROR } from "./path-guards.ts";
-import { readScopeKey, readState, updateReadState } from "./read/state.ts";
+import {
+  FILE_MODIFIED_SINCE_READ_MESSAGE,
+  FILE_NOT_READ_MESSAGE,
+  mayChangeUnreadFile,
+} from "./read/requirement.ts";
+import { changedSinceView, readScopeKey, readState, updateReadState } from "./read/state.ts";
 
 interface WriteInput {
   file_path?: unknown;
@@ -26,6 +26,33 @@ interface WriteInput {
 
 function err(toolUseId: string, msg: string): ToolResult {
   return { tool_use_id: toolUseId, content: msg, is_error: true };
+}
+
+// Trailing dots and spaces fall away from a file name on some file systems.
+const NOTEBOOK_PATH = /\.ipynb[. ]*$/i;
+
+/**
+ * Why an existing file may not be overwritten, or null when it may: it needs a
+ * recorded Read that was not cut short at the token limit, and must not have
+ * changed since. Only a model allowed to go without that Read may skip it, and
+ * never for a notebook or a file it saw cut short.
+ */
+async function overwriteRefusal(
+  ctx: RequestContext,
+  scope: string,
+  filePath: string,
+  currentContent: string,
+): Promise<string | null> {
+  const recorded = readState(scope, filePath);
+  if (recorded === undefined) {
+    const mayOverwriteUnread =
+      !NOTEBOOK_PATH.test(filePath) && (await mayChangeUnreadFile(ctx, filePath));
+    return mayOverwriteUnread ? null : FILE_NOT_READ_MESSAGE;
+  }
+  if (recorded.partialView === true) return FILE_NOT_READ_MESSAGE;
+  return changedSinceView(recorded, filePath, currentContent)
+    ? FILE_MODIFIED_SINCE_READ_MESSAGE
+    : null;
 }
 
 export const Write: ToolHandler = {
@@ -61,25 +88,8 @@ export const Write: ToolHandler = {
       try {
         priorMode = statSync(filePath).mode & 0o777;
       } catch {}
-      const recorded = readState(scope, filePath);
-      if (recorded) {
-        let currentMtime = recorded.timestamp;
-        try {
-          currentMtime = statSync(filePath).mtimeMs;
-        } catch {}
-        if (currentMtime > recorded.timestamp) {
-          let currentContent = "";
-          try {
-            currentContent = await Bun.file(filePath).text();
-          } catch {}
-          if (currentContent !== recorded.content) {
-            return err(
-              call.id,
-              "File has been modified since read, either by the user or by a linter. Read it again before attempting to write it.",
-            );
-          }
-        }
-      }
+      const refusal = await overwriteRefusal(ctx, scope, filePath, priorContent);
+      if (refusal !== null) return err(call.id, refusal);
     }
     await snapshotBeforeFileMutation(ctx, filePath);
 
@@ -92,12 +102,8 @@ export const Write: ToolHandler = {
       if (existsSync(stagePath)) unlinkSync(stagePath);
     } catch {}
 
-    const endings =
-      existed && priorContent.length > 0 ? detectLineEndings(priorContent) : defaultLineEndings();
-    const finalContent = applyLineEndings(content, endings);
-
     try {
-      await Bun.write(stagePath, finalContent);
+      await Bun.write(stagePath, content);
       chmodIfPosix(stagePath, priorMode ?? 0o644);
       renameReplaceSync(stagePath, filePath);
     } catch (e) {
@@ -108,7 +114,7 @@ export const Write: ToolHandler = {
     }
 
     recordFileMutationResult(ctx, filePath);
-    updateReadState(scope, filePath, finalContent);
+    updateReadState(scope, filePath, content);
 
     const numLines = content.length === 0 ? 0 : content.split("\n").length;
     const fileName = basename(filePath);
@@ -118,6 +124,12 @@ export const Write: ToolHandler = {
 
     return {
       tool_use_id: call.id,
+      meta: {
+        kind: "file_edit",
+        path: filePath,
+        oldText: existed ? priorContent : null,
+        newText: content,
+      },
       content: JSON.stringify({
         status: "ok",
         file_path: filePath,

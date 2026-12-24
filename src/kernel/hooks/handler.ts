@@ -4,13 +4,16 @@ import { stopWatchingSettings } from "@/kernel/config/settings-watch.ts";
 import type { HookEntry } from "@/kernel/std/types/hook-entry.ts";
 import { isCommandHook } from "@/kernel/std/types/hook-entry.ts";
 import type { ToolResult, ToolResultContentBlock } from "@/kernel/std/types/message.ts";
+import { permissionModeToWire } from "@/kernel/std/types/permission-mode.ts";
 import type { RequestContext } from "@/kernel/std/types/request.ts";
 import { startSettingsWatch } from "./config-change.ts";
-import type { EventCtx, FileChangedEventKind, HookEvent } from "./events.ts";
+import type { EventCtx, FileChangedEventKind, HookEvent, HookInputBase } from "./events.ts";
 import { fireEntry, type HookOutcome } from "./exec.ts";
 import { startFileChangedWatcher, stopFileChangedWatcher } from "./file-changed-watcher.ts";
 import type { HookHandler } from "./index.ts";
+import { modelHookIdentity } from "./model-identity.ts";
 import { hookOutcomeText, jsonObjectFromStdout, systemMessagesFromOutcomes } from "./response.ts";
+import { hookTimeoutMs, sessionEndBudgetMs } from "./timeout.ts";
 
 type HookEntryProvider = (event: HookEvent) => HookEntry[];
 
@@ -44,6 +47,7 @@ export function handlersFromHookMap(hooks: Partial<Record<HookEvent, HookEntry[]
           ctx: {
             toolName: call.name,
             toolInput: stringifyInput(call.input),
+            toolUseId: call.id,
             ...ambientFromRequestContext(ctx),
           },
         });
@@ -90,14 +94,14 @@ export function handlersFromHookMap(hooks: Partial<Record<HookEvent, HookEntry[]
   ];
 }
 
-function ambientFromRequestContext(ctx: RequestContext | undefined): {
-  sessionId?: string;
-  cwd?: string;
-} {
+function ambientFromRequestContext(
+  ctx: RequestContext | undefined,
+): Pick<HookInputBase, "permissionMode"> & Partial<Pick<HookInputBase, "sessionId" | "cwd">> {
   if (!ctx) return {};
   return {
     ...(typeof ctx.sessionId === "string" ? { sessionId: ctx.sessionId } : {}),
     ...(typeof ctx.cwd === "string" ? { cwd: ctx.cwd } : {}),
+    permissionMode: permissionModeToWire(ctx.permissionMode),
   };
 }
 
@@ -108,6 +112,35 @@ export async function fireHookEntries(entries: HookEntry[], ctx: EventCtx): Prom
 export interface PromptHookResult {
   outcomes: HookOutcome[];
   additionalContext: string[];
+  warnings: string[];
+}
+
+export function promptHookBlocks(outcome: HookOutcome): boolean {
+  return (
+    outcome.kind === "prompt_blocked" || (outcome.kind === "non_zero_exit" && outcome.code === 2)
+  );
+}
+
+function timeoutLabel(ms: number): string {
+  return ms < 1000 ? `${ms}ms` : `${Math.round(ms / 1000)}s`;
+}
+
+function promptHookWarning(outcome: HookOutcome, entry: HookEntry): string[] {
+  if (outcome.kind === "ok" || outcome.kind === "prompt_passed" || promptHookBlocks(outcome))
+    return [];
+  const name = isCommandHook(entry) ? ` [${entry.command}]` : "";
+  if (outcome.kind === "timeout") {
+    return [
+      `UserPromptSubmit hook${name} timed out after ${timeoutLabel(hookTimeoutMs(entry, "userPromptSubmit"))} — output discarded. Raise the hook's "timeout" to allow more time.`,
+    ];
+  }
+  if (outcome.kind === "spawn_failed") return [`UserPromptSubmit hook${name}: ${outcome.error}`];
+  if (outcome.kind === "non_zero_exit") {
+    return [
+      `UserPromptSubmit hook${name}: Failed with non-blocking status code: ${outcome.stderr.trim() || "No stderr output"}`,
+    ];
+  }
+  return [];
 }
 
 export interface PermissionDeniedSpecificOutput {
@@ -126,11 +159,29 @@ export async function fireUserPromptSubmitHooks(
 ): Promise<PromptHookResult> {
   const pluginEntries = listHookEntries("userPromptSubmit");
 
-  const outcomes = await fireAll([...(config.hooks?.userPromptSubmit ?? []), ...pluginEntries], {
+  const entries = [...(config.hooks?.userPromptSubmit ?? []), ...pluginEntries];
+  const rawOutcomes = await fireAll(entries, {
     kind: "userPromptSubmit",
     ctx: { promptText },
   });
-  return { outcomes, additionalContext: additionalContextFromOutcomes(outcomes) };
+  const outcomes: HookOutcome[] = rawOutcomes.map((outcome) => {
+    if (outcome.kind !== "ok") return outcome;
+    const response = jsonObjectFromStdout(outcome.stdout);
+    if (response?.decision !== "block") return outcome;
+    return {
+      kind: "prompt_blocked",
+      reason: typeof response.reason === "string" ? response.reason : "Prompt dropped by a hook",
+    };
+  });
+  const warnings = outcomes.flatMap((outcome, index) => {
+    const entry = entries[index];
+    return entry ? promptHookWarning(outcome, entry) : [];
+  });
+  return {
+    outcomes,
+    additionalContext: additionalContextFromOutcomes(outcomes, entries),
+    warnings,
+  };
 }
 
 export async function firePostToolBatchHooks(
@@ -179,7 +230,21 @@ export async function fireConfiguredHooks(
   ctx: EventCtx,
 ): Promise<HookOutcome[]> {
   const pluginEntries = listHookEntries(event);
-  const outcomes = await fireAll([...(config.hooks?.[event] ?? []), ...pluginEntries], ctx);
+  const entries = [...(config.hooks?.[event] ?? []), ...pluginEntries];
+  const matchValue =
+    ctx.kind === "Notification"
+      ? ctx.ctx.notification_type
+      : ctx.kind === "preModelSwitch" || ctx.kind === "postModelSwitch"
+        ? modelHookIdentity(ctx.ctx.to_model)
+        : ctx.kind === "permissionDenied"
+          ? ctx.ctx.toolName
+          : undefined;
+  const outcomes =
+    event === "sessionEnd"
+      ? await fireSessionEnd(entries, ctx)
+      : matchValue === undefined
+        ? await fireAll(entries, ctx)
+        : await fireMatchingHooks(entries, matchValue, ctx);
 
   if (event === "sessionStart" && ctx.kind === "sessionStart") {
     const fileChangedEntries = [
@@ -272,24 +337,41 @@ export async function fireWorktreeRemoveHooks(
   });
 }
 
-// UserPromptSubmit hook text reaches the model as system-style context injected
-// ahead of the prompt; `systemMessage` rides that same channel after any
-// `additionalContext` the hook also emitted.
-function additionalContextFromOutcomes(outcomes: HookOutcome[]): string[] {
+// UserPromptSubmit hook text reaches the model as system-style context after
+// the prompt; `systemMessage` rides that same channel after any context the
+// hooks also gave.
+function additionalContextFromOutcomes(outcomes: HookOutcome[], entries: HookEntry[]): string[] {
   const out: string[] = [];
-  for (const outcome of outcomes) {
-    if (outcome.kind !== "ok") continue;
-    const ctx = additionalContextFromStdout(outcome.stdout);
+  outcomes.forEach((outcome, index) => {
+    if (outcome.kind !== "ok") return;
+    const entry = entries[index];
+    const ctx = entry ? promptContextFromStdout(outcome.stdout, entry) : null;
     if (ctx) out.push(ctx);
-  }
+  });
   out.push(...systemMessagesFromOutcomes(outcomes));
   return out;
 }
 
-function additionalContextFromStdout(stdout: string): string | null {
+/**
+ * The context one successful hook gave its prompt. A JSON reply gives its
+ * `additionalContext`, or failing that `hookSpecificOutput.additionalContext`
+ * when it names UserPromptSubmit; a command's reply that is not JSON is the
+ * context itself.
+ */
+function promptContextFromStdout(stdout: string, entry: HookEntry): string | null {
+  const trimmed = stdout.trim();
+  if (!trimmed.startsWith("{")) return isCommandHook(entry) && trimmed.length > 0 ? trimmed : null;
   const parsed = jsonObjectFromStdout(stdout);
   if (!parsed) return null;
-  const value = parsed.additionalContext;
+  const hookSpecificOutput = parsed.hookSpecificOutput;
+  const nested =
+    isObject(hookSpecificOutput) && hookSpecificOutput.hookEventName === "UserPromptSubmit"
+      ? hookSpecificOutput.additionalContext
+      : undefined;
+  return contextText(parsed.additionalContext) ?? contextText(nested);
+}
+
+function contextText(value: unknown): string | null {
   return typeof value === "string" && value.trim().length > 0 ? value : null;
 }
 
@@ -371,7 +453,7 @@ export function preToolUseDecisionFromOutcomes(outcomes: HookOutcome[]): PreTool
   for (const outcome of outcomes) {
     if (outcome.kind !== "ok") {
       rank = 3;
-      reason = reason ?? taskHookFeedback(outcome);
+      reason = reason ?? hookOutcomeFeedback(outcome);
       continue;
     }
 
@@ -437,6 +519,16 @@ async function fireMatchingHooks(
   );
 }
 
+/** Side by side, so the budget bounds all of them and not each one in turn. */
+function fireSessionEnd(entries: HookEntry[], ctx: EventCtx): Promise<HookOutcome[]> {
+  const budgetMs = sessionEndBudgetMs(entries);
+  return Promise.all(
+    entries.map((entry) =>
+      fireEntry(entry, ctx, entry.timeout ? Math.min(entry.timeout * 1_000, budgetMs) : budgetMs),
+    ),
+  );
+}
+
 async function fireAll(entries: HookEntry[], ctx: EventCtx): Promise<HookOutcome[]> {
   const out: HookOutcome[] = [];
   for (const entry of entries) {
@@ -471,33 +563,6 @@ function stringifyInput(input: unknown): string {
   }
 }
 
-export async function fireTaskHook(input: {
-  event: "taskCreated" | "taskCompleted";
-  ctx: RequestContext;
-  taskId: string;
-  subject: string;
-  description: string;
-}): Promise<string | null> {
-  const { event, ctx, taskId, subject, description } = input;
-  const taskHooks = ctx.taskHooks;
-  if (!taskHooks) return null;
-  const configured = event === "taskCreated" ? taskHooks.created : taskHooks.completed;
-  const entries = configured.filter(isCommandHook);
-  if (entries.length === 0) return null;
-  const outcomes = await fireHookEntries(entries, {
-    kind: event,
-    ctx: { taskId, subject, description, sessionId: ctx.sessionId },
-  });
-  const feedback: string[] = [];
-  for (const outcome of outcomes) {
-    if (outcome.kind === "ok" || outcome.kind === "prompt_passed") continue;
-    feedback.push(taskHookFeedback(outcome));
-  }
-  if (feedback.length === 0) return null;
-  const label = event === "taskCreated" ? "TaskCreated" : "TaskCompleted";
-  return `${label} hook feedback:\n${feedback.join("\n")}`;
-}
-
 // PostToolUse hooks run after the tool has already produced its ToolResult:
 // a nonzero exit, timeout, or spawn failure is non-blocking feedback, not a
 // reason to discard or replace what the tool actually returned. Every non-"ok"
@@ -509,7 +574,7 @@ function postToolUseHookFeedback(outcomes: HookOutcome[]): string[] {
   const feedback: string[] = [];
   for (const outcome of outcomes) {
     if (outcome.kind === "ok" || outcome.kind === "prompt_passed") continue;
-    feedback.push(taskHookFeedback(outcome));
+    feedback.push(hookOutcomeFeedback(outcome));
   }
   feedback.push(...systemMessagesFromOutcomes(outcomes));
   return feedback;
@@ -529,7 +594,7 @@ export function appendPostToolUseFeedback(result: ToolResult, feedback: string[]
   return { ...result, content: [...original, note] };
 }
 
-function taskHookFeedback(outcome: HookOutcome): string {
+function hookOutcomeFeedback(outcome: HookOutcome): string {
   switch (outcome.kind) {
     case "non_zero_exit": {
       const text = hookOutcomeText(outcome);

@@ -1,3 +1,5 @@
+import { signInGuidance } from "@/engine/accounts/sign-in-guidance.ts";
+import { checkAccountAccess, stopOnSuspension } from "@/engine/providers/antigravity/access.ts";
 import {
   authorizationHeader,
   currentTokens,
@@ -10,9 +12,18 @@ import {
   streamGenerateContentUrl,
 } from "@/engine/providers/antigravity/fingerprint.ts";
 import { resolveAntigravityModel } from "@/engine/providers/antigravity/models.ts";
-import { lastStepIndex, turnIds } from "@/engine/providers/antigravity/turn.ts";
-import { refreshAntigravityQuotaWarning } from "@/engine/providers/antigravity/usage.ts";
+import { CODE_ASSIST_CONNECTIONS } from "@/engine/providers/antigravity/rpc.ts";
+import { startRequestTiming } from "@/engine/providers/antigravity/timing-diagnostics.ts";
+import {
+  lastStepIndex,
+  noteRefusedAttempt,
+  refusedAttempts,
+  turnIds,
+  withRefusedAttemptSteps,
+} from "@/engine/providers/antigravity/turn.ts";
+import { encodeRequestBody } from "@/engine/providers/antigravity/wire-json.ts";
 import type { StreamFn } from "@/engine/transport/_infra/classify/types.ts";
+import { reportAttemptProgress } from "@/engine/transport/_infra/classify/waiting.ts";
 import {
   collectErrorBody,
   type Http1Response,
@@ -31,27 +42,25 @@ function headerLinesFrom(headers: Record<string, string>): string[] {
   return Object.entries(headers).map(([name, value]) => `${name}: ${value}`);
 }
 
-async function rejectStatus(res: Http1Response): Promise<void> {
+/** Throws the error a response's status stands for; a 2xx passes. */
+export async function rejectStatus(
+  res: Http1Response,
+  account: string | null = null,
+): Promise<void> {
+  if (res.status >= 200 && res.status < 300) return;
+  const text = await collectErrorBody(res.body).catch(() => "");
+  stopOnSuspension(account, res.status, text);
   if (res.status === 401) {
-    const text = await collectErrorBody(res.body).catch(() => "");
     throw new Error(
-      `HTTP 401 from antigravity: ${truncateEllipsis(text, 300)} — re-run \`otherside login --provider antigravity\``,
+      `HTTP 401 from antigravity: ${truncateEllipsis(text, 300)} — ${signInGuidance("antigravity")}`,
     );
   }
-  if (res.status === 429) {
-    const text = await collectErrorBody(res.body).catch(() => "");
-    const ra = res.headers.get("retry-after") ?? null;
-    throw new ProviderHttpError({
-      provider: "antigravity",
-      status: 429,
-      body: text,
-      retryAfterHeader: ra,
-    });
-  }
-  if (res.status < 200 || res.status >= 300) {
-    const text = await collectErrorBody(res.body).catch(() => "");
-    throw new ProviderHttpError({ provider: "antigravity", status: res.status, body: text });
-  }
+  throw new ProviderHttpError({
+    provider: "antigravity",
+    status: res.status,
+    body: text,
+    retryAfterHeader: res.headers.get("retry-after") ?? null,
+  });
 }
 
 export const antigravityStream: StreamFn = async function* antigravityStreamFn(
@@ -59,33 +68,51 @@ export const antigravityStream: StreamFn = async function* antigravityStreamFn(
   body: unknown,
   signal: AbortSignal,
 ): AsyncIterable<Uint8Array> {
+  signal.throwIfAborted();
   const tokens = await currentTokens();
-  const project = await resolveProjectId(tokens);
-  const bearer = await authorizationHeader();
+  const project = await resolveProjectId(tokens, undefined, signal);
+  signal.throwIfAborted();
+  const bearer = await authorizationHeader(tokens);
   const config = await loadConfig();
 
-  const request = isRequestBody(body) ? body : {};
   const ids = turnIds(ctx.sessionId, ctx.agentOwnerId);
+  const request = withRefusedAttemptSteps(isRequestBody(body) ? body : {}, ids.trajectoryId);
   const envelope = buildCloudCodeEnvelope({
     model: resolveAntigravityModel(ctx.model, ctx.effort).wireModel,
     project,
     requestId: buildRequestId({
       conversationId: ids.conversationId,
       trajectoryId: ids.trajectoryId,
-      turn: lastStepIndex(request) + 1,
+      turn: lastStepIndex(request) + refusedAttempts(ids.trajectoryId) + 1,
     }),
     request,
-    googleOneAi: config.antigravityGoogleOneAi !== false,
+    googleOneAi: config.antigravityGoogleOneAi === true,
   });
 
-  const res = await sendChunkedRequest({
-    url: new URL(streamGenerateContentUrl()),
-    headerLines: headerLinesFrom(buildInferenceHeaders({ bearer })),
-    payload: Buffer.from(JSON.stringify(envelope), "utf8"),
-    abortSignal: signal,
-  });
+  signal.throwIfAborted();
+  const account = checkAccountAccess();
+  const timing = startRequestTiming(envelope);
+  let res: Http1Response;
+  try {
+    reportAttemptProgress(ctx, "sending");
+    res = await sendChunkedRequest({
+      url: new URL(streamGenerateContentUrl()),
+      headerLines: headerLinesFrom(buildInferenceHeaders({ bearer })),
+      payload: Buffer.from(encodeRequestBody(envelope), "utf8"),
+      abortSignal: signal,
+      poolPartition: CODE_ASSIST_CONNECTIONS,
+      ...(ctx.freshConnection ? { freshConnection: true } : {}),
+      onRequestWritten: () => {
+        reportAttemptProgress(ctx, "sent");
+      },
+    });
+  } catch (error) {
+    timing?.failed(error);
+    throw error;
+  }
+  timing?.headers(res);
 
-  await rejectStatus(res);
-  yield* res.body;
-  void refreshAntigravityQuotaWarning(ctx.model).catch(() => {});
+  if (res.status >= 500) noteRefusedAttempt(ids.trajectoryId);
+  await rejectStatus(res, account);
+  yield* timing ? timing.body(res.body) : res.body;
 };

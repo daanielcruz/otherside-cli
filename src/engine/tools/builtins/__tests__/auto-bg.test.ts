@@ -7,7 +7,7 @@ import { defaultBackgroundTimeoutMs } from "@/engine/tools/_infra/command-analys
 import { getRuntimeKind, setRuntimeKind } from "@/kernel/std/proc/runtime-mode.ts";
 import { runForegroundWithAutoBg } from "../auto-bg.ts";
 import { killBackground, listBackground, SHELLS } from "../background.ts";
-import { isAutoBackgroundableCommand } from "../safety.ts";
+import * as shellExec from "../exec.ts";
 
 const runtimeBefore = getRuntimeKind();
 
@@ -18,17 +18,38 @@ afterEach(() => {
   setRuntimeKind(runtimeBefore);
 });
 
-describe("isAutoBackgroundableCommand", () => {
-  it("excludes git invocations", () => {
-    expect(isAutoBackgroundableCommand("git")).toBe(false);
-    expect(isAutoBackgroundableCommand("git push origin main")).toBe(false);
-    expect(isAutoBackgroundableCommand("/usr/local/bin/git push")).toBe(false);
-    expect(isAutoBackgroundableCommand("xargs git push")).toBe(false);
-    expect(isAutoBackgroundableCommand("echo git push")).toBe(true);
-  });
-});
-
 describe("runForegroundWithAutoBg", () => {
+  it("moves a command still running at its timeout to the background", async () => {
+    const outcome = await runForegroundWithAutoBg({
+      command: "cd . && sleep 30",
+      displayCommand: "<description>",
+      parentToolCallId: "call-timeout-handoff",
+      timeoutMs: 50,
+      movesOnTimeout: true,
+      cwd: process.cwd(),
+    });
+
+    expect(outcome.promoted).toBe(true);
+    if (!outcome.promoted) return;
+    expect(outcome.cause).toBe("timeout");
+    expect(SHELLS.get(outcome.shellId)?.status).toBe("running");
+  });
+
+  it("stops a command at its timeout when it does not move", async () => {
+    const outcome = await runForegroundWithAutoBg({
+      command: "sleep 30",
+      displayCommand: "<description>",
+      parentToolCallId: "call-timeout-stop",
+      timeoutMs: 50,
+      movesOnTimeout: false,
+      cwd: process.cwd(),
+    });
+
+    expect(outcome.promoted).toBe(false);
+    if (outcome.promoted) return;
+    expect(outcome.result.timedOut).toBe(true);
+  });
+
   it("captures post-exit output in a promoted task result", async () => {
     let resolveExit: (code: number | null) => void = () => {};
     const exited = new Promise<number | null>((resolve) => {
@@ -45,11 +66,12 @@ describe("runForegroundWithAutoBg", () => {
         controller.close();
       },
     });
-    const spawnSpy = spyOn(Bun, "spawn").mockReturnValue({
+    const actual = shellExec.spawnShell("sleep 300", { cwd: process.cwd() });
+    const spawnSpy = spyOn(shellExec, "spawnShell").mockReturnValue({
       stdout,
       stderr,
       exited,
-      pid: 123_457,
+      pid: actual.pid,
       kill: () => {},
     } as never);
     let taskId = "";
@@ -68,6 +90,7 @@ describe("runForegroundWithAutoBg", () => {
         displayCommand: "promoted post-exit drain test",
         parentToolCallId: "call-promoted-post-exit-drain",
         timeoutMs: 10_000,
+        movesOnTimeout: false,
         cwd: process.cwd(),
         userBgSignaled: Promise.resolve(),
       });
@@ -86,6 +109,7 @@ describe("runForegroundWithAutoBg", () => {
     } finally {
       unsubscribe();
       spawnSpy.mockRestore();
+      await shellExec.terminateShell(actual);
     }
   });
 
@@ -105,6 +129,7 @@ describe("runForegroundWithAutoBg", () => {
       displayCommand: "long-running test command",
       parentToolCallId: "call_test",
       timeoutMs: 10_000,
+      movesOnTimeout: false,
       cwd: process.cwd(),
       signal: controller.signal,
       userBgSignaled: Promise.resolve(),
@@ -121,6 +146,7 @@ describe("runForegroundWithAutoBg", () => {
       displayCommand: "promoted session stamp test",
       parentToolCallId: "call-promoted-session-stamp",
       timeoutMs: 10_000,
+      movesOnTimeout: false,
       cwd: process.cwd(),
       sessionId,
       userBgSignaled: Promise.resolve(),
@@ -138,6 +164,7 @@ describe("runForegroundWithAutoBg", () => {
       displayCommand: "<description>",
       parentToolCallId: "call-promoted-deadline",
       timeoutMs: 10_000,
+      movesOnTimeout: false,
       cwd: process.cwd(),
       userBgSignaled: Promise.resolve(),
     });
@@ -155,6 +182,7 @@ describe("runForegroundWithAutoBg", () => {
       displayCommand: "<description>",
       parentToolCallId: "call-promoted-unlimited",
       timeoutMs: 10_000,
+      movesOnTimeout: false,
       cwd: process.cwd(),
       userBgSignaled: Promise.resolve(),
     });

@@ -1,8 +1,10 @@
-import {
-  accountFingerprint,
-  sameAccountFingerprint,
-} from "@/engine/providers/_shared/account-identity.ts";
+import { producedAccount } from "@/engine/accounts/session-sign-in.ts";
+import { sameAccountFingerprint } from "@/engine/providers/_shared/account-identity.ts";
 import { isReasoningReplayRejected } from "@/engine/providers/_shared/reasoning-replay-state.ts";
+import {
+  readResponseEvents,
+  responseTextDelta,
+} from "@/engine/providers/_shared/response-events.ts";
 import { streamErrorToHttpError } from "@/engine/providers/_shared/retry.ts";
 import { toolArgumentsObject } from "@/engine/providers/_shared/streaming-json-repair.ts";
 import { thinkingProvenance } from "@/engine/providers/_shared/thinking-provenance.ts";
@@ -13,11 +15,13 @@ import {
   modelListsEffort,
   modelSupportsReasoning,
 } from "@/engine/providers/xai/models.ts";
-import { parseSse } from "@/kernel/std/stream/sse.ts";
+import { hostedSearchTools, isHostedSearchName } from "@/engine/providers/xai/search/request.ts";
+import { HostedSearchStream, hostedSearchReplay } from "@/engine/providers/xai/search/stream.ts";
 import type { ProviderEvent } from "@/kernel/std/types/events.ts";
 import type { ContentBlock, Message } from "@/kernel/std/types/message.ts";
 import { toolResultText } from "@/kernel/std/types/message.ts";
 import type { RequestContext } from "@/kernel/std/types/request.ts";
+import { isRecord } from "@/kernel/std/value-guards.ts";
 
 // xAI's CLI chat proxy speaks the OpenAI Responses protocol. Input items are
 // `{type:"message", role, content}` (content is a plain string for text, an
@@ -45,31 +49,17 @@ interface GrokHostedTool {
 
 type GrokTool = GrokFunctionTool | GrokHostedTool;
 
-interface HarnessToolDecl {
-  name?: string;
-  description?: string;
-  input_schema?: unknown;
-}
-
 const EMPTY_SCHEMA = { type: "object", properties: {} };
 const REASONING_SUMMARY = "concise";
-const WEB_SEARCH_TOOL_NAME = "WebSearch";
-const WEB_SEARCH_TOOL_ALIASES = new Set([WEB_SEARCH_TOOL_NAME, "web_search"]);
 
-function isWebSearchToolName(name: string): boolean {
-  return WEB_SEARCH_TOOL_ALIASES.has(name);
-}
-
-// Web search rides as the server-executed hosted tool (mirrors the grok-cli
-// wire and the codex web_search path) rather than a client function, so the
-// proxy runs the search inline and streams back web_search_call items.
-function toolsToGrok(tools: unknown[]): GrokTool[] {
+// Hosted searches execute inside the provider turn, not through local dispatch.
+function toolsToGrok(tools: unknown[], ctx: RequestContext): GrokTool[] {
   const out: GrokTool[] = [];
-  for (const t of tools) {
-    if (!t || typeof t !== "object") continue;
-    const decl = t as HarnessToolDecl;
-    if (typeof decl.name !== "string" || decl.name.length === 0) continue;
-    if (isWebSearchToolName(decl.name)) continue;
+  let hasDeclarations = false;
+  for (const decl of tools) {
+    if (!isRecord(decl) || typeof decl.name !== "string" || decl.name.length === 0) continue;
+    hasDeclarations = true;
+    if (isHostedSearchName(decl.name)) continue;
     const def: GrokFunctionTool = {
       type: "function",
       name: decl.name,
@@ -78,18 +68,17 @@ function toolsToGrok(tools: unknown[]): GrokTool[] {
     if (typeof decl.description === "string") def.description = decl.description;
     out.push(def);
   }
-  // Only agent turns carry the toolset; keep bare aux turns (e.g. title
-  // generation) free of the hosted search, matching the grok-cli wire.
-  if (out.length > 0) out.push({ type: "web_search" });
+  // Auxiliary requests without tools do not enable hosted search.
+  if (hasDeclarations) out.push(...hostedSearchTools(ctx));
   return out;
 }
 
-function collectWebSearchCallIds(messages: Message[]): Set<string> {
+function collectHostedSearchCallIds(messages: Message[]): Set<string> {
   const ids = new Set<string>();
   for (const m of messages) {
     if (m.role !== "assistant") continue;
     for (const b of m.content) {
-      if (b.type === "tool_use" && isWebSearchToolName(b.name)) ids.add(b.id);
+      if (b.type === "tool_use" && isHostedSearchName(b.name)) ids.add(b.id);
     }
   }
   return ids;
@@ -102,7 +91,17 @@ function blockToText(blocks: ContentBlock[]): string {
     .join("\n");
 }
 
-function toolResultToGrok(r: Extract<ContentBlock, { type: "tool_result" }>): GrokInputItem {
+function toolResultToGrok(
+  r: Extract<ContentBlock, { type: "tool_result" }>,
+  hostedIds: ReadonlySet<string>,
+): GrokInputItem {
+  if (hostedIds.has(r.tool_use_id)) {
+    return {
+      type: "message",
+      role: "assistant",
+      content: `Search results:\n${toolResultText(r.content)}`,
+    };
+  }
   return {
     type: "function_call_output",
     call_id: r.tool_use_id,
@@ -138,9 +137,8 @@ function messagesToGrokInput(
   suppressEncryptedReasoning: boolean,
 ): GrokInputItem[] {
   const out: GrokInputItem[] = [];
-  // Hosted web_search calls are replayed by the proxy via encrypted reasoning,
-  // so their local echoes must not be re-sent as function_call items.
-  const webSearchCallIds = collectWebSearchCallIds(messages);
+  // Hosted calls replay as provider items, never as client function calls.
+  const hostedIds = collectHostedSearchCallIds(messages);
   for (const m of messages) {
     if (m.role === "system") {
       const text = blockToText(m.content);
@@ -152,8 +150,7 @@ function messagesToGrokInput(
         (b): b is Extract<ContentBlock, { type: "tool_result" }> => b.type === "tool_result",
       );
       for (const r of toolResults) {
-        if (webSearchCallIds.has(r.tool_use_id)) continue;
-        out.push(toolResultToGrok(r));
+        out.push(toolResultToGrok(r, hostedIds));
       }
       const userItem = userMessageItem(m.content);
       if (userItem) out.push(userItem);
@@ -187,7 +184,11 @@ function messagesToGrokInput(
         (b): b is Extract<ContentBlock, { type: "tool_use" }> => b.type === "tool_use",
       );
       for (const tu of toolUses) {
-        if (isWebSearchToolName(tu.name)) continue;
+        if (isHostedSearchName(tu.name)) {
+          const replay = hostedSearchReplay(tu.input);
+          if (replay) out.push(replay);
+          continue;
+        }
         out.push({
           type: "function_call",
           call_id: tu.id,
@@ -203,8 +204,7 @@ function messagesToGrokInput(
         (b): b is Extract<ContentBlock, { type: "tool_result" }> => b.type === "tool_result",
       );
       for (const r of toolResults) {
-        if (webSearchCallIds.has(r.tool_use_id)) continue;
-        out.push(toolResultToGrok(r));
+        out.push(toolResultToGrok(r, hostedIds));
       }
     }
   }
@@ -238,7 +238,7 @@ export function translateRequestGrok(
   messages: Message[],
   tools: unknown[],
 ): unknown {
-  const grokTools = toolsToGrok(tools);
+  const grokTools = toolsToGrok(tools, ctx);
 
   // "Thinking off" (disableThinking, aux one-shots) maps to the synthetic "none"
   // — but the chat proxy 400s `reasoning_effort: "none"` on the reasoning
@@ -255,7 +255,7 @@ export function translateRequestGrok(
     input: messagesToGrokInput(
       messages,
       ctx.model,
-      accountFingerprint(ctx.provider),
+      producedAccount(ctx, ctx.provider),
       !fullThinking || isReasoningReplayRejected(ctx.sessionId, ctx.provider),
     ),
     store: false,
@@ -279,6 +279,10 @@ export function translateRequestGrok(
   if (grokTools.length > 0) {
     body.tools = grokTools;
     body.tool_choice = "auto";
+    body.include = [
+      ...(fullThinking ? ["reasoning.encrypted_content"] : []),
+      "no_inline_citations",
+    ];
   }
   return body;
 }
@@ -289,59 +293,57 @@ interface GrokToolBuf {
   buffer: string;
 }
 
-interface GrokWebSearchStart {
-  startedAt: number;
-  query: string;
-  url?: string;
-  pattern?: string;
-  actionType: string;
-}
-
-function webSearchActionFields(action: Record<string, unknown>): {
-  actionType: string;
-  query: string;
-  url?: string;
-  pattern?: string;
-} {
-  const actionType = String(action.type ?? "");
-  if (actionType === "open_page") {
-    const url = typeof action.url === "string" ? action.url : "";
-    return { actionType, query: url, url };
-  }
-  if (actionType === "find_in_page") {
-    const url = typeof action.url === "string" ? action.url : "";
-    const pattern = typeof action.pattern === "string" ? action.pattern : "";
-    return { actionType, query: pattern, url, pattern };
-  }
-  let query = typeof action.query === "string" ? action.query : "";
-  if (!query && Array.isArray(action.queries)) {
-    const arr = action.queries.filter((x): x is string => typeof x === "string");
-    if (arr[0]) query = arr.length > 1 ? `${arr[0]} ...` : arr[0];
-  }
-  return { actionType, query };
+function grokUsage(value: unknown): ProviderEvent | null {
+  const usage = usageFromOpenAi(value);
+  if (usage?.kind !== "usage" || !isRecord(value) || !isRecord(value.context_details)) return usage;
+  // Hosted searches count multiple passes in usage, but only the final pass occupies context.
+  const { input_tokens: input, output_tokens: output } = value.context_details;
+  if (typeof input !== "number" || !Number.isSafeInteger(input) || input < 0) return usage;
+  if (typeof output !== "number" || !Number.isSafeInteger(output) || output < 0) return usage;
+  return { ...usage, contextTokens: input + output };
 }
 
 export async function* translateResponseGrok(
   raw: AsyncIterable<Uint8Array>,
 ): AsyncIterable<ProviderEvent> {
   const tools = new Map<string, GrokToolBuf>();
-  const webSearches = new Map<string, GrokWebSearchStart>();
+  const searches = new HostedSearchStream();
   let started = false;
   let sawTool = false;
   let sawTerminal = false;
-  let reasoningSummaryPartsSeen = 0;
+  const summaryParts = new Map<string, number>();
+  let lastReasoning: { itemId: string; source: string; part: number } | undefined;
+  function* emitReasoning(input: {
+    itemId: string;
+    source: string;
+    part: number;
+    text: string;
+  }): Generator<ProviderEvent> {
+    if (
+      lastReasoning &&
+      (lastReasoning.itemId !== input.itemId ||
+        lastReasoning.source !== input.source ||
+        lastReasoning.part !== input.part)
+    ) {
+      yield { kind: "thinking_delta", text: "\n\n" };
+    }
+    lastReasoning = input;
+    yield { kind: "thinking_delta", text: input.text };
+  }
   const itemSawText = new Set<string>();
   const itemSawReasoning = new Set<string>();
 
-  for await (const ev of parseSse(raw)) {
-    if (!ev.data) continue;
-    let data: Record<string, unknown>;
-    try {
-      data = JSON.parse(ev.data) as Record<string, unknown>;
-    } catch {
-      continue;
+  for await (const ev of readResponseEvents(raw)) {
+    const data = ev.data;
+    const eventName = ev.name;
+    yield* searches.observe(eventName, data);
+    if (
+      ev.itemId !== undefined &&
+      ev.phase !== undefined &&
+      (eventName === "response.output_item.added" || eventName === "response.output_item.done")
+    ) {
+      yield { kind: "text_phase", itemId: ev.itemId, phase: ev.phase };
     }
-    const eventName = ev.event || (typeof data.type === "string" ? data.type : "");
 
     switch (eventName) {
       case "response.created":
@@ -358,13 +360,23 @@ export async function* translateResponseGrok(
         if (text) {
           const itemId = String(data.item_id ?? "");
           if (itemId) itemSawReasoning.add(itemId);
-          yield { kind: "thinking_delta", text };
+          const source = eventName === "response.reasoning_text.delta" ? "text" : "summary";
+          const part =
+            typeof data.summary_index === "number"
+              ? data.summary_index
+              : (summaryParts.get(itemId) ?? 0);
+          yield* emitReasoning({ itemId, source, part, text });
         }
         break;
       }
       case "response.reasoning_summary_part.added": {
-        if (reasoningSummaryPartsSeen > 0) yield { kind: "thinking_delta", text: "\n\n" };
-        reasoningSummaryPartsSeen++;
+        const itemId = String(data.item_id ?? "");
+        summaryParts.set(
+          itemId,
+          typeof data.summary_index === "number"
+            ? data.summary_index
+            : (summaryParts.get(itemId) ?? -1) + 1,
+        );
         break;
       }
       case "response.reasoning_summary_text.done":
@@ -382,21 +394,6 @@ export async function* translateResponseGrok(
           tools.set(itemId, { id: callId, name, buffer: "" });
           sawTool = true;
           yield { kind: "tool_call_start", id: callId, name };
-        } else if (itype === "web_search_call") {
-          const id = String(item.id ?? "") || "web_search";
-          const fields = webSearchActionFields((item.action ?? {}) as Record<string, unknown>);
-          const start: GrokWebSearchStart = {
-            startedAt: Date.now(),
-            query: fields.query,
-            actionType: fields.actionType,
-          };
-          if (fields.url !== undefined) start.url = fields.url;
-          if (fields.pattern !== undefined) start.pattern = fields.pattern;
-          webSearches.set(id, start);
-          // Server-handled: the proxy resolves the search inline and the model
-          // keeps generating in the same turn, so it is not a pending client
-          // tool call — leaving sawTool alone keeps stop_reason honest.
-          yield { kind: "tool_call_start", id, name: WEB_SEARCH_TOOL_NAME };
         }
         break;
       }
@@ -415,7 +412,7 @@ export async function* translateResponseGrok(
         if (text) {
           const itemId = String(data.item_id ?? "");
           if (itemId) itemSawText.add(itemId);
-          yield { kind: "text_delta", text };
+          yield responseTextDelta(ev, text);
         }
         break;
       }
@@ -430,10 +427,11 @@ export async function* translateResponseGrok(
               if (typeof block !== "object" || block === null) continue;
               const b = block as Record<string, unknown>;
               if (b.type === "output_text" && typeof b.text === "string" && b.text.length > 0) {
-                yield { kind: "text_delta", text: b.text };
+                yield responseTextDelta(ev, b.text);
               }
             }
           }
+          if (itemId) itemSawText.add(itemId);
           break;
         }
         if (itype === "function_call") {
@@ -441,7 +439,8 @@ export async function* translateResponseGrok(
           const t = tools.get(itemId);
           if (t) {
             tools.delete(itemId);
-            const input = toolArgumentsObject(t.buffer) ?? {};
+            const rawArgs = typeof item.arguments === "string" ? item.arguments : "";
+            const input = toolArgumentsObject(t.buffer) ?? toolArgumentsObject(rawArgs) ?? {};
             yield { kind: "tool_call_complete", id: t.id, name: t.name, input };
           } else {
             const callId = String(item.call_id ?? "") || String(item.id ?? "");
@@ -452,32 +451,6 @@ export async function* translateResponseGrok(
             const input = toolArgumentsObject(rawArgs) ?? {};
             yield { kind: "tool_call_complete", id: callId, name, input };
           }
-        } else if (itype === "web_search_call") {
-          const id = String(item.id ?? "") || "web_search";
-          const start = webSearches.get(id);
-          const elapsed = start ? Date.now() - start.startedAt : 0;
-          const fields = webSearchActionFields((item.action ?? {}) as Record<string, unknown>);
-          const actionType = fields.actionType || start?.actionType || "";
-          const input: Record<string, unknown> = {
-            elapsed_ms: elapsed,
-            durationSeconds: elapsed / 1000,
-          };
-          if (actionType === "open_page") {
-            input.url = fields.url || start?.url || "";
-          } else if (actionType === "find_in_page") {
-            input.url = fields.url || start?.url || "";
-            input.pattern = fields.pattern || start?.pattern || "";
-          } else {
-            input.query = fields.query || start?.query || "";
-          }
-          webSearches.delete(id);
-          yield {
-            kind: "tool_call_complete",
-            id,
-            name: WEB_SEARCH_TOOL_NAME,
-            input,
-            serverHandled: true,
-          };
         } else if (itype === "reasoning") {
           const itemId = String(item.id ?? "");
           if (itemId && !itemSawReasoning.has(itemId)) {
@@ -487,8 +460,7 @@ export async function* translateResponseGrok(
               if (typeof block !== "object" || block === null) continue;
               const b = block as Record<string, unknown>;
               if (b.type === "summary_text" && typeof b.text === "string" && b.text.length > 0) {
-                if (i > 0) yield { kind: "thinking_delta", text: "\n\n" };
-                yield { kind: "thinking_delta", text: b.text };
+                yield* emitReasoning({ itemId, source: "summary", part: i, text: b.text });
               }
             }
           }
@@ -502,7 +474,7 @@ export async function* translateResponseGrok(
       case "response.completed":
       case "response.done": {
         const response = data.response as Record<string, unknown> | undefined;
-        const usage = usageFromOpenAi(response?.usage);
+        const usage = grokUsage(response?.usage);
         if (usage) yield usage;
         sawTerminal = true;
         yield { kind: "message_stop", stop_reason: sawTool ? "tool_calls" : "stop" };
@@ -510,12 +482,27 @@ export async function* translateResponseGrok(
       }
       case "response.incomplete": {
         const response = data.response as Record<string, unknown> | undefined;
-        const usage = usageFromOpenAi(response?.usage);
+        const usage = grokUsage(response?.usage);
         if (usage) yield usage;
         const reason = (response?.incomplete_details as Record<string, unknown> | undefined)
           ?.reason;
         sawTerminal = true;
-        yield { kind: "message_stop", stop_reason: typeof reason === "string" ? reason : "length" };
+        if (sawTool) {
+          yield { kind: "message_stop", stop_reason: "tool_calls" };
+        } else if (reason === "max_prompt_tokens") {
+          throw streamErrorToHttpError({
+            provider: "xai/responses",
+            rawBody: JSON.stringify({
+              error: { code: "context_length_exceeded", message: "max_prompt_tokens" },
+            }),
+            fallbackStatus: 400,
+          });
+        } else {
+          yield {
+            kind: "message_stop",
+            stop_reason: reason === "content_filter" ? "refusal" : "length",
+          };
+        }
         break;
       }
       case "error":
@@ -525,7 +512,7 @@ export async function* translateResponseGrok(
           ((data.response as Record<string, unknown> | undefined)?.error as
             | Record<string, unknown>
             | undefined) ?? (data.error as Record<string, unknown> | undefined);
-        const rawBody = errObj ? JSON.stringify({ error: errObj }) : ev.data;
+        const rawBody = errObj ? JSON.stringify({ error: errObj }) : ev.rawData;
         throw streamErrorToHttpError({ provider: "xai/responses", rawBody });
       }
       case "response.cancelled": {

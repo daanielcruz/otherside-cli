@@ -1,4 +1,5 @@
 import { describe, expect, spyOn, test } from "bun:test";
+import * as ownedSpawn from "@/kernel/std/proc/process-groups/spawn.ts";
 import { HOOK_EVENT_VALUES, type HookEvent } from "../events.ts";
 import { fireEntry } from "../exec.ts";
 import {
@@ -34,7 +35,9 @@ describe("hook timeout contract", () => {
 
     for (const event of HOOK_EVENT_VALUES) {
       if (toolEvents.has(event)) continue;
-      expect(defaultHookTimeoutSeconds(event)).toBe(HOOK_TIMEOUT_SECONDS);
+      const expected =
+        event === "preModelSwitch" || event === "postModelSwitch" ? 30 : HOOK_TIMEOUT_SECONDS;
+      expect(defaultHookTimeoutSeconds(event)).toBe(expected);
     }
   });
 
@@ -66,7 +69,7 @@ describe("hook timeout contract", () => {
       return timeoutHandle;
     }) as unknown as typeof setTimeout);
     const clearTimeoutSpy = spyOn(globalThis, "clearTimeout").mockImplementation(() => {});
-    const spawnSpy = spyOn(Bun, "spawn").mockReturnValue({
+    const spawnSpy = spyOn(ownedSpawn, "spawnOwnedShell").mockReturnValue({
       stdout: emptyStream(),
       stderr: emptyStream(),
       exited: Promise.resolve(0),
@@ -85,14 +88,14 @@ describe("hook timeout contract", () => {
         { matcher: "", command: "true" },
         {
           kind: "stop",
-          ctx: { sessionId: "s" },
+          ctx: { sessionId: "s", transcriptPath: "/fictional/s.jsonl", cwd: "/fictional/project" },
         },
       );
       await fireEntry(
         { matcher: "", command: "true", timeout: 3 },
         {
           kind: "stop",
-          ctx: { sessionId: "s" },
+          ctx: { sessionId: "s", transcriptPath: "/fictional/s.jsonl", cwd: "/fictional/project" },
         },
       );
 

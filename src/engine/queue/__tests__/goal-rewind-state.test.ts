@@ -4,6 +4,7 @@ import {
   clearActiveGoal,
   getActiveGoal,
   restoreGoalFromRecords,
+  resumeGoalFromRecords,
   setActiveGoal,
 } from "@/engine/queue/state.ts";
 
@@ -88,6 +89,7 @@ describe("goal state restoration", () => {
       iterations: 2,
       lastReason: "one test is still failing",
       setAt: Date.parse("2026-07-18T10:02:00.000Z"),
+      tokensAtStart: 0,
     });
   });
 
@@ -131,6 +133,7 @@ describe("goal state restoration", () => {
       condition: "tests pass",
       iterations: 0,
       setAt: Date.parse("2026-07-18T10:02:00.000Z"),
+      tokensAtStart: 0,
     });
   });
 
@@ -191,5 +194,76 @@ describe("goal state restoration", () => {
 
     expect(restored).toBeUndefined();
     expect(getActiveGoal(SESSION)).toBeUndefined();
+  });
+});
+
+describe("goal state on resume", () => {
+  const evaluatedGoal = [
+    {
+      type: "attachment",
+      ts: "2026-07-18T10:00:00.000Z",
+      attachment: { type: "goal_status", condition: "tests pass", met: false, sentinel: true },
+    },
+    {
+      type: "attachment",
+      ts: "2026-07-18T10:01:00.000Z",
+      attachment: {
+        type: "goal_status",
+        condition: "tests pass",
+        met: false,
+        sentinel: true,
+        reason: "one test is still failing",
+        iteration: 3,
+      },
+    },
+  ];
+
+  test("brings the goal back with fresh counters", () => {
+    const before = Date.now();
+    const resumed = resumeGoalFromRecords(SESSION, evaluatedGoal);
+    expect(resumed?.condition).toBe("tests pass");
+    expect(resumed?.iterations).toBe(0);
+    expect(resumed?.lastReason).toBeUndefined();
+    expect(resumed?.setAt).toBeGreaterThanOrEqual(before);
+    expect(getActiveGoal(SESSION)).toBe(resumed);
+  });
+
+  test("brings nothing back when the transcript's goal was met", () => {
+    setActiveGoal(SESSION, "stale goal");
+    expect(
+      resumeGoalFromRecords(SESSION, [
+        ...evaluatedGoal,
+        {
+          type: "attachment",
+          ts: "2026-07-18T10:02:00.000Z",
+          attachment: { type: "goal_status", condition: "tests pass", met: true, sentinel: true },
+        },
+      ]),
+    ).toBeUndefined();
+    expect(getActiveGoal(SESSION)).toBeUndefined();
+  });
+
+  test("keeps the fresh counters when the same transcript is read again", () => {
+    const resumed = resumeGoalFromRecords(SESSION, evaluatedGoal);
+    expect(restoreGoalFromRecords(SESSION, evaluatedGoal)).toBe(resumed);
+    expect(getActiveGoal(SESSION)?.iterations).toBe(0);
+  });
+
+  test("still rebuilds a goal the transcript set again after the resume", () => {
+    resumeGoalFromRecords(SESSION, evaluatedGoal);
+    const restored = restoreGoalFromRecords(SESSION, [
+      ...evaluatedGoal,
+      {
+        type: "attachment",
+        ts: "2026-07-18T11:00:00.000Z",
+        attachment: { type: "goal_status", condition: "lint passes", met: false, sentinel: true },
+      },
+    ]);
+    expect(restored).toEqual({
+      condition: "lint passes",
+      iterations: 0,
+      setAt: Date.parse("2026-07-18T11:00:00.000Z"),
+      tokensAtStart: 0,
+    });
   });
 });

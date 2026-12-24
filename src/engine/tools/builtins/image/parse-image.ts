@@ -1,18 +1,21 @@
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { extname, isAbsolute } from "node:path";
-import {
-  NON_VISION_IMAGE_PLACEHOLDER,
-  nativeVisionModel,
-} from "@/engine/model/facts/capabilities.ts";
-import { canSendNatively, resolveParserModel } from "@/engine/model/facts/capabilities-runtime.ts";
+import { signInOverrideRef } from "@/engine/accounts/session-sign-in.ts";
+import { NON_VISION_IMAGE_PLACEHOLDER } from "@/engine/model/facts/capabilities.ts";
+import { canSendNatively } from "@/engine/model/facts/capabilities-runtime.ts";
+import { isGlm54 } from "@/engine/model/facts/model-family.ts";
+import type { JobModelTarget } from "@/engine/model/jobs/jobs.ts";
+import { jobRoute, jobSignInId, resolveJob } from "@/engine/model/jobs/resolve.ts";
 import { QuotaExhaustedError } from "@/engine/providers/_shared/retry.ts";
 import * as providers from "@/engine/providers/registry.ts";
 import { streamWithRetry } from "@/engine/transport/_infra/classify/retry.ts";
-import { loadConfig } from "@/kernel/config/config.ts";
+import { loadConfig, type UserConfig } from "@/kernel/config/config.ts";
 import { uuidv4 } from "@/kernel/std/id.ts";
+import { sniffImageMediaType } from "@/kernel/std/image-resize.ts";
+import type { ProviderEvent } from "@/kernel/std/types/events.ts";
 import type { ImageMediaType } from "@/kernel/std/types/image.ts";
 import type { ContentBlock, Message, ToolResultContentBlock } from "@/kernel/std/types/message.ts";
-import type { ProviderId } from "@/kernel/std/types/provider-ids.ts";
+import type { ProviderModelRoute } from "@/kernel/std/types/provider-ids.ts";
 import type { RequestContext } from "@/kernel/std/types/request.ts";
 
 const SYSTEM_PROMPT = `You are a vision side-channel for a non-vision LLM. The upstream consumer cannot see images and depends on your description as the source of truth — be exhaustive and exact.
@@ -54,57 +57,75 @@ export function loadImageFromDisk(
   } catch {
     return `cannot stat image: ${path}`;
   }
+  if (size === 0) return `image file is empty (0 bytes): ${path}`;
   if (size > limitBytes)
     return `image too large: ${size} bytes (max ${Math.floor(limitBytes / (1024 * 1024))}MB)`;
-  const mediaType = mediaTypeFromExt(path);
-  if (!mediaType) return `unsupported image extension: ${extname(path) || "(none)"}`;
+  if (!mediaTypeFromExt(path)) return `unsupported image extension: ${extname(path) || "(none)"}`;
+  let bytes: Buffer;
   try {
-    const data = readFileSync(path).toString("base64");
-    return { data, mediaType };
+    bytes = readFileSync(path);
   } catch (e) {
     return `cannot read image: ${(e as Error).message}`;
   }
+  // The bytes decide the type: a saved error page or a renamed file must not
+  // enter the conversation as an image the provider will refuse.
+  const mediaType = sniffImageMediaType(bytes);
+  if (!mediaType) {
+    return `${path} has an image extension but is not a PNG, JPEG, GIF or WebP file. It may be a saved error or login page; check it with \`file\` or read its first bytes as text.`;
+  }
+  return { data: bytes.toString("base64"), mediaType };
 }
 
-function selfParseModel(provider: ProviderId, activeModel: string): string {
-  if (canSendNatively(provider, activeModel)) return activeModel;
-  return nativeVisionModel(provider) ?? activeModel;
+export interface ImageParserOptions {
+  /** The model that reads the image; the image reading job decides when absent. */
+  route?: JobModelTarget;
+  onRetryStatus?: (event: Extract<ProviderEvent, { kind: "retry_status" }>) => void | Promise<void>;
+}
+
+/** The model that reads images for `session`, or why none can. */
+export function imageParserRoute(
+  session: ProviderModelRoute & { sessionId?: string | undefined },
+  config: UserConfig,
+): JobModelTarget | { error: string } {
+  const resolution = resolveJob("imageParsing", {
+    session,
+    sessionId: session.sessionId,
+    config,
+  });
+  return (
+    jobRoute(resolution) ?? {
+      error: `no model can read this image: ${resolution.reason} Choose one under Reading images in /config.`,
+    }
+  );
 }
 
 export async function describeImageViaProvider(
   ctx: RequestContext,
   image: LoadedImage,
   question: string,
-  parserProviderOverride?: ProviderId,
+  options: ImageParserOptions = {},
 ): Promise<{ text: string; visionModel: string } | { error: string }> {
-  const cfg = await loadConfig();
-  let parserProvider = parserProviderOverride;
-  if (!parserProvider) {
-    if (nativeVisionModel(ctx.provider) || canSendNatively(ctx.provider)) {
-      parserProvider = ctx.provider;
-    } else if (cfg.imageParserProvider) {
-      parserProvider = cfg.imageParserProvider as ProviderId;
-    } else {
+  let route: JobModelTarget | { error: string };
+  let resolvedSignInId: string | null | undefined;
+  if (options.route) {
+    route = options.route;
+    resolvedSignInId = options.route.signInId;
+  } else {
+    const resolution = resolveJob("imageParsing", {
+      session: ctx,
+      sessionId: ctx.sessionId,
+      config: await loadConfig(),
+    });
+    const resolved = jobRoute(resolution);
+    if (!resolved) {
       return {
-        error:
-          "no image parser provider configured. Open /config and set `imageParserProvider` to a vision-capable provider.",
+        error: `no model can read this image: ${resolution.reason} Choose one under Reading images in /config.`,
       };
     }
+    route = resolved;
+    resolvedSignInId = jobSignInId(resolution);
   }
-
-  if (!nativeVisionModel(parserProvider) && !canSendNatively(parserProvider)) {
-    return { error: `provider \`${parserProvider}\` is not vision-capable` };
-  }
-
-  const usingActive = parserProvider === ctx.provider;
-  const parserModel = usingActive
-    ? selfParseModel(parserProvider, ctx.model)
-    : typeof cfg.imageParserModel === "string" && cfg.imageParserModel.length > 0
-      ? cfg.imageParserModel
-      : resolveParserModel(parserProvider);
-  if (!parserModel) {
-    return { error: `cannot resolve a vision model for \`${parserProvider}\`` };
-  }
+  const { provider: parserProvider, model: parserModel } = route;
 
   let provider: ReturnType<typeof providers.get> | null = null;
   try {
@@ -136,6 +157,7 @@ export async function describeImageViaProvider(
     ...ctx,
     provider: parserProvider,
     model: parserModel,
+    ...signInOverrideRef(parserProvider, resolvedSignInId),
     sessionId: `${ctx.sessionId}/parse-image-${uuidv4().slice(0, 8)}`,
     effort: null,
     agentic: false,
@@ -153,6 +175,7 @@ export async function describeImageViaProvider(
   try {
     for await (const event of streamWithRetry(parserCtx, provider, body)) {
       if (event.kind === "text_delta") text += event.text;
+      else if (event.kind === "retry_status") await options.onRetryStatus?.(event);
       else if (event.kind === "stream_reset") {
         text = "";
         stopReason = "";
@@ -184,8 +207,7 @@ export async function describeImageViaProvider(
 export async function resolveImagesForNonVision(
   blocks: ContentBlock[],
   ctx: RequestContext,
-  parserProvider: ProviderId,
-  imagePasteIds: number[],
+  parser: ImageParserOptions & { imagePasteIds: number[] },
 ): Promise<ContentBlock[]> {
   const out: ContentBlock[] = [];
   let imageIdx = 0;
@@ -194,15 +216,17 @@ export async function resolveImagesForNonVision(
       out.push(block);
       continue;
     }
-    const pasteId = imagePasteIds[imageIdx];
+    ctx.abortSignal?.throwIfAborted();
+    const pasteId = parser.imagePasteIds[imageIdx];
     imageIdx += 1;
     const tag = pasteId !== undefined ? `[Image #${pasteId}]` : "[Image]";
     const result = await describeImageViaProvider(
       ctx,
       { data: block.source.data, mediaType: block.source.media_type },
       "",
-      parserProvider,
+      parser,
     );
+    ctx.abortSignal?.throwIfAborted();
     if ("error" in result) {
       out.push({
         type: "text",
@@ -216,7 +240,8 @@ export async function resolveImagesForNonVision(
 }
 
 export function canReplayToolResultImagesNatively(ctx: RequestContext): boolean {
-  return ctx.provider !== "glm" && canSendNatively(ctx.provider, ctx.model);
+  if (ctx.provider === "zai" && !isGlm54(ctx.model)) return false;
+  return canSendNatively(ctx.provider, ctx.model);
 }
 
 export async function resolveToolResultImagesForNonVision(

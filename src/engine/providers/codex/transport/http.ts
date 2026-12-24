@@ -1,3 +1,6 @@
+import { noteRequestSigner } from "@/engine/accounts/quota-account.ts";
+import { resolveSessionSignIn } from "@/engine/accounts/session-sign-in.ts";
+import { signInConnectionInit } from "@/engine/providers/_shared/connection.ts";
 import {
   detectQuotaExhaustion,
   ProviderHttpError,
@@ -6,29 +9,36 @@ import {
 import { readResponseBody } from "@/engine/providers/_shared/stream-body.ts";
 import {
   currentTokens,
-  ensureInstallationId,
   forceRefreshTokens,
+  installationIdOf,
 } from "@/engine/providers/codex/auth.ts";
 import { buildHeaders, RESPONSES_URL } from "@/engine/providers/codex/fingerprint.ts";
 import {
   buildCodexRequestMetadata,
   type CodexRequestMetadata,
 } from "@/engine/providers/codex/metadata.ts";
+import { codexServiceModel } from "@/engine/providers/codex/models.ts";
 import {
   createCodexStreamDeadline,
   throwIfCodexDeadlineTimedOut,
 } from "@/engine/providers/codex/transport/deadline.ts";
-import { getSessionState } from "@/engine/providers/codex/transport/state.ts";
+import {
+  getSessionState,
+  getTurnState,
+  setTurnState,
+} from "@/engine/providers/codex/transport/state.ts";
 import { codexUsageToSseFrame, parseCodexUsageHeaders } from "@/engine/providers/codex/usage.ts";
 import type { RequestContext } from "@/kernel/std/types/request.ts";
 
-function buildHttpBody(
+export function buildHttpBody(
   body: unknown,
   requestMetadata: CodexRequestMetadata,
 ): Record<string, unknown> {
   const src = (body ?? {}) as Record<string, unknown>;
   const out: Record<string, unknown> = {};
-  if (src.model !== undefined) out.model = src.model;
+  if (typeof src.model === "string") out.model = codexServiceModel(src.model);
+  out.stream = src.stream ?? true;
+  if (src.service_tier !== undefined) out.service_tier = src.service_tier;
   if (src.instructions !== undefined) out.instructions = src.instructions;
   if (src.input !== undefined) out.input = src.input;
   if (src.tools !== undefined) out.tools = src.tools;
@@ -36,25 +46,12 @@ function buildHttpBody(
   if (src.parallel_tool_calls !== undefined) out.parallel_tool_calls = src.parallel_tool_calls;
   out.reasoning = src.reasoning ?? null;
   if (src.store !== undefined) out.store = src.store;
-  out.stream = src.stream ?? true;
   out.include = src.include ?? [];
-  if (src.service_tier !== undefined) out.service_tier = src.service_tier;
   if (src.prompt_cache_key !== undefined) out.prompt_cache_key = src.prompt_cache_key;
   if (src.text !== undefined) out.text = src.text;
   out.client_metadata = requestMetadata.clientMetadata;
+  if (src.access_programs !== undefined) out.access_programs = src.access_programs;
   return out;
-}
-
-function buildPrewarmBody(
-  body: unknown,
-  requestMetadata: CodexRequestMetadata,
-): Record<string, unknown> {
-  return {
-    ...buildHttpBody(body, requestMetadata),
-    type: "response.create",
-    generate: false,
-    input: [],
-  };
 }
 
 async function readBodySnippet(res: Response, maxBytes = 4096): Promise<string> {
@@ -67,78 +64,50 @@ async function readBodySnippet(res: Response, maxBytes = 4096): Promise<string> 
 }
 
 export async function* streamHttp(ctx: RequestContext, body: unknown): AsyncIterable<Uint8Array> {
-  const tokens = await currentTokens();
-  const ids = await ensureInstallationId();
+  const signIn = resolveSessionSignIn(ctx, "codex");
+  const tokens = await currentTokens(signIn);
+  const installationId = await installationIdOf(signIn);
+  const connection = signInConnectionInit("codex", signIn);
   const session = getSessionState(ctx.sessionId);
   const turnMetadata = buildCodexRequestMetadata({
     ctx,
-    installationId: ids.installationId,
+    installationId,
     mainSessionId: session.conversationId,
     mainThreadId: session.threadId,
     windowGeneration: session.windowGeneration,
     requestKind: "turn",
   });
+  const activeTurnId = turnMetadata.turnMetadata.turn_id || undefined;
+  const turnState = getTurnState(ctx.sessionId, activeTurnId, tokens.accountId);
   const headers = buildHeaders({
     bearer: `Bearer ${tokens.accessToken}`,
     accountId: tokens.accountId,
     requestMetadata: turnMetadata,
     transport: "http",
     model: ctx.model,
+    serviceTier: (body as Record<string, string> | null)?.service_tier,
+    turnState,
   });
   const payload = buildHttpBody(body, turnMetadata);
-
-  const prewarmEnabled = process.env.OTHERSIDE_CODEX_PREWARM !== "0";
-  const isMainUserTurn = ctx.subagentLabel === undefined;
-  if (prewarmEnabled && isMainUserTurn && !session.prewarmed) {
-    const prewarmMetadata = buildCodexRequestMetadata({
-      ctx,
-      installationId: ids.installationId,
-      mainSessionId: session.conversationId,
-      mainThreadId: session.threadId,
-      windowGeneration: session.windowGeneration,
-      requestKind: "prewarm",
-    });
-    const prewarmHeaders = buildHeaders({
-      bearer: `Bearer ${tokens.accessToken}`,
-      accountId: tokens.accountId,
-      requestMetadata: prewarmMetadata,
-      transport: "http",
-      model: ctx.model,
-    });
-    const prewarmBody = buildPrewarmBody(body, prewarmMetadata);
-    const prewarmDeadline = createCodexStreamDeadline(ctx.abortSignal);
-    try {
-      const prewarmInit: RequestInit = {
-        method: "POST",
-        headers: prewarmHeaders,
-        body: JSON.stringify(prewarmBody),
-        signal: prewarmDeadline.signal,
-      };
-      const prewarmRes = await fetch(RESPONSES_URL, prewarmInit);
-      void prewarmRes.body?.cancel();
-      session.prewarmed = true;
-    } catch {
-    } finally {
-      prewarmDeadline.dispose();
-    }
-  }
 
   const deadline = createCodexStreamDeadline(ctx.abortSignal);
   try {
     const init: RequestInit = {
+      ...connection,
       method: "POST",
       headers,
       body: JSON.stringify(payload),
       signal: deadline.signal,
     };
 
+    noteRequestSigner(ctx, "codex", signIn);
     let res = await fetch(RESPONSES_URL, init);
     if (res.status === 401) {
       // Reload first — another flow may have already refreshed; only hit the
       // OAuth endpoint when the stored token is the one the server rejected.
-      let newTokens = await currentTokens().catch(() => null);
+      let newTokens = await currentTokens(signIn).catch(() => null);
       if (!newTokens || newTokens.accessToken === tokens.accessToken) {
-        newTokens = await forceRefreshTokens(tokens).catch(() => null);
+        newTokens = await forceRefreshTokens(tokens, signIn).catch(() => null);
       }
       if (newTokens && newTokens.accessToken !== tokens.accessToken) {
         const retryHeaders = buildHeaders({
@@ -147,13 +116,17 @@ export async function* streamHttp(ctx: RequestContext, body: unknown): AsyncIter
           requestMetadata: turnMetadata,
           transport: "http",
           model: ctx.model,
+          serviceTier: (body as Record<string, string> | null)?.service_tier,
+          turnState: getTurnState(ctx.sessionId, activeTurnId, newTokens.accountId),
         });
         const retryInit: RequestInit = {
+          ...connection,
           method: "POST",
           headers: retryHeaders,
           body: JSON.stringify(payload),
           signal: deadline.signal,
         };
+        noteRequestSigner(ctx, "codex", signIn);
         res = await fetch(RESPONSES_URL, retryInit);
       }
     }
@@ -183,6 +156,11 @@ export async function* streamHttp(ctx: RequestContext, body: unknown): AsyncIter
         status: 200,
         body: "empty response body",
       });
+    }
+
+    const responseTurnState = res.headers.get("x-codex-turn-state");
+    if (responseTurnState) {
+      setTurnState(ctx.sessionId, activeTurnId, responseTurnState, tokens.accountId);
     }
 
     const usage = parseCodexUsageHeaders(res.headers);

@@ -4,11 +4,19 @@ import {
   _resetGoalInterruptionsForTesting,
   goalAfterTurn,
   goalHeardFromUser,
+  resumeSessionGoal,
+  retireSessionGoal,
 } from "@/engine/queue/runtime/goal-after-turn.ts";
-import type { TurnEnding } from "@/engine/queue/runtime/turn/turn-ending.ts";
+import {
+  _resetGoalCheckInsForTesting,
+  armGoalIdleCheckIn,
+  holdGoalCheck,
+} from "@/engine/queue/runtime/goal-check-in.ts";
+import { type TurnEnding, thrownTurnEnding } from "@/engine/queue/runtime/turn/turn-ending.ts";
 import { _resetGoalsForTesting, getActiveGoal, setActiveGoal } from "@/engine/queue/state.ts";
 import type { Session } from "@/engine/session/index.ts";
 import { setRuntimeKind } from "@/kernel/std/proc/runtime-mode.ts";
+import { ProviderHttpError } from "@/kernel/std/types/error-meta.ts";
 import type { AgentEvent } from "@/kernel/std/types/events.ts";
 
 const SESSION_ID = "session-1";
@@ -49,6 +57,7 @@ afterEach(() => {
   setRuntimeKind(null);
   _resetGoalsForTesting();
   _resetGoalInterruptionsForTesting();
+  _resetGoalCheckInsForTesting();
   emitQueue._resetForTests();
 });
 
@@ -70,6 +79,8 @@ describe("a goal after a turn that failed but may recover", () => {
         "the API returned an unexpected response",
       ],
       [{ reason: "tool_call_unreadable" }, "the model's tool call could not be read"],
+      [{ reason: "output_limit" }, "the response hit the output token limit"],
+      [{ reason: "image_unsendable" }, "an image could not be sent"],
       [{ reason: "completed", goalCheck: "failed" }, "the goal check could not complete"],
     ];
     for (const [ending, label] of labels) {
@@ -191,8 +202,32 @@ describe("a goal after a turn that needs the user", () => {
     expect(goalCheckIns()).toEqual([]);
   });
 
+  test("never retries a goal check that timed out", () => {
+    jest.useFakeTimers();
+    noticesAfter({ reason: "completed", goalCheck: "timed_out" });
+    jest.advanceTimersByTime(20 * 60_000);
+    expect(goalCheckIns()).toEqual([]);
+    expect(getActiveGoal(SESSION_ID)?.condition).toBe(CONDITION);
+  });
+
   test("keeps the goal", () => {
     noticesAfter({ reason: "request_failed", failure: "usage_limit" });
+    expect(getActiveGoal(SESSION_ID)?.condition).toBe(CONDITION);
+  });
+
+  test("pauses on a Codex model refused for a ChatGPT account, since the model may still exist", () => {
+    const refusal = new ProviderHttpError({
+      provider: "codex",
+      status: 400,
+      body: '{"detail":"The \'gpt-x\' model is not supported when using Codex with a ChatGPT account."}',
+    });
+    expect(noticesAfter(thrownTurnEnding(refusal, { provider: "codex", model: "gpt-x" }))).toEqual([
+      {
+        kind: "turn_notice",
+        text: "Goal paused · the API rejected the last request · send a message to continue, or run /goal clear",
+        level: "notice",
+      },
+    ]);
     expect(getActiveGoal(SESSION_ID)?.condition).toBe(CONDITION);
   });
 });
@@ -257,6 +292,7 @@ describe("a goal after a turn that needs nothing from it", () => {
     setRuntimeKind("print");
     expect(noticesAfter({ reason: "request_failed", failure: "transient" })).toEqual([]);
     expect(noticesAfter({ reason: "request_failed", failure: "rate_limited" })).toEqual([]);
+    expect(noticesAfter({ reason: "completed", goalCheck: "timed_out" })).toEqual([]);
   });
 
   test("stays silent when check-ins are turned off", () => {
@@ -268,5 +304,71 @@ describe("a goal after a turn that needs nothing from it", () => {
   test("has nothing to do without a goal", () => {
     _resetGoalsForTesting();
     expect(noticesAfter({ reason: "request_failed", failure: "auth" })).toEqual([]);
+  });
+});
+
+describe("a goal whose conversation is gone", () => {
+  const NEXT_SESSION_ID = "session-2";
+
+  test("cannot wake the next conversation with a retry armed before it", () => {
+    jest.useFakeTimers();
+    noticesAfter({ reason: "request_failed", failure: "transient" });
+    retireSessionGoal(SESSION_ID);
+    setActiveGoal(NEXT_SESSION_ID, CONDITION);
+    jest.advanceTimersByTime(20 * 60_000);
+    expect(goalCheckIns()).toEqual([]);
+  });
+
+  test("cannot wake the next conversation with an idle check-in armed before it", () => {
+    jest.useFakeTimers();
+    const goal = getActiveGoal(SESSION_ID);
+    if (goal === undefined) throw new Error("no goal");
+    holdGoalCheck(SESSION_ID, goal, [], Date.now());
+    armGoalIdleCheckIn(SESSION_ID, Date.now());
+    retireSessionGoal(SESSION_ID);
+    setActiveGoal(NEXT_SESSION_ID, CONDITION);
+    jest.advanceTimersByTime(4 * 60 * 60_000);
+    expect(goalCheckIns()).toEqual([]);
+  });
+
+  test("leaves the goal of every other session alone", () => {
+    setActiveGoal(NEXT_SESSION_ID, "another goal");
+    retireSessionGoal(SESSION_ID);
+    expect(getActiveGoal(SESSION_ID)).toBeUndefined();
+    expect(getActiveGoal(NEXT_SESSION_ID)?.condition).toBe("another goal");
+  });
+
+  test("is replaced by the resumed session's goal, counting from zero", () => {
+    jest.useFakeTimers();
+    noticesAfter({ reason: "request_failed", failure: "transient" });
+    resumeSessionGoal({
+      from: SESSION_ID,
+      to: NEXT_SESSION_ID,
+      records: [
+        {
+          type: "attachment",
+          ts: "2026-07-18T10:00:00.000Z",
+          attachment: { type: "goal_status", condition: "resumed goal", met: false },
+        },
+        {
+          type: "attachment",
+          ts: "2026-07-18T10:01:00.000Z",
+          attachment: {
+            type: "goal_status",
+            condition: "resumed goal",
+            met: false,
+            reason: "still failing",
+            iteration: 4,
+          },
+        },
+      ],
+    });
+    jest.advanceTimersByTime(20 * 60_000);
+    expect(goalCheckIns()).toEqual([]);
+    expect(getActiveGoal(SESSION_ID)).toBeUndefined();
+    expect(getActiveGoal(NEXT_SESSION_ID)).toMatchObject({
+      condition: "resumed goal",
+      iterations: 0,
+    });
   });
 });

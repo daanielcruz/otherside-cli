@@ -2,21 +2,34 @@ import type { KeyEventData } from "@/terminal-runtime/input/key-decoder.js";
 import { isInsertable } from "@/ui/chrome/key-input.ts";
 import { panelKey } from "@/ui/chrome/panel-keys.ts";
 import { searchKeyTransition } from "@/ui/chrome/panel-search.ts";
-import { lookupKey } from "@/ui/keys/resolver.ts";
 import type { TabId } from "@/ui/panels/config/rows.ts";
 import type { Focus } from "@/ui/panels/config/view-rows.ts";
 
 export const CONFIG_TABS: { id: TabId; label: string }[] = [
   { id: "details", label: "Details" },
-  { id: "config", label: "Config" },
+  { id: "models", label: "Models" },
+  { id: "behaviour", label: "Behaviour" },
+  { id: "voice", label: "Voice" },
+  { id: "terminal", label: "Terminal" },
 ];
 
 /** Letters that jump straight to a tab from the header or the row list. */
-const TAB_JUMP_KEYS: Record<string, TabId> = { d: "details", c: "config" };
+const TAB_JUMP_KEYS: Record<string, TabId> = {
+  d: "details",
+  m: "models",
+  b: "behaviour",
+  v: "voice",
+  t: "terminal",
+};
+
+/** Every tab but Details lists settings, under a search box. */
+export function tabHasSearch(tab: TabId): boolean {
+  return tab !== "details";
+}
 const HALF_PAGE_DIVISOR = 2;
 
 export function configTabId(tabIdx: number): TabId {
-  return CONFIG_TABS[tabIdx]?.id ?? "config";
+  return CONFIG_TABS[tabIdx]?.id ?? "models";
 }
 
 /** How a key routed through the shared search machine lands on panel state. */
@@ -78,7 +91,7 @@ export function configTabJump(
   if (target === undefined) return undefined;
   const index = CONFIG_TABS.findIndex((tab) => tab.id === target);
   if (index < 0 || index === activeTabIdx) return undefined;
-  return { tabIdx: index, focus: target === "config" ? "search" : "tabs" };
+  return { tabIdx: index, focus: tabHasSearch(target) ? "search" : "tabs" };
 }
 
 /** Ctrl+U / Ctrl+D move the row cursor by half of what the list shows. */
@@ -112,7 +125,7 @@ export function configDownKey(state: {
   rowCount: number;
 }): { focus?: Focus; rowIdx?: number } | undefined {
   if (state.focus === "tabs") {
-    if (state.activeTab !== "config") return undefined;
+    if (!tabHasSearch(state.activeTab)) return undefined;
     return { focus: "search", rowIdx: 0 };
   }
   if (state.focus !== "body" || state.activeTab === "details") return undefined;
@@ -161,17 +174,4 @@ export function languageDraftAfterKey(
     return { kind: "edit", draft: draft + sequence };
   }
   return undefined;
-}
-
-/**
- * Which way a config row's value steps, or null when the key is not a step.
- *
- * A config row cycles its value rather than opening a level, so the arrows mean
- * something different here than they do in the panel vocabulary — and `config`
- * claims them first, which is exactly what an inner context is for.
- */
-export function configStepDirection(key: KeyEventData): 1 | -1 | null {
-  const resolved = lookupKey({ key, contexts: ["config"] });
-  if (resolved.kind !== "action" || resolved.action !== "config:stepValue") return null;
-  return key.name === "left" ? -1 : 1;
 }

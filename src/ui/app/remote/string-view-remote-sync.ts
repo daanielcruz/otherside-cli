@@ -1,16 +1,26 @@
 import {
+  clearRemoteDeletionMarker,
+  computeBackoffDelayMs,
   ensureDevice,
-  getActiveSyncSessionId,
-  getRemoteSyncStatus,
+  hasRemoteAudience,
   initRemoteSession,
   isRemoteEnabled,
   isRemoteSyncSuspended,
-  listPeers,
+  REAL_SYNC_CLOCK,
   removeLegacyRemoteSessionState,
+  resumeRemoteSync,
+  type SyncClock,
   type SyncHandle,
+  setRemoteSyncRetryAt,
   startSync,
+  subscribeRemoteInvalidated,
   subscribeRemoteState,
+  type WorkflowProgressSource,
 } from "@/backend/index.ts";
+import {
+  listWorkflowTasks,
+  subscribeWorkflowTasks,
+} from "@/engine/background/workflows/runtime/store/store.ts";
 import {
   appendRecord,
   nowIso,
@@ -25,34 +35,83 @@ import {
   queueActions,
   queueIdFromPayload,
 } from "@/store/queue-store/index.ts";
-import { runningRef, runSubmittedTurnRef } from "@/store/turn-run/index.ts";
+import { runningRef, type SubmitPrompt, submitPromptRef } from "@/store/turn-run/index.ts";
+import { sessionWorkflowProgress } from "@/ui/panels/workflows/remote-progress.ts";
 
 const REMOTE_SYNC_POLL_MS = 1500;
+let lastActivatedSessionId: string | null = null;
 
-// The queue-vs-dispatch decision, pulled out for unit testing. Mirrors the
-// local-input gate: a live turn queues the message instead of racing a
-// concurrent dispatch through runSubmittedTurnRef.
+/** A message a paired device sent, as the remote sync hands it over. */
+export interface RemoteMessage {
+  text: string;
+  blocks?: ContentBlock[];
+  /** The decrypted event; queued with the message, it marks the delivery as remote. */
+  payload?: unknown;
+}
+
+export interface RemoteMessageRoute {
+  /** A turn, a compaction or a skill is running, so the message waits behind it. */
+  isTurnLive: boolean;
+  queue: (message: RemoteMessage) => void;
+  submit: SubmitPrompt;
+}
+
+// Remote input goes the way typed input goes: behind a live turn it waits in the
+// queue; otherwise it is submitted, which keeps it behind anything already queued
+// and shows a failure in a panel instead of leaving it unhandled.
 export function routeIncomingMessage(
-  isTurnLive: boolean,
-  text: string,
-  blocks: ContentBlock[] | undefined,
-  handlers: {
-    queue: (text: string, blocks?: ContentBlock[]) => void;
-    dispatch: (text: string, opts: { blocks?: ContentBlock[]; isRemote?: boolean }) => void;
-  },
-): void {
-  if (isTurnLive) {
-    handlers.queue(text, blocks);
-    return;
+  message: RemoteMessage,
+  route: RemoteMessageRoute,
+): Promise<void> {
+  const enqueue = (): void => route.queue(message);
+  if (route.isTurnLive) {
+    enqueue();
+    return Promise.resolve();
   }
-  const opts: { blocks?: ContentBlock[]; isRemote?: boolean } = { isRemote: true };
-  if (blocks) opts.blocks = blocks;
-  handlers.dispatch(text, opts);
+  return route.submit({
+    text: message.text,
+    enqueue,
+    turnOptions: { isRemote: true, ...(message.blocks ? { blocks: message.blocks } : {}) },
+  });
+}
+
+/** Puts a message a paired device sent at the end of the queue, recorded in the session. */
+export function queueRemoteMessage(session: Session, message: RemoteMessage): void {
+  const { text, blocks, payload } = message;
+  const queueId = queueIdFromPayload(payload);
+  const msg: QueuedMessage = {
+    id: queueId ?? `qr_${Date.now()}_${getQueueMessages().length}`,
+    text,
+    expanded: text,
+    blocks: blocks ?? [{ type: "text", text }],
+    remotePayload: payload,
+    origin: "paired-device",
+  };
+  if (getQueueMessages().some((entry) => entry.id === msg.id)) return;
+  queueActions.pushUnique(msg);
+  void appendRecord(session, {
+    type: "injection_queued",
+    ts: nowIso(),
+    source: "user",
+    text: msg.expanded,
+    queueId: msg.id,
+    originalText: msg.text,
+    remotePayload: payload,
+  }).catch(() => {});
+}
+
+/** The session's workflow runs, read from the same store the `/workflows` panel reads. */
+export function sessionWorkflowProgressSource(sessionId: string): WorkflowProgressSource {
+  return {
+    list: () => sessionWorkflowProgress(listWorkflowTasks(), sessionId),
+    subscribe: subscribeWorkflowTasks,
+  };
 }
 
 export interface RemoteSyncDeps {
   session: Session;
   broker: Broker;
+  clock?: SyncClock;
 }
 
 /**
@@ -63,24 +122,19 @@ export interface RemoteSyncDeps {
  */
 export function activateStringViewRemoteSync(deps: RemoteSyncDeps): () => void {
   const { session, broker } = deps;
+  const clock = deps.clock ?? REAL_SYNC_CLOCK;
+  if (lastActivatedSessionId !== null && lastActivatedSessionId !== session.id) {
+    resumeRemoteSync();
+  }
+  lastActivatedSessionId = session.id;
 
-  const pushRemoteQueued = (text: string, blocks?: ContentBlock[], payload?: unknown): void => {
-    const queueId = queueIdFromPayload(payload);
-    const msg: QueuedMessage = {
-      id: queueId ?? `qr_${Date.now()}_${getQueueMessages().length}`,
-      text,
-      expanded: text,
-      blocks: blocks ?? [{ type: "text", text }],
-      remotePayload: payload,
-    };
-    queueActions.pushUnique(msg);
-  };
+  const pushRemoteQueued = (text: string, blocks?: ContentBlock[], payload?: unknown): void =>
+    queueRemoteMessage(session, { text, ...(blocks ? { blocks } : {}), payload });
 
   // Persist the session's activation into its own transcript metadata so it
   // survives resume. Legacy pre-metadata activation files are adopted once,
   // re-homed into the transcript, and removed. A null marker suppresses
-  // change-persistence until the restored value is resolved — init's own
-  // notification must never write a record.
+  // change-persistence until the restored value is resolved.
   let persistedRemoteEnabled: boolean | null = null;
   const source = initRemoteSession(session.id, session.records);
   if (source === "legacy" && session.records.length > 0) {
@@ -94,49 +148,155 @@ export function activateStringViewRemoteSync(deps: RemoteSyncDeps): () => void {
   let activeSync: SyncHandle | null = null;
   let starting = false;
   let deactivated = false;
+  let lastSessionId = session.id;
+  let lastRemoteEnabled = isRemoteEnabled();
+  let startFailureAttempt = 0;
+  let nextRetryAtMs: number | null = null;
+  let retryTimer: ReturnType<typeof setTimeout> | null = null;
+  let retryImmediately = false;
+
+  const clearRetryTimer = (): void => {
+    if (retryTimer === null) return;
+    clock.clearTimeout(retryTimer);
+    retryTimer = null;
+  };
+
+  const resetStartBackoff = (clearSharedRetryAt = true): void => {
+    startFailureAttempt = 0;
+    nextRetryAtMs = null;
+    clearRetryTimer();
+    if (clearSharedRetryAt) setRemoteSyncRetryAt(null);
+  };
+
+  const scheduleStartRetry = (retryAfterMs?: number): void => {
+    if (deactivated) return;
+    clearRetryTimer();
+    const delayMs = computeBackoffDelayMs({
+      attempt: startFailureAttempt,
+      ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
+      random: () => clock.random(),
+    });
+    startFailureAttempt += 1;
+    nextRetryAtMs = clock.now() + delayMs;
+    setRemoteSyncRetryAt(nextRetryAtMs);
+    retryTimer = clock.setTimeout(() => {
+      retryTimer = null;
+      nextRetryAtMs = null;
+      void checkSync();
+    }, delayMs);
+  };
+
+  const triggerImmediateRetry = (): void => {
+    if (deactivated) return;
+    resetStartBackoff();
+    if (starting) {
+      retryImmediately = true;
+      return;
+    }
+    void checkSync();
+  };
 
   const checkSync = async (): Promise<void> => {
-    if (deactivated || starting) return;
-    if (isRemoteSyncSuspended()) return;
-    const enabled = isRemoteEnabled();
-    const peers = listPeers();
-    const status = getRemoteSyncStatus();
-
-    if (enabled && peers.length > 0) {
-      if (activeSync && session.id !== getActiveSyncSessionId()) {
+    if (deactivated) return;
+    if (starting) {
+      if (session.id !== lastSessionId) retryImmediately = true;
+      return;
+    }
+    if (session.id !== lastSessionId) {
+      lastSessionId = session.id;
+      resumeRemoteSync();
+      resetStartBackoff();
+    }
+    if (isRemoteSyncSuspended()) {
+      resetStartBackoff();
+      if (activeSync) {
         activeSync.stop();
         activeSync = null;
       }
-      if (status === "disconnected" && !activeSync) {
-        starting = true;
-        try {
-          activeSync = await startSync(ensureDevice(), session, broker, {
-            onIncomingMessage: (text, blocks) => {
-              routeIncomingMessage(runningRef.current, text, blocks, {
-                queue: pushRemoteQueued,
-                dispatch: (t, opts) => void runSubmittedTurnRef.current?.(t, opts),
-              });
-            },
-            onQueuedMessage: pushRemoteQueued,
-            onCancelQueuedMessage: (message) => {
-              if (message.queueId) {
-                queueActions.removeById(message.queueId);
-              } else {
-                queueActions.removeFirstByText(message.text);
-              }
-            },
-          });
-          if (deactivated && activeSync) {
-            activeSync.stop();
-            activeSync = null;
-          }
-        } finally {
-          starting = false;
-        }
+      return;
+    }
+    const enabled = isRemoteEnabled();
+
+    if (enabled && hasRemoteAudience()) {
+      if (activeSync && (activeSync.sessionId !== session.id || activeSync.isEnded())) {
+        activeSync.stop();
+        activeSync = null;
       }
-    } else if (activeSync) {
-      activeSync.stop();
-      activeSync = null;
+      if (activeSync) return;
+      if (nextRetryAtMs !== null && clock.now() < nextRetryAtMs) return;
+
+      clearRetryTimer();
+      nextRetryAtMs = null;
+      setRemoteSyncRetryAt(null);
+
+      const startedSessionId = session.id;
+      const startResult: { failed: boolean; retryAfterMs: number | undefined } = {
+        failed: false,
+        retryAfterMs: undefined,
+      };
+      starting = true;
+      retryImmediately = false;
+      try {
+        const handle = await startSync(ensureDevice(), session, broker, {
+          clock,
+          onStartFailure: (info) => {
+            startResult.failed = true;
+            startResult.retryAfterMs = info.retryAfterMs;
+          },
+          onIncomingMessage: (text, blocks, payload) => {
+            void routeIncomingMessage(
+              { text, ...(blocks ? { blocks } : {}), payload },
+              {
+                isTurnLive: runningRef.current,
+                queue: (message) => queueRemoteMessage(session, message),
+                submit: submitPromptRef.current,
+              },
+            );
+          },
+          onQueuedMessage: pushRemoteQueued,
+          onCancelQueuedMessage: (message) => {
+            const entry = getQueueMessages().find((queued) =>
+              message.queueId ? queued.id === message.queueId : queued.expanded === message.text,
+            );
+            if (entry)
+              void appendRecord(session, {
+                type: "injection_dequeued",
+                ts: nowIso(),
+                text: entry.expanded,
+                queueId: entry.id,
+              }).catch(() => {});
+            if (message.queueId) {
+              queueActions.removeById(message.queueId);
+            } else {
+              queueActions.removeFirstByText(message.text);
+            }
+          },
+          workflowProgress: sessionWorkflowProgressSource(startedSessionId),
+        });
+        if (deactivated) {
+          handle?.stop();
+        } else if (session.id !== startedSessionId) {
+          handle?.stop();
+          retryImmediately = true;
+        } else if (handle) {
+          activeSync = handle;
+          resetStartBackoff(false);
+        } else if (startResult.failed && !retryImmediately) {
+          scheduleStartRetry(startResult.retryAfterMs);
+        }
+      } finally {
+        starting = false;
+      }
+      if (!deactivated && retryImmediately) {
+        retryImmediately = false;
+        void checkSync();
+      }
+    } else {
+      resetStartBackoff();
+      if (activeSync) {
+        activeSync.stop();
+        activeSync = null;
+      }
     }
   };
 
@@ -156,17 +316,34 @@ export function activateStringViewRemoteSync(deps: RemoteSyncDeps): () => void {
 
   const unsubscribeState = subscribeRemoteState(() => {
     persistRemoteEnabled();
+    const enabled = isRemoteEnabled();
+    if (enabled !== lastRemoteEnabled) {
+      lastRemoteEnabled = enabled;
+      // Turning Remote on is a new request, so whatever stopped it before is asked again.
+      if (enabled) {
+        clearRemoteDeletionMarker(session.id);
+        resumeRemoteSync();
+      }
+      triggerImmediateRetry();
+      return;
+    }
     void checkSync();
   });
+  const unsubscribeInvalidated = subscribeRemoteInvalidated(() => {
+    resumeRemoteSync();
+    triggerImmediateRetry();
+  });
 
-  const poll = setInterval(() => void checkSync(), REMOTE_SYNC_POLL_MS);
-  poll.unref();
+  const poll = clock.setInterval(() => void checkSync(), REMOTE_SYNC_POLL_MS);
+  poll.unref?.();
   void checkSync();
 
   return () => {
     deactivated = true;
-    clearInterval(poll);
+    clock.clearInterval(poll);
+    resetStartBackoff(nextRetryAtMs !== null);
     unsubscribeState();
+    unsubscribeInvalidated();
     if (activeSync) {
       activeSync.stop();
       activeSync = null;

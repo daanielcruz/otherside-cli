@@ -3,12 +3,14 @@ import {
   stripBashPrefix,
   withPromptMode,
 } from "@/engine/queue/turn/bash-input.ts";
+import { getActivePasteStore } from "@/kernel/std/paste/registry.ts";
 import {
   getPromptText,
   promptStore,
   setPromptBashMode,
   setPromptText,
 } from "@/store/prompt/index.ts";
+import { maybeTruncateBuffer } from "@/ui/input/paste/references.ts";
 import type { PromptEdit } from "@/ui/input/prompt-edit-ops.ts";
 import { PromptHistoryRun } from "@/ui/input/prompt-history-run.ts";
 import { verticalStep } from "@/ui/input/prompt-text.js";
@@ -30,14 +32,15 @@ interface DraftHooks {
  *
  * Five consumers already spoke to the prompt this way before the draft had a name
  * — the editor mode through `VimBuffer`, plus the mention picker, paste, voice and
- * history search, each holding an apply-and-leave-history pair.
+ * history search, each holding an apply hook.
  */
 export class PromptDraft implements VimBuffer {
   private text = getPromptText();
   private caretOffset = this.text.length;
   private columns = DEFAULT_PROMPT_COLUMNS;
   private bashMode = promptStore.getState().bashMode;
-  private readonly historyRun = new PromptHistoryRun();
+  private truncatedThisDraft = false;
+  private readonly historyRun = new PromptHistoryRun(() => this.storedValue());
   private readonly undoHistory = new PromptUndoHistory();
 
   constructor(private readonly hooks: DraftHooks) {}
@@ -91,17 +94,17 @@ export class PromptDraft implements VimBuffer {
     this.hooks.requestRender();
   }
 
-  /**
-   * Lands a buffer edit; every edit but a yank-pop leaves the history run. The modal
-   * editor and the mention picker land theirs the same way.
-   */
-  applyEdit(edit: PromptEdit | null, options?: { keepHistoryRun?: boolean }): void {
+  /** Lands a buffer edit; the modal editor and the mention picker land theirs the same way. */
+  applyEdit(edit: PromptEdit | null): void {
     if (edit === null) return;
-    if (options?.keepHistoryRun !== true) this.leaveHistory();
     this.setText(edit.text, edit.caret);
   }
 
-  /** A vertical arrow: a display row inside the draft, or a step into history. */
+  /**
+   * A vertical arrow: a display row inside the draft, or a step into history. An
+   * older entry lands with the caret at its end and a newer one at its start, so the
+   * same arrow keeps walking the same way through multiline entries.
+   */
   moveVertically(direction: "up" | "down"): void {
     const step = verticalStep(direction, this.text, this.caretOffset, this.columns);
     if (step.kind === "caret") {
@@ -109,9 +112,15 @@ export class PromptDraft implements VimBuffer {
       return;
     }
     const stored = this.storedValue();
-    const value =
-      direction === "up" ? this.historyRun.previous(stored) : this.historyRun.next(stored);
-    if (value !== null) this.applyStoredValue(value);
+    if (direction === "up") {
+      const value = this.historyRun.previous(stored);
+      if (value !== null) this.applyStoredValue(value);
+      return;
+    }
+    const value = this.historyRun.next(stored);
+    if (value === null) return;
+    this.applyStoredValue(value);
+    this.moveTo(0);
   }
 
   applyStoredValue(stored: string): void {
@@ -120,15 +129,34 @@ export class PromptDraft implements VimBuffer {
     this.setText(text, text.length);
   }
 
+  /** Whether the caret sits on the draft's first display row, where Up has no row left. */
+  isOnFirstRow(): boolean {
+    return verticalStep("up", this.text, this.caretOffset, this.columns).kind !== "caret";
+  }
+
+  /**
+   * Queued input taken back for editing lands above the draft, one line apart, and
+   * the caret stays where it was in the draft, so nothing typed is lost or moved.
+   */
+  restoreQueuedAbove(queued: string): void {
+    if (this.text.length === 0) {
+      this.applyStoredValue(queued);
+      return;
+    }
+    const draftCaret = this.caretOffset + (this.bashMode ? 1 : 0);
+    const combined = `${queued}\n${this.storedValue()}`;
+    this.setBashMode(promptInputModeOf(combined) === "bash");
+    const text = stripBashPrefix(combined);
+    this.setText(text, queued.length + 1 + draftCaret - (combined.length - text.length));
+  }
+
   insert(data: string): void {
     if (data.length === 0) return;
-    this.leaveHistory();
     const next = this.text.slice(0, this.caretOffset) + data + this.text.slice(this.caretOffset);
     this.setText(next, this.caretOffset + data.length);
   }
 
   insertContinuedLine(): void {
-    this.leaveHistory();
     const start = this.caretOffset - 1;
     this.setText(
       this.text.slice(0, start) + "\n" + this.text.slice(this.caretOffset),
@@ -153,7 +181,6 @@ export class PromptDraft implements VimBuffer {
   undoLastEdit(): void {
     const step = this.undoHistory.undo();
     if (step === null) return;
-    this.leaveHistory();
     this.setText(step.text, step.caret, { track: false });
   }
 
@@ -163,13 +190,26 @@ export class PromptDraft implements VimBuffer {
   }
 
   setText(text: string, caret: number, options?: { readonly track?: boolean }): void {
-    if (options?.track !== false && text !== this.text) {
+    let nextText = text;
+    let nextCaret = caret;
+    if (nextText.length === 0) {
+      this.truncatedThisDraft = false;
+    } else if (!this.truncatedThisDraft) {
+      const store = getActivePasteStore();
+      const truncated = store ? maybeTruncateBuffer(nextText, store) : null;
+      if (truncated !== null) {
+        nextText = truncated;
+        nextCaret = truncated.length;
+        this.truncatedThisDraft = true;
+      }
+    }
+    if (options?.track !== false && nextText !== this.text) {
       this.undoHistory.record({ text: this.text, caret: this.caretOffset });
     }
     this.hooks.onReplaced();
-    this.text = text;
-    this.caretOffset = Math.max(0, Math.min(caret, text.length));
-    setPromptText(text);
+    this.text = nextText;
+    this.caretOffset = Math.max(0, Math.min(nextCaret, nextText.length));
+    setPromptText(nextText);
     this.hooks.requestRender();
   }
 
@@ -178,8 +218,20 @@ export class PromptDraft implements VimBuffer {
     const state = promptStore.getState();
     let changed = false;
     if (state.text !== this.text) {
-      this.text = state.text;
-      this.caretOffset = state.text.length;
+      let nextText = state.text;
+      if (nextText.length === 0) {
+        this.truncatedThisDraft = false;
+      } else if (!this.truncatedThisDraft) {
+        const store = getActivePasteStore();
+        const truncated = store ? maybeTruncateBuffer(nextText, store) : null;
+        if (truncated !== null) {
+          nextText = truncated;
+          this.truncatedThisDraft = true;
+          setPromptText(nextText);
+        }
+      }
+      this.text = nextText;
+      this.caretOffset = nextText.length;
       this.leaveHistory();
       // Text pushed in from outside replaces the draft, so its history goes with it.
       this.undoHistory.reset();

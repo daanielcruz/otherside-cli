@@ -22,6 +22,7 @@ describe("Codex WebSocket Pool", () => {
       busy: false,
       createdAt: Date.now(),
       disposed: false,
+      signIn: "standard",
     };
 
     const sock2 = {
@@ -34,6 +35,7 @@ describe("Codex WebSocket Pool", () => {
       busy: false,
       createdAt: Date.now(),
       disposed: false,
+      signIn: "standard",
     };
 
     pool.set(key, sock1);

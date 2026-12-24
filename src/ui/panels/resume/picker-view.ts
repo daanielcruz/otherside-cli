@@ -16,26 +16,41 @@ export function renderResumeRowLines(spec: PanelPickerRowSpec, width: number): s
   return renderPanelPickerRowLines(spec, Math.max(1, width - 4));
 }
 
-export function listHints(
-  branch: string | null,
-  branchFilterEnabled: boolean,
-  showAllProjects: boolean,
-  hasSelection: boolean,
-): PanelHint[] {
+/** Whether the list has archived sessions, and whether it shows them. */
+export type ArchivedView = "none" | "hidden" | "shown";
+
+export interface ListHintState {
+  branch: string | null;
+  branchFilterEnabled: boolean;
+  showAllProjects: boolean;
+  hasSelection: boolean;
+  archived: ArchivedView;
+}
+
+export function listHints(state: ListHintState): PanelHint[] {
   const hints: PanelHint[] = [
     {
       keys: ["Ctrl+A"],
-      label: showAllProjects ? "to only show current repo" : "to show all projects",
+      label: state.showAllProjects ? "to only show current repo" : "to show all projects",
     },
   ];
-  if (branch !== null) {
+  if (state.branch !== null) {
     hints.push({
       keys: ["Ctrl+B"],
-      label: branchFilterEnabled ? "to show all branches" : "to only show current branch",
+      label: state.branchFilterEnabled ? "to show all branches" : "to only show current branch",
     });
   }
-  if (hasSelection) {
-    hints.push(hintFor("spacePreview"), hintFor("rename"));
+  if (state.archived !== "none") {
+    hints.push({
+      keys: ["Ctrl+S"],
+      label: state.archived === "shown" ? "to hide archived" : "to show archived",
+    });
+  }
+  if (state.hasSelection) {
+    hints.push(hintFor("spacePreview"), hintFor("rename"), {
+      keys: ["Ctrl+D"],
+      label: "to delete",
+    });
   }
   hints.push(hintFor("typeToSearch"), hintFor("cancel"));
   return hints;

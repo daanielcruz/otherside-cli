@@ -6,7 +6,7 @@ import type { RequestContext } from "@/kernel/std/types/request.ts";
 function ctx(): RequestContext {
   return {
     provider: "anthropic",
-    model: "claude-fable-5-1",
+    model: "claude-fable-5-2",
     effort: "high",
     permissionMode: "default",
     sessionId: "anthropic-overload-budget",

@@ -7,10 +7,6 @@ import {
 } from "@/engine/model/catalog.ts";
 import type { UsageSnapshot } from "@/engine/session/compact/token-count.ts";
 import { EFFORT_LEVEL_VALUES, type EffortLevel } from "@/kernel/std/types/effort.ts";
-import {
-  isOrchestrationMode,
-  type OrchestrationMode,
-} from "@/kernel/std/types/orchestration-mode.ts";
 import { type PermissionMode, parsePermissionMode } from "@/kernel/std/types/permission-mode.ts";
 import type { ProviderId } from "@/kernel/std/types/provider-ids.ts";
 import type { BrokerState } from "@/kernel/std/types/request.ts";
@@ -30,10 +26,10 @@ export interface SessionBrokerState {
   fastMode?: boolean | undefined;
   ultracode?: boolean | undefined;
   permissionMode?: PermissionMode | undefined;
-  orchestrationMode?: OrchestrationMode | undefined;
+  multiProvider?: boolean | undefined;
 }
 
-import { isProviderId } from "@/kernel/std/types/provider-ids.ts";
+import { canonicalProviderId } from "@/kernel/std/types/provider-ids.ts";
 
 export function shrinkToolResultRecord(
   session: Pick<Session, "records">,
@@ -58,7 +54,7 @@ export function resolveSessionBrokerState(
   let effort: EffortLevel | null = fallback.effort;
   let fastMode = fallback.fastMode;
   let ultracode: boolean | undefined;
-  let orchestrationMode = fallback.orchestrationMode;
+  let multiProvider = fallback.multiProvider;
   let sawScopedRecord = false;
   let sawEffort = false;
   let sawUltracode = false;
@@ -105,22 +101,26 @@ export function resolveSessionBrokerState(
       ultracode = scoped.ultracode;
       sawUltracode = true;
     }
-    if (scoped.orchestrationMode !== null) {
-      orchestrationMode = scoped.orchestrationMode;
+    if (scoped.multiProvider !== null) {
+      multiProvider = scoped.multiProvider;
     }
   }
 
   let permissionMode: PermissionMode | undefined = fallback.permissionMode;
-  for (let i = records.length - 1; i >= 0; i -= 1) {
-    const rec = records[i];
-    if (!rec || recordHasSidechainFlag(rec)) continue;
-    if (rec.type === "user_message") {
-      const pm = parsePermissionMode(rec.permissionMode);
-      if (pm !== undefined) {
-        permissionMode = pm;
-        break;
-      }
-    }
+  let permissionStamp = Number.NEGATIVE_INFINITY;
+  let permissionFromMeta = false;
+  // Resume may project the latest configuration before the conversation's messages.
+  for (const record of records) {
+    if (recordHasSidechainFlag(record)) continue;
+    if (record.type !== "user_message" && record.type !== "session_meta") continue;
+    const mode = parsePermissionMode(record.permissionMode);
+    const parsedStamp = Date.parse(record.ts);
+    const stamp = Number.isFinite(parsedStamp) ? parsedStamp : Number.NEGATIVE_INFINITY;
+    if (mode === undefined || stamp < permissionStamp) continue;
+    if (stamp === permissionStamp && permissionFromMeta && record.type !== "session_meta") continue;
+    permissionMode = mode;
+    permissionStamp = stamp;
+    permissionFromMeta = record.type === "session_meta";
   }
 
   const route = { provider, model };
@@ -139,7 +139,7 @@ export function resolveSessionBrokerState(
   if (fastMode !== undefined) restored.fastMode = fastMode;
   if (sawUltracode) restored.ultracode = ultracode;
   if (permissionMode !== undefined) restored.permissionMode = permissionMode;
-  if (orchestrationMode !== undefined) restored.orchestrationMode = orchestrationMode;
+  if (multiProvider !== undefined) restored.multiProvider = multiProvider;
   return restored;
 }
 
@@ -153,11 +153,13 @@ export function registerSessionMetaRemoteEnabled(read: (() => boolean) | null): 
 }
 
 export function sessionMetaFromBrokerState(
-  session: Pick<Session, "cwd" | "storageCwd">,
+  session: Pick<Session, "cwd" | "storageCwd" | "clientContext"> &
+    Partial<Pick<Session, "signIns">>,
   state: Pick<
     BrokerState,
-    "provider" | "model" | "effort" | "fastMode" | "ultracode" | "orchestrationMode"
-  >,
+    "provider" | "model" | "effort" | "fastMode" | "ultracode" | "multiProvider"
+  > &
+    Partial<Pick<BrokerState, "permissionMode">>,
   ts: string,
 ): SessionMetaRecord {
   return {
@@ -170,18 +172,23 @@ export function sessionMetaFromBrokerState(
     ...(state.effort !== null ? { effort: state.effort } : {}),
     fastMode: state.fastMode,
     ...(state.ultracode !== undefined ? { ultracode: state.ultracode } : {}),
-    orchestrationMode: state.orchestrationMode,
+    multiProvider: state.multiProvider,
+    ...(state.permissionMode !== undefined ? { permissionMode: state.permissionMode } : {}),
     ...(remoteEnabledReader !== null ? { remoteEnabled: remoteEnabledReader() } : {}),
+    ...(session.clientContext !== undefined ? { clientContext: session.clientContext } : {}),
+    ...(session.signIns && Object.keys(session.signIns).length > 0
+      ? { signIns: { ...session.signIns } }
+      : {}),
   };
 }
 
 export function sessionBrokerStateKey(
   state: Pick<
     BrokerState,
-    "provider" | "model" | "effort" | "fastMode" | "ultracode" | "orchestrationMode"
+    "provider" | "model" | "effort" | "fastMode" | "ultracode" | "multiProvider"
   >,
 ): string {
-  return `${state.provider}\0${state.model}\0${state.effort}\0${state.fastMode}\0${state.ultracode}\0${state.orchestrationMode}`;
+  return `${state.provider}\0${state.model}\0${state.effort}\0${state.fastMode}\0${state.ultracode}\0${state.multiProvider}`;
 }
 
 export function latestContextUsageSnapshotFromSessionRecords(
@@ -271,17 +278,19 @@ function scopedStateFromRecord(record: SessionRecord): {
   effort: EffortLevel | null;
   fastMode: boolean | null;
   ultracode: boolean | null;
-  orchestrationMode: OrchestrationMode | null;
+  multiProvider: boolean | null;
 } {
   if (
     record.type === "tool_result" ||
+    record.type === "api_error" ||
     record.type === "hook_event" ||
     record.type === "injection_queued" ||
     record.type === "injection_dequeued" ||
     record.type === "attachment" ||
     record.type === "turn_completion" ||
     record.type === "content_replacement" ||
-    record.type === "worktree_state"
+    record.type === "worktree_state" ||
+    record.type === "task_plan"
   ) {
     return {
       provider: null,
@@ -289,7 +298,7 @@ function scopedStateFromRecord(record: SessionRecord): {
       effort: null,
       fastMode: null,
       ultracode: null,
-      orchestrationMode: null,
+      multiProvider: null,
     };
   }
   return {
@@ -298,10 +307,7 @@ function scopedStateFromRecord(record: SessionRecord): {
     effort: record.type === "session_meta" ? effortFromUnknown(record.effort) : null,
     fastMode: record.type === "session_meta" ? booleanFromUnknown(record.fastMode) : null,
     ultracode: record.type === "session_meta" ? booleanFromUnknown(record.ultracode) : null,
-    orchestrationMode:
-      record.type === "session_meta"
-        ? orchestrationModeFromUnknown(record.orchestrationMode)
-        : null,
+    multiProvider: record.type === "session_meta" ? multiProviderFromMeta(record) : null,
   };
 }
 
@@ -336,7 +342,7 @@ function requestUsageMatches(
 }
 
 function providerFromUnknown(value: unknown): ProviderId | null {
-  return isProviderId(value) ? value : null;
+  return canonicalProviderId(value) ?? null;
 }
 
 function modelFromUnknown(value: unknown): string | null {
@@ -355,8 +361,14 @@ function booleanFromUnknown(value: unknown): boolean | null {
   return typeof value === "boolean" ? value : null;
 }
 
-function orchestrationModeFromUnknown(value: unknown): OrchestrationMode | null {
-  return isOrchestrationMode(value) ? value : null;
+// A meta record written before the Multi-provider setting names a routing mode
+// instead; its "default" mode is the on state, every other mode the off state.
+function multiProviderFromMeta(record: SessionMetaRecord): boolean | null {
+  const recorded = booleanFromUnknown(record.multiProvider);
+  if (recorded !== null) return recorded;
+  return typeof record.orchestrationMode === "string"
+    ? record.orchestrationMode === "default"
+    : null;
 }
 
 export function usageSnapshotFromAssistantUsage(usage: AssistantRequestUsage): UsageSnapshot {

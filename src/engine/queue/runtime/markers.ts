@@ -120,5 +120,3 @@ export const ULTRACODE_ENTER_SPARSE =
   "Ultracode is still on — use the Workflow tool; see its Ultracode section.";
 export const ULTRACODE_EXIT =
   "Ultracode is off — the Workflow tool's standard opt-in rule applies again.";
-export const ULTRACODE_KEYWORD_REQUEST =
-  'The user included the keyword "ultracode", opting this turn into multi-agent orchestration — use the Workflow tool to fulfill the request.';

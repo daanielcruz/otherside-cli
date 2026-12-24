@@ -1,5 +1,7 @@
 import {
+  alsoEnabledText,
   changeEnabledWithDependencies,
+  type EnabledChangeResult,
   registryDependencyPlugins,
   reverseDependents,
 } from "@/engine/plugins/dependencies.ts";
@@ -16,15 +18,17 @@ import { cycleSkillState, setSkillState } from "@/engine/skills/overrides.ts";
 import { list as listSkills } from "@/engine/skills/registry.ts";
 import type { SkillState } from "@/kernel/config/config.ts";
 import { openBrowser } from "@/kernel/std/browser.ts";
+import { errorMessage } from "@/kernel/std/errno.ts";
+import { activateInstalledPlugins, activationSuffix } from "@/ui/panels/plugins/activation.ts";
 import { persistFavorites } from "@/ui/panels/plugins/favorites.ts";
 import { MarketplaceActions } from "@/ui/panels/plugins/marketplace-actions.ts";
 import { McpActions } from "@/ui/panels/plugins/mcp-actions.ts";
 import {
+  completePluginAction,
   LIVE_PANEL_IO,
   operationLine,
   type PanelHost,
   type PanelIo,
-  publishPluginResult,
   setPanelBusy,
   withReloadHint,
 } from "@/ui/panels/plugins/panel-actions-support.ts";
@@ -37,6 +41,7 @@ import {
   withInstalled,
   withNav,
 } from "@/ui/panels/plugins/panel-state.ts";
+import { pluginHomepage } from "@/ui/panels/plugins/plugin-detail.ts";
 import type { DiscoverItem } from "@/ui/panels/plugins/types.ts";
 
 export type { PanelHost, PanelIo } from "@/ui/panels/plugins/panel-actions-support.ts";
@@ -64,19 +69,23 @@ export class PanelActions {
   }
 
   run(effect: PanelEffect): void {
+    void this.execute(effect).catch((error: unknown) => {
+      completePluginAction(this.host, { message: errorMessage(error), isError: true });
+    });
+  }
+
+  private async execute(effect: PanelEffect): Promise<void> {
     switch (effect.kind) {
       case "close":
         this.host.close();
         return;
       case "install-batch":
-        void this.installBatch(effect.items, effect.scope ?? "user");
-        return;
+        return this.installBatch(effect.items, effect.scope ?? "user");
       case "open-browser":
-        void openBrowser(effect.url);
+        await openBrowser(effect.url);
         return;
       case "run-detail-action":
-        void this.runInstalledDetailAction(effect.plugin, effect.actionId);
-        return;
+        return this.runInstalledDetailAction(effect.plugin, effect.actionId);
       case "apply-skill-state":
         this.applySkillState(effect.item, effect.state);
         return;
@@ -84,43 +93,38 @@ export class PanelActions {
         this.cycleInstalledSkill(effect.item);
         return;
       case "toggle-plugin":
-        void this.toggleInstalled(effect.pluginId);
+        await this.toggleInstalled(effect.pluginId);
         return;
       case "toggle-favorite":
         this.toggleFavorite(effect.plugin);
         return;
       case "toggle-mcp":
-        void this.mcp.toggleMcpEnabled(effect.fullName, effect.currentlyEnabled);
-        return;
+        return this.mcp.toggleMcpEnabled(effect.fullName, effect.currentlyEnabled);
       case "open-mcp-detail":
-        void this.mcp.openMcpDetail(effect.fullName);
-        return;
+        return this.mcp.openMcpDetail(effect.fullName);
       case "authenticate-mcp":
-        void this.mcp.authenticateMcp(effect.fullName);
-        return;
+        return this.mcp.authenticateMcp(effect.fullName);
       case "run-mcp-option":
-        void this.mcp.runMcpDetailOption(effect.server, effect.optionId);
-        return;
+        return this.mcp.runMcpDetailOption(effect.server, effect.optionId);
       case "submit-add-marketplace":
-        void this.marketplaces.submitAddMarketplace();
-        return;
+        return this.marketplaces.submitAddMarketplace();
       case "update-marketplace":
-        void this.marketplaces.updateMarketplace(effect.source, effect.inDetail);
-        return;
+        return this.marketplaces.updateMarketplace(effect.source, effect.inDetail);
       case "remove-marketplace":
         this.marketplaces.removeMarketplace(effect.name);
         return;
       case "load-standalone-mcp":
-        void this.mcp.loadStandaloneMcp();
-        return;
+        return this.mcp.loadStandaloneMcp();
     }
   }
 
   async refreshCatalog(): Promise<void> {
     const key = ++this.catalogReloadKey;
-    const catalog = await this.io.refreshCatalog();
+    const catalog = await this.io.refreshCatalog().catch(() => null);
     if (key !== this.catalogReloadKey || this.host.isCancelled()) return;
+    this.host.setState((state) => withData(state, { catalogLoading: false }));
     if (catalog) this.bump();
+    else this.host.requestRender();
   }
 
   async loadStandaloneMcp(): Promise<void> {
@@ -147,8 +151,9 @@ export class PanelActions {
       this.toggleFavorite(plugin);
       return;
     }
-    if (actionId === "homepage" && plugin.manifest.homepage) {
-      void openBrowser(plugin.manifest.homepage);
+    const homepage = actionId === "homepage" ? pluginHomepage(plugin) : undefined;
+    if (homepage) {
+      void openBrowser(homepage);
       return;
     }
     if (actionId === "repository" && plugin.manifest.repository) {
@@ -156,10 +161,14 @@ export class PanelActions {
       return;
     }
     if (actionId === "toggle") {
-      const enabling = !plugins.isEnabledSetting(pluginId);
-      if (await this.toggleInstalled(pluginId)) {
-        this.finishInPanel(operationLine(enabling ? "Enabled" : "Disabled", plugin.manifest.name));
-      }
+      // From a plugin's own view the change is reported above the list it returns to.
+      const result = await this.toggleInstalled(pluginId);
+      if (!result.success || this.host.isCancelled()) return;
+      const enabled = plugins.isEnabledSetting(pluginId);
+      const name = `${plugin.manifest.name}${alsoEnabledText(result.enabledDependencies ?? [])}`;
+      this.finishInPanel(
+        operationLine(enabled ? "Enabled" : "Disabled", name, { panelOpen: true }),
+      );
       return;
     }
     if (actionId === "mark-update") {
@@ -184,25 +193,27 @@ export class PanelActions {
       const installation = findPluginInstallation(pluginId);
       setPanelBusy(this.host, `Updating ${pluginId}`);
       const res = await updateMarketplacePlugin(pluginId, undefined, installation?.installationId);
-      if (this.host.isCancelled()) return;
-      setPanelBusy(this.host, null);
       const message = withReloadHint(res.message, res.success && res.changed !== false);
-      publishPluginResult(message, !res.success);
-      this.host.setState((state) =>
-        withInstalled(state, { notice: { text: message, isError: !res.success } }),
-      );
-      this.bump();
+      completePluginAction(this.host, { message, isError: !res.success });
+      if (!this.host.isCancelled()) this.bump();
       return;
     }
     if (actionId === "uninstall") {
       setPanelBusy(this.host, `Uninstalling ${pluginId}`);
       const dependents = reverseDependents(pluginId, registryDependencyPlugins());
       const res = await removePlugin(pluginId);
-      if (this.host.isCancelled()) return;
+      if (this.host.isCancelled()) {
+        completePluginAction(this.host, {
+          message: res.success
+            ? operationLine("Uninstalled", plugin.manifest.name, { dependents, panelOpen: false })
+            : res.message,
+          isError: !res.success,
+        });
+        return;
+      }
       this.host.setState((state) => withData(state, { busy: null }));
       if (!res.success) {
-        publishPluginResult(res.message, true);
-        this.host.requestRender();
+        completePluginAction(this.host, { message: res.message, isError: true });
         return;
       }
       this.host.setState((state) => {
@@ -210,15 +221,13 @@ export class PanelActions {
         uninstalled.add(pluginId);
         return withNav(withData(state, { uninstalled }), { selected: 0 });
       });
-      this.finishInPanel(operationLine("Uninstalled", plugin.manifest.name, dependents));
+      this.finishInPanel(
+        operationLine("Uninstalled", plugin.manifest.name, { dependents, panelOpen: true }),
+      );
     }
   }
 
-  /**
-   * The oracle's in-panel outcome: the operation's line lands green above the tab
-   * list and the drill-down folds back into it. Nothing reaches the transcript —
-   * only work that outlives the overlay (install, update) is anchored there.
-   */
+  /** A detail action lands above the list, keeping the manager open for the next selection. */
   private finishInPanel(message: string): void {
     this.host.setState((state) =>
       withInstalled(withData(state, { commandResult: message }), {
@@ -230,16 +239,22 @@ export class PanelActions {
     this.host.requestRender();
   }
 
-  /** @returns whether the enabled state actually changed. */
-  private async toggleInstalled(pluginId: string): Promise<boolean> {
+  /**
+   * A toggle stages in its row; a refused one keeps its reason on screen.
+   *
+   * @returns the engine's account of the change.
+   */
+  private async toggleInstalled(pluginId: string): Promise<EnabledChangeResult> {
     const next = !plugins.isEnabledSetting(pluginId);
     setPanelBusy(this.host, `${next ? "Enabling" : "Disabling"} ${pluginId}`);
     const result = await changeEnabledWithDependencies(pluginId, next);
-    if (this.host.isCancelled()) return false;
-    this.host.setState((state) => withData(state, { busy: null }));
-    if (!result.success) publishPluginResult(result.message, true);
-    this.bump();
-    return result.success;
+    if (!result.success || this.host.isCancelled()) {
+      completePluginAction(this.host, { message: result.message, isError: !result.success });
+    } else {
+      setPanelBusy(this.host, null);
+    }
+    if (!this.host.isCancelled()) this.bump();
+    return result;
   }
 
   private toggleFavorite(plugin: LoadedPlugin): void {
@@ -284,26 +299,55 @@ export class PanelActions {
 
   private async installBatch(items: DiscoverItem[], scope: PluginInstallScope): Promise<void> {
     if (items.length === 0) return;
+    this.host.setState((state) => withDiscover(state, { installError: null }));
     setPanelBusy(this.host, `Installing ${items.length} plugin${items.length === 1 ? "" : "s"}`);
-    const results = items.map((item) =>
-      installMarketplacePlugin(item.marketplace, item.entry.name, scope),
-    );
+    const results = [];
+    for (const item of items) {
+      results.push(await installMarketplacePlugin(item.marketplace, item.entry.name, scope));
+    }
     const installed = results.filter((result) => result.success);
-    if (this.host.isCancelled()) return;
-    this.host.setState((state) =>
-      withDiscover(withData(state, { busy: null }), { marked: new Set(), details: null }),
-    );
-    if (installed.length >= 1) {
-      const feedback =
-        installed.length === 1
-          ? "✓ Installed 1 plugin. Run /reload to activate."
-          : `✓ Installed ${installed.length} plugins. Run /reload to activate.`;
-      publishPluginResult(feedback);
-      this.host.close();
+    const failures = results.filter((result) => !result.success);
+    const lines = failures.map((failure) => failure.message);
+    if (installed.length > 0) {
+      const activation = await activateInstalledPlugins();
+      lines.unshift(
+        `✓ Installed ${installedSubject(items, results)}. ${activationSuffix(activation)}`,
+      );
+      if (!this.host.isCancelled()) {
+        this.host.setState((state) => withDiscover(state, { marked: new Set(), details: null }));
+      }
+    }
+    const failure = failures[0];
+    if (failure && items.length === 1 && this.isDetailOpenFor(items[0]!)) {
+      this.host.setState((state) =>
+        withDiscover(withData(state, { busy: null }), {
+          installError: `Failed to install: ${failure.message}`,
+        }),
+      );
+      this.host.requestRender();
       return;
     }
-    const failure = results[0]?.message ?? "No plugins installed.";
-    publishPluginResult(failure, true);
-    this.host.requestRender();
+    completePluginAction(this.host, {
+      message: lines.join("\n") || "No plugins installed.",
+      isError: failures.length > 0,
+      closesPanel: failures.length === 0,
+    });
   }
+
+  /** An install refused from an entry's own detail is reported there, above its options. */
+  private isDetailOpenFor(item: DiscoverItem): boolean {
+    if (this.host.isCancelled()) return false;
+    const open = this.host.getState().discover.details;
+    return open?.marketplace === item.marketplace && open.entry.name === item.entry.name;
+  }
+}
+
+/** One plugin installed reads by name; a batch reads as a count. */
+function installedSubject(
+  items: readonly DiscoverItem[],
+  results: readonly { success: boolean }[],
+): string {
+  const installed = items.filter((_, index) => results[index]?.success === true);
+  if (installed.length === 1) return installed[0]!.entry.name;
+  return `${installed.length} plugins`;
 }

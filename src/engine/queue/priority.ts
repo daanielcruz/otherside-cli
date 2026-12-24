@@ -1,5 +1,8 @@
+import type { InboxMessage } from "@/engine/agents/inbox.ts";
 import type { TranscriptEntry } from "@/engine/session/record/types.ts";
+import type { AgentMessage, AgentMessageAddressing } from "@/kernel/std/types/agent-message.ts";
 import type { ContentBlock } from "@/kernel/std/types/message.ts";
+import type { AgentRunRoute } from "@/kernel/std/types/provider-ids.ts";
 
 // SoT: the delivery bands ARE the class enumeration; EmitClass and the priority
 // order both derive from them. A band is one delivery lane, listed most urgent
@@ -29,9 +32,22 @@ export type EmitBoundary = "turn_start" | "mid_turn" | "tool_loop_end";
 export type EmitPayload =
   | { kind: "tool_result"; toolUseId: string; content: string | ContentBlock[]; isError?: boolean }
   | { kind: "tool_result_interrupt"; toolUseId: string; content: string }
-  | { kind: "task_notification_xml"; text: string; summary?: string; isError?: boolean }
+  | {
+      kind: "task_notification_xml";
+      text: string;
+      summary?: string;
+      isError?: boolean;
+      agentRun?: AgentRunRoute;
+    }
+  | ({ kind: "agent_message" } & InboxDelivery)
   | { kind: "fork_event"; event: unknown }
   | { kind: "user_interrupt_message"; text: string; scheduledFire?: ScheduledFireKind };
+
+/** A message the inbox accepted for the main conversation, with who wrote it and to whom. */
+export interface InboxDelivery {
+  message: InboxMessage;
+  addressing: AgentMessageAddressing;
+}
 
 /** A scheduled prompt firing: a dynamic /loop wakeup, or a cron task. */
 export type ScheduledFireKind = "loop" | "task";
@@ -46,12 +62,25 @@ export interface EmitItemInput {
   target: EmitTarget;
   payload: EmitPayload;
   autoTurn?: boolean;
+  /** The main conversation to notify, even if a fork releases its inventory. */
+  sessionId?: string;
   ownerId?: string;
   replayKey?: string;
   sticky?: boolean;
+  /** Durable identity of an accepted main-session notification. */
+  notificationId?: string;
   /** Marks a stop-hook rewake: the turn that consumes this item runs its own
    * Stop hooks with STOP_HOOK_ACTIVE so a hook can break the rewake loop. */
   stopHookActive?: boolean;
+  batchOrder?: { readonly batchId: number; readonly index: number };
+}
+
+/** Unaddressed work is shared; callers without a session observe the whole queue. */
+export function matchesSession(
+  work: { sessionId?: string | undefined },
+  sessionId?: string,
+): boolean {
+  return sessionId === undefined || work.sessionId === undefined || work.sessionId === sessionId;
 }
 
 export interface EmitItem extends EmitItemInput {
@@ -74,14 +103,24 @@ export interface DrainResult {
   llmBlocks: ContentBlock[];
   transcriptEntries: TranscriptEntry[];
   consumedIds: readonly string[];
-  /** Raw task-notification XML delivered to the LLM in this drain — the
+  /** Notifications delivered to the LLM in this drain, in delivery order — the
    * consumer persists each as a queued_command attachment record so resume
    * rebuilds the same conversation. */
-  notificationTexts: readonly string[];
+  notifications: readonly DrainedNotification[];
   /** True when a consumed item was a stop-hook rewake (see EmitItemInput). */
   stopHookActive?: boolean;
   /** Scheduled prompts delivered to the LLM in this drain, in delivery order. */
   scheduledFires?: readonly ScheduledFire[];
+}
+
+export interface DrainedNotification {
+  notificationId?: string;
+  /** The raw notification XML the model reads, persisted verbatim. */
+  text: string;
+  /** Local replay metadata captured when the agent answered, before the queue drains. */
+  agentRun?: AgentRunRoute;
+  /** Present when the notification delivers a message from another conversation. */
+  agentMessage?: AgentMessage;
 }
 
 export interface CancelResult {

@@ -30,6 +30,12 @@ export interface CaretPosition {
   readonly column: number;
 }
 
+/** A stable native prefix, with an exact-width snapshot when already available for recovery. */
+export interface ScrollbackResize {
+  readonly dividerCell?: string;
+  readonly recoveryRows?: readonly string[];
+}
+
 export interface StringComponent {
   render(width: number): string[];
   /**
@@ -38,8 +44,12 @@ export interface StringComponent {
    * recomputed, so asking never costs a second pass or reads a clock a second time.
    */
   caret?(width: number): CaretPosition | null;
+  /** The footer may temporarily cover settled rows without advancing native history. */
+  transientFooter?(): boolean;
   takeScrollbackBatch?(width: number): ScrollbackBatch;
   snapshotScrollback?(width: number): readonly string[];
+  /** Accept a new width for future appends only if the native prefix is still current. */
+  prepareScrollbackResize?(width: number, height: number): ScrollbackResize | undefined;
   mount?(ctx: StringViewContext): void;
   unmount?(): void;
   invalidate?(): void;

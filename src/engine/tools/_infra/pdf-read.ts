@@ -2,6 +2,7 @@ import { spawnSync } from "node:child_process";
 import { mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { runProcessSafely } from "@/kernel/std/proc/run-process.ts";
 
 export const PDF_MAX_PAGES_PER_READ = 20;
 export const PDF_INLINE_PAGE_THRESHOLD = 10;
@@ -40,16 +41,20 @@ export function parsePdfPageRange(pages: string): PdfPageRange | null {
 }
 
 export type PdfInspection =
-  | { ok: true; data: Buffer; bytes: number; pageCount: number }
+  | { ok: true; data: Buffer; bytes: number; pageCount: number | null }
   | { ok: false; error: string };
 
-export function inspectPdf(filePath: string): PdfInspection {
+export async function inspectPdf(
+  filePath: string,
+  abortSignal?: AbortSignal,
+): Promise<PdfInspection> {
   let data: Buffer;
   try {
     data = readFileSync(filePath);
   } catch {
     return { ok: false, error: `PDF does not exist: ${filePath}` };
   }
+  if (data.length === 0) return { ok: false, error: `PDF file is empty: ${filePath}` };
   if (!data.subarray(0, 5).equals(Buffer.from("%PDF-"))) {
     return { ok: false, error: "File is not a valid PDF (missing %PDF- header)." };
   }
@@ -60,7 +65,7 @@ export function inspectPdf(filePath: string): PdfInspection {
       error: "PDF is password-protected. Please provide an unprotected version.",
     };
   }
-  const pageCount = (source.match(/\/Type\s*\/Page\b/g) ?? []).length;
+  const pageCount = await pdfPageCount(filePath, abortSignal);
   if (pageCount === 0) {
     return { ok: false, error: "PDF has an empty page tree." };
   }
@@ -72,9 +77,15 @@ export function isPdftoppmAvailable(): boolean {
   return result.status === 0 || (result.stderr?.length ?? 0) > 0;
 }
 
-export function pdfPageCount(filePath: string): number | null {
-  const result = spawnSync("pdfinfo", [filePath], { encoding: "utf8", timeout: 10_000 });
-  if (result.status !== 0 || !result.stdout) return null;
+export async function pdfPageCount(
+  filePath: string,
+  abortSignal?: AbortSignal,
+): Promise<number | null> {
+  const result = await runProcessSafely("pdfinfo", [filePath], {
+    timeout: 10_000,
+    ...(abortSignal !== undefined ? { abortSignal } : {}),
+  });
+  if (result.code !== 0 || !result.stdout) return null;
   const match = /^Pages:\s+(\d+)/m.exec(result.stdout);
   if (!match?.[1]) return null;
   const count = Number.parseInt(match[1], 10);

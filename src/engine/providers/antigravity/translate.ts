@@ -6,20 +6,27 @@ import {
   translateGeminiResponse,
 } from "@/engine/providers/_shared/gemini-wire.ts";
 import { readRawToolDecl } from "@/engine/providers/_shared/tool-decl.ts";
+import { checkAccountAccess, stopOnSuspension } from "@/engine/providers/antigravity/access.ts";
 import {
   type AntigravityModelSpec,
   resolveAntigravityModel,
 } from "@/engine/providers/antigravity/models.ts";
+import { acceptedSystemText } from "@/engine/providers/antigravity/system-text.ts";
+import {
+  encodeToolSchema,
+  sortToolPayloads,
+} from "@/engine/providers/antigravity/tool-encoding.ts";
 import {
   type AntigravityTurnIds,
-  CODE_ASSIST_SESSION_ID,
+  codeAssistSessionId,
   lastExecutionId,
   lastStepIndex,
-  priorModelReplies,
+  priorModelRequests,
   turnIds,
 } from "@/engine/providers/antigravity/turn.ts";
+import { INTERRUPT_MESSAGE } from "@/engine/queue/runtime/interruption-text.ts";
+import type { TranslatedEvent } from "@/kernel/std/stream/content-idle-timeout.ts";
 import { ProviderHttpError } from "@/kernel/std/types/error-meta.ts";
-import type { ProviderEvent } from "@/kernel/std/types/events.ts";
 import type { Message } from "@/kernel/std/types/message.ts";
 import type { RequestContext } from "@/kernel/std/types/request.ts";
 
@@ -27,7 +34,7 @@ export interface AntigravityBodyExtras {
   sessionContext?: string | undefined;
 }
 
-// Labels go out in key order, as the installed client sends them.
+// Labels go out in key order.
 function buildLabels(
   spec: AntigravityModelSpec,
   ids: AntigravityTurnIds,
@@ -42,7 +49,7 @@ function buildLabels(
     ...(lastExecution ? { last_execution_id: lastExecution } : {}),
     last_step_index: String(lastStepIndex(request)),
     model_enum: spec.modelEnum,
-    request_id: `${ids.trajectoryId}-${priorModelReplies(request)}`,
+    request_id: `${ids.trajectoryId}-${priorModelRequests(request)}`,
     root_cascade_id: ids.rootConversationId,
     trajectory_id: ids.trajectoryId,
     used_claude: usedClaude,
@@ -149,16 +156,13 @@ export function flattenChoiceCombinators(node: unknown): unknown {
   return obj;
 }
 
-// agy emits every function as its OWN `{ functionDeclarations: [ <1 fn> ] }` entry
-// (not one array of N), each decl keyed name -> description -> parameters. This is
-// the antigravity-specific tool shape — the shared Gemini builder packs all decls
-// into a single entry in name -> parameters -> description order, which the vanilla
-// Gemini path keeps. Verified against the agy 1.0.16 wire.
+// Every function goes out in one `functionDeclarations` entry, each declaration
+// keyed name -> description -> parameters.
 function buildAntigravityToolEntries(
   tools: unknown[],
   spec: AntigravityModelSpec,
 ): Array<Record<string, unknown>> {
-  const entries: Array<Record<string, unknown>> = [];
+  const declarations: Array<Record<string, unknown>> = [];
   for (const tool of tools) {
     const fields = readRawToolDecl(tool);
     if (!fields) continue;
@@ -168,10 +172,10 @@ function buildAntigravityToolEntries(
     if (spec.usedClaude) {
       parameters = flattenChoiceCombinators(parameters);
     }
-    decl.parameters = parameters;
-    entries.push({ functionDeclarations: [decl] });
+    decl.parameters = encodeToolSchema(parameters);
+    declarations.push(decl);
   }
-  return entries;
+  return declarations.length > 0 ? [{ functionDeclarations: declarations }] : [];
 }
 
 export function translateRequestAntigravity(
@@ -191,6 +195,8 @@ export function translateRequestAntigravity(
     framing: {
       replayThinking: true,
       wrapToolOutput: true,
+      joinUserText: true,
+      closesInput: (text) => text.trimEnd() === INTERRUPT_MESSAGE,
       alwaysSignFunctionCall: true,
       // Gemini replies and their tool results are model-authored steps; other
       // families send tool results back as the user.
@@ -202,9 +208,12 @@ export function translateRequestAntigravity(
   });
   const base = built.body;
 
-  const request: Record<string, unknown> = { contents: base.contents };
+  const request: Record<string, unknown> = { contents: sortToolPayloads(base.contents) };
   if (built.systemText.length > 0) {
-    request.systemInstruction = { role: "user", parts: [{ text: built.systemText }] };
+    request.systemInstruction = {
+      role: "user",
+      parts: [{ text: acceptedSystemText(built.systemText) }],
+    };
   }
   const toolEntries = buildAntigravityToolEntries(tools, spec);
   if (toolEntries.length > 0) request.tools = toolEntries;
@@ -215,25 +224,20 @@ export function translateRequestAntigravity(
     lastExecutionId(ctx.sessionId, ctx.agentOwnerId, request),
   );
   request.generationConfig = buildGenerationConfig(ctx, spec);
-  request.sessionId = CODE_ASSIST_SESSION_ID;
+  request.sessionId = codeAssistSessionId(ids);
   return request;
 }
 
 export function translateResponseAntigravity(
   raw: AsyncIterable<Uint8Array>,
-): AsyncIterable<ProviderEvent> {
+): AsyncIterable<TranslatedEvent> {
+  const account = checkAccountAccess();
+  function fail(status: number, body: string): never {
+    stopOnSuspension(account, status, body);
+    throw new ProviderHttpError({ provider: "antigravity", status, body });
+  }
   return translateGeminiResponse(raw, {
-    provider: "antigravity",
-    onRateLimit(body) {
-      throw new ProviderHttpError({
-        provider: "antigravity",
-        status: 429,
-        body,
-        retryAfterHeader: null,
-      });
-    },
-    onHttpError(code, body) {
-      throw new ProviderHttpError({ provider: "antigravity", status: code, body });
-    },
+    onRateLimit: (body) => fail(429, body),
+    onHttpError: fail,
   });
 }

@@ -9,5 +9,7 @@ const helpers = makeApiKeyAuth({
 });
 
 export const currentApiKey = helpers.currentApiKey;
+export const requestSigning = helpers.requestSigning;
+export const extraSignIns = helpers.extraSignIns;
 export const loginWithKey = helpers.loginWithKey;
 export const Auth = helpers.Auth;

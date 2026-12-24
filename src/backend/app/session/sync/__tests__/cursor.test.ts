@@ -1,10 +1,12 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { loadSyncedAnchor, migrateSyncCursor } from "@/backend/shared/session-crypto.ts";
+import { removeScratch } from "@/kernel/std/testing/remove-scratch.ts";
 import type { Session, SessionRecord } from "@/kernel/std/types/session.ts";
 import {
+  activeContextStartIndex,
   adoptSyncCursor,
   anchorUuid,
   commitSyncedThrough,
@@ -26,7 +28,7 @@ beforeEach(() => {
 afterEach(() => {
   if (savedRemoteHome === undefined) delete process.env.OTHERSIDE_REMOTE_HOME;
   else process.env.OTHERSIDE_REMOTE_HOME = savedRemoteHome;
-  rmSync(base, { recursive: true, force: true });
+  removeScratch(base);
 });
 
 /**
@@ -90,6 +92,34 @@ describe("resumeIndexFor", () => {
   it("never points past the records it was given", () => {
     const session = sessionOf("named", "named");
     expect(resumeIndexFor(session, at("u1", 40))).toBe(2);
+  });
+
+  it("starts after the latest successful compaction_mark and never walks behind it", () => {
+    const session = {
+      id: crypto.randomUUID(),
+      records: [
+        { type: "user_message", uuid: "u0", content: "old" },
+        { type: "injection_queued", source: "user", text: "old queued" },
+        { type: "compaction_mark", uuid: "c1", summary_ref: "sum-1" },
+        { type: "user_message", uuid: "u1", content: "mid" },
+        {
+          type: "compaction_mark",
+          uuid: "c2",
+          summary_ref: { filepath: "/placeholder/sum-2.txt" },
+        },
+        { type: "user_message", uuid: "u2", content: "current 1" },
+        { type: "compaction_mark", uuid: "c-side", summary_ref: "fork-sum", isSidechain: true },
+        { type: "compaction_mark", uuid: "c-failed", summary_ref: "" },
+        { type: "user_message", uuid: "u3", content: "current 2" },
+      ],
+    } as unknown as Session;
+
+    expect(activeContextStartIndex(session.records)).toBe(5);
+    expect(resumeIndexFor(session, EMPTY_SYNC_CURSOR)).toBe(5);
+    expect(resumeIndexFor(session, at("u0"))).toBe(5);
+    expect(resumeIndexFor(session, at("u1"))).toBe(5);
+    expect(resumeIndexFor(session, at("u2"))).toBe(6);
+    expect(resumeIndexFor(session, at("u3"))).toBe(9);
   });
 });
 

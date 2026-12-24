@@ -1,6 +1,32 @@
 import type { ProviderId } from "@/kernel/std/types/provider-ids.ts";
+import type { RequestContext } from "@/kernel/std/types/request.ts";
 
-export type WorkflowTaskStatus = "running" | "paused" | "completed" | "failed" | "killed";
+export interface WorkflowRecoverySession {
+  context: () => RequestContext;
+  resume: (runId: string) => Promise<string>;
+}
+let recoverySession: WorkflowRecoverySession | undefined;
+export function registerWorkflowRecoverySession(session: WorkflowRecoverySession): () => void {
+  recoverySession = session;
+  return () => {
+    if (recoverySession === session) recoverySession = undefined;
+  };
+}
+export function workflowRecoverySession(): WorkflowRecoverySession {
+  if (!recoverySession)
+    throw new Error("Workflow recovery is not attached to an interactive session.");
+  return recoverySession;
+}
+
+export const WORKFLOW_TASK_STATUSES = [
+  "running",
+  "paused",
+  "completed",
+  "failed",
+  "killed",
+  "interrupted",
+] as const;
+export type WorkflowTaskStatus = (typeof WORKFLOW_TASK_STATUSES)[number];
 
 export type WorkflowAgentControlReason = "user-skip" | "user-retry";
 export type WorkflowAgentAttemptReason = "throttled";

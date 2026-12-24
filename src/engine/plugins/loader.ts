@@ -1,4 +1,4 @@
-import { readdirSync } from "node:fs";
+import { existsSync, readdirSync } from "node:fs";
 import { basename, join, resolve } from "node:path";
 import { configRoot } from "@/kernel/std/fs/paths.ts";
 import { getTrackedCwd } from "@/kernel/std/state/cwd-state.ts";
@@ -422,6 +422,29 @@ export function loadPluginsFromDirectories(
         error instanceof Error ? error.message : String(error),
       ),
     );
+  }
+
+  const skillsRoot = join(configRoot(), "skills");
+  if (isDirectory(skillsRoot)) {
+    for (const name of readdirSync(skillsRoot)) {
+      const path = join(skillsRoot, name);
+      if (
+        name.startsWith(".") ||
+        name === "synced" ||
+        !isDirectory(path) ||
+        !existsSync(join(path, ".claude-plugin", "plugin.json"))
+      )
+        continue;
+      try {
+        const loaded = loadPluginFromDirectory(path, `${name}@skills-dir`, {
+          requireManifest: true,
+          reportErrors: true,
+        });
+        if (loaded) addCandidate(loaded, 0);
+      } catch (error) {
+        errors.push(errorFromLoadFailure(path, error));
+      }
+    }
   }
 
   for (const dir of dirs) {

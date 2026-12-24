@@ -41,6 +41,23 @@ describe("terminal sequence encoding", () => {
     );
   });
 
+  it("preserves complete styling sequences inside hyperlink labels", () => {
+    const label = `${ESC}[1mReport${ESC}[22m`;
+    expect(osc8UrlLink({ url: "https://example.test/report", label })).toBe(
+      `${ESC}]8;;https://example.test/report${ESC}\\${label}${ESC}]8;;${ESC}\\`,
+    );
+    expect(osc8FileLink({ path: "/workspace/report.txt", label })).toContain(label);
+  });
+
+  it("preserves nested styles and Unicode while dropping literal controls", () => {
+    const label = `${ESC}[1mRélatório ${ESC}[3mcompleto${ESC}[23m${ESC}[22m`;
+    const result = osc8UrlLink({ url: "https://example.test", label: `\u0007${label}\u0000` });
+    expect(result).toContain(label);
+    expect(result).not.toContain("\u0007");
+    expect(result).not.toContain("\u0000");
+    expect(stripAnsi(result)).toBe("Rélatório completo");
+  });
+
   it("converts file paths without changing link framing", () => {
     const path = "/workspace/project/report.txt";
     expect(osc8FileLink({ path, label: "report" })).toContain(pathToFileURL(path).href);

@@ -18,4 +18,10 @@ describe("string-view submission gate", () => {
     expect(shouldQueueSubmission("/model", true)).toBe(false);
     expect(shouldQueueSubmission("/goal status", true)).toBe(false);
   });
+
+  test("opens a folder in another application at once while running", () => {
+    expect(shouldQueueSubmission("/code", true)).toBe(false);
+    expect(shouldQueueSubmission("/open ./docs", true)).toBe(false);
+    expect(shouldQueueSubmission("/cd ./docs", true)).toBe(true);
+  });
 });

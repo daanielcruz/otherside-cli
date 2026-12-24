@@ -1,34 +1,95 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { loadConfigSync, type UserConfig } from "@/kernel/config/config.ts";
 import { resolveConfig } from "@/kernel/config/resolver.ts";
 import { projectSettingsPath } from "@/kernel/config/scope.ts";
+import { HOOK_EVENT_VALUES } from "@/kernel/hooks/events.ts";
+import { wireNameFor } from "@/kernel/hooks/payload.ts";
+import {
+  type IsolatedTestEnv,
+  isolateTestEnv,
+  restoreEnvVar,
+} from "@/kernel/std/testing/isolate-env.ts";
+import { removeScratch } from "@/kernel/std/testing/remove-scratch.ts";
 
 const TMP = mkdtempSync(join(tmpdir(), "hooks-scope-"));
 const USER_DIR = join(TMP, "user");
 const CWD = join(TMP, "cwd");
+let isolatedEnv: IsolatedTestEnv | undefined;
+let previousPolicyDir: string | undefined;
 
 function writeJson(path: string, value: unknown): void {
   writeFileSync(path, JSON.stringify(value));
 }
 
 beforeEach(() => {
-  rmSync(TMP, { recursive: true, force: true });
+  removeScratch(TMP);
   mkdirSync(USER_DIR, { recursive: true });
   mkdirSync(join(CWD, ".otherside"), { recursive: true });
   mkdirSync(join(TMP, "policy"), { recursive: true });
-  process.env.OTHERSIDE_CONFIG_DIR = USER_DIR;
+  previousPolicyDir = process.env.OTHERSIDE_POLICY_DIR;
+  isolatedEnv = isolateTestEnv({
+    root: TMP,
+    homeDir: join(TMP, "home"),
+    configDir: USER_DIR,
+    remoteHomeDir: USER_DIR,
+  });
   process.env.OTHERSIDE_POLICY_DIR = join(TMP, "policy");
 });
 
 afterEach(() => {
-  delete process.env.OTHERSIDE_CONFIG_DIR;
-  delete process.env.OTHERSIDE_POLICY_DIR;
-  rmSync(TMP, { recursive: true, force: true });
+  isolatedEnv?.restore();
+  isolatedEnv = undefined;
+  restoreEnvVar("OTHERSIDE_POLICY_DIR", previousPolicyDir);
+  removeScratch(TMP);
 });
 
 describe("project-scope hooks", () => {
+  test.each([
+    "user",
+    "project",
+    "local",
+    "session",
+    "policy",
+  ] as const)("%s accepts every wire event key and nested matcher group", (scope) => {
+    const hooks = Object.fromEntries(
+      HOOK_EVENT_VALUES.map((event) => [
+        wireNameFor(event),
+        [{ matcher: "fictional", hooks: [{ type: "command", command: "fictional-hook" }] }],
+      ]),
+    );
+    const data = { hooks };
+    if (scope === "user") writeJson(join(USER_DIR, "settings.json"), data);
+    if (scope === "project" || scope === "local") writeJson(projectSettingsPath(CWD, scope), data);
+    if (scope === "policy") writeJson(join(TMP, "policy", "managed-settings.json"), data);
+    const resolved = resolveConfig(
+      CWD,
+      scope === "session" ? (data as unknown as Partial<UserConfig>) : undefined,
+    );
+    for (const event of HOOK_EVENT_VALUES) {
+      expect(resolved.hooks?.[event]).toEqual([
+        { matcher: "fictional", command: "fictional-hook" },
+      ]);
+      if (scope === "user")
+        expect(loadConfigSync().hooks?.[event]).toEqual(resolved.hooks?.[event]);
+    }
+  });
+  test("wire and camelCase keys coexist without dropping definitions", () => {
+    writeJson(join(USER_DIR, "settings.json"), {
+      hooks: {
+        PreModelSwitch: [
+          { matcher: "fictional", hooks: [{ type: "command", command: "fictional-one" }] },
+        ],
+        preModelSwitch: [{ matcher: "fictional", command: "fictional-two" }],
+      },
+    });
+    expect(resolveConfig(CWD).hooks?.preModelSwitch).toEqual([
+      { matcher: "fictional", command: "fictional-one" },
+      { matcher: "fictional", command: "fictional-two" },
+    ]);
+  });
   test("project hooks append to the user hooks for the same event, user first", () => {
     writeJson(join(USER_DIR, "settings.json"), {
       hooks: { preToolUse: [{ matcher: "Bash", command: "user-hook" }] },

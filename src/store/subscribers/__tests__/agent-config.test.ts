@@ -1,7 +1,8 @@
 import { afterEach, beforeEach, describe, expect, mock, spyOn, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { saveSettingChange } from "@/engine/settings/index.ts";
 import { DEFAULT_CONFIG, type UserConfig, updateConfig } from "@/kernel/config/config.ts";
 import { consumeInternalWrite, forgetInternalWrites } from "@/kernel/config/internal-writes.ts";
 import * as resolver from "@/kernel/config/resolver.ts";
@@ -14,6 +15,7 @@ import {
   stopWatchingSettings,
   watchSettingsFiles,
 } from "@/kernel/config/settings-watch.ts";
+import { removeScratch } from "@/kernel/std/testing/remove-scratch.ts";
 import { startAgentConfigSubscriber } from "@/store/subscribers/agent-config.ts";
 
 let root: string;
@@ -43,7 +45,7 @@ afterEach(() => {
   else process.env.OTHERSIDE_CONFIG_DIR = priorConfigDir;
   if (priorPolicyDir === undefined) delete process.env.OTHERSIDE_POLICY_DIR;
   else process.env.OTHERSIDE_POLICY_DIR = priorPolicyDir;
-  rmSync(root, { recursive: true, force: true });
+  removeScratch(root);
 });
 
 function makeAgent() {
@@ -89,6 +91,36 @@ async function until(condition: () => boolean): Promise<void> {
     await Bun.sleep(10);
   }
 }
+
+describe("a setting saved from the session", () => {
+  test("reaches the session before its next turn, and alone", async () => {
+    const agent = makeAgent();
+    teardowns.push(startAgentConfigSubscriber(agent));
+    writeFileSync(userSettingsPath(), JSON.stringify({ language: "Spanish" }));
+    for (const [id, value] of [
+      ["enableWorkflows", true],
+      ["parallelTasks", true],
+      ["autoCompact", false],
+      ["workflowSizeGuideline", "small"],
+    ] as const) {
+      const saved = saveSettingChange({ id, scope: { kind: "user" }, patch: { [id]: value } });
+      expect(agent.deps.config[id]).toBe(value);
+      await saved;
+    }
+    expect(agent.deps.config.language).toBe("Portuguese");
+  });
+
+  test("reaches it from the folder's local file, watched or not", async () => {
+    const agent = makeAgent();
+    teardowns.push(startAgentConfigSubscriber(agent));
+    await saveSettingChange({
+      id: "outputStyle",
+      scope: { kind: "local", directory: projectDir },
+      patch: { outputStyle: "Explanatory" },
+    });
+    expect(agent.deps.config.outputStyle).toBe("Explanatory");
+  });
+});
 
 describe("agent language settings subscriber", () => {
   test("applies an internal save only after its accepted settings event", async () => {

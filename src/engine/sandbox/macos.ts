@@ -29,8 +29,12 @@ export interface SandboxProfileOptions {
   allowPty?: boolean;
   allowGitConfig?: boolean;
   enableWeakerNetworkIsolation?: boolean;
+  /** The session's project folder: relative patterns resolve from it and its protected files stay read-only. */
+  projectDir: string;
   logTag: string;
 }
+
+type RuleScope = Pick<SandboxProfileOptions, "logTag" | "projectDir">;
 
 export interface SandboxWrapParams extends Omit<SandboxProfileOptions, "logTag"> {
   command: string;
@@ -67,31 +71,31 @@ function toPosixPath(p: string): string {
   return p.replaceAll("\\", "/");
 }
 
-export function macGetMandatoryDenyPatterns(allowGitConfig = false): string[] {
-  const cwd = process.cwd();
+export function macGetMandatoryDenyPatterns(projectDir: string, allowGitConfig = false): string[] {
   const denyPaths: string[] = [];
   for (const fileName of DANGEROUS_FILES) {
-    denyPaths.push(toPosixPath(resolve(cwd, fileName)));
+    denyPaths.push(toPosixPath(resolve(projectDir, fileName)));
     denyPaths.push(`**/${fileName}`);
   }
   for (const dirName of listProtectedDirectories()) {
-    denyPaths.push(toPosixPath(resolve(cwd, dirName)));
+    denyPaths.push(toPosixPath(resolve(projectDir, dirName)));
     denyPaths.push(`**/${dirName}/**`);
   }
-  denyPaths.push(toPosixPath(resolve(cwd, ".git/hooks")));
+  denyPaths.push(toPosixPath(resolve(projectDir, ".git/hooks")));
   denyPaths.push("**/.git/hooks/**");
   if (!allowGitConfig) {
-    denyPaths.push(toPosixPath(resolve(cwd, ".git/config")));
+    denyPaths.push(toPosixPath(resolve(projectDir, ".git/config")));
     denyPaths.push("**/.git/config");
   }
   return [...new Set(denyPaths)];
 }
 
-function generateMoveBlockingRules(pathPatterns: string[], logTag: string): string[] {
+function generateMoveBlockingRules(pathPatterns: string[], scope: RuleScope): string[] {
+  const { logTag, projectDir } = scope;
   const rules: string[] = [];
   const ops = ["file-write-unlink", "file-write-create"];
   for (const pathPattern of pathPatterns) {
-    const normalizedPath = toPosixPath(normalizePathForSandbox(pathPattern));
+    const normalizedPath = toPosixPath(normalizePathForSandbox(pathPattern, projectDir));
     if (containsGlobChars(normalizedPath)) {
       const regexPattern = globToRegex(normalizedPath);
       for (const op of ops) {
@@ -147,15 +151,16 @@ function generateMoveBlockingRules(pathPatterns: string[], logTag: string): stri
 
 function generateReadRules(
   config: ReadConfig | undefined,
-  logTag: string,
+  scope: RuleScope,
   writeAllowPaths: string[] | undefined,
 ): string[] {
   if (!config) return ["(allow file-read*)"];
+  const { logTag, projectDir } = scope;
   const rules: string[] = [];
   let deniesRoot = false;
   rules.push("(allow file-read*)");
   for (const pathPattern of config.denyOnly) {
-    const normalizedPath = toPosixPath(normalizePathForSandbox(pathPattern));
+    const normalizedPath = toPosixPath(normalizePathForSandbox(pathPattern, projectDir));
     if (normalizedPath === "/") deniesRoot = true;
     if (containsGlobChars(normalizedPath)) {
       const regexPattern = globToRegex(normalizedPath);
@@ -176,7 +181,7 @@ function generateReadRules(
     rules.push(`(allow file-read* (literal "/"))`);
   }
   for (const pathPattern of config.allowWithinDeny ?? []) {
-    const normalizedPath = toPosixPath(normalizePathForSandbox(pathPattern));
+    const normalizedPath = toPosixPath(normalizePathForSandbox(pathPattern, projectDir));
     if (containsGlobChars(normalizedPath)) {
       const regexPattern = globToRegex(normalizedPath);
       rules.push(
@@ -195,10 +200,10 @@ function generateReadRules(
   if (config.denyOnly.length > 0) {
     rules.push("(allow file-read-metadata", "  (vnode-type DIRECTORY))");
   }
-  rules.push(...generateMoveBlockingRules(config.denyOnly, logTag));
+  rules.push(...generateMoveBlockingRules(config.denyOnly, scope));
   if (writeAllowPaths && writeAllowPaths.length > 0) {
     for (const pathPattern of writeAllowPaths) {
-      const normalizedPath = toPosixPath(normalizePathForSandbox(pathPattern));
+      const normalizedPath = toPosixPath(normalizePathForSandbox(pathPattern, projectDir));
       for (const op of ["file-write-unlink", "file-write-create"]) {
         if (containsGlobChars(normalizedPath)) {
           const regexPattern = globToRegex(normalizedPath);
@@ -222,13 +227,16 @@ function generateReadRules(
 
 function generateWriteRules(
   config: WriteConfig | undefined,
-  logTag: string,
+  scope: RuleScope,
   allowGitConfig: boolean,
 ): string[] {
   if (!config) return ["(allow file-write*)"];
+  // With nothing writable, the default deny already covers every path a deny rule would name.
+  if (config.allowOnly.length === 0) return [];
+  const { logTag, projectDir } = scope;
   const rules: string[] = [];
   for (const pathPattern of config.allowOnly) {
-    const normalizedPath = toPosixPath(normalizePathForSandbox(pathPattern));
+    const normalizedPath = toPosixPath(normalizePathForSandbox(pathPattern, projectDir));
     if (containsGlobChars(normalizedPath)) {
       const regexPattern = globToRegex(normalizedPath);
       rules.push(
@@ -246,10 +254,10 @@ function generateWriteRules(
   }
   const denyPaths = [
     ...(config.denyWithinAllow ?? []),
-    ...macGetMandatoryDenyPatterns(allowGitConfig),
+    ...macGetMandatoryDenyPatterns(projectDir, allowGitConfig),
   ];
   for (const pathPattern of denyPaths) {
-    const normalizedPath = toPosixPath(normalizePathForSandbox(pathPattern));
+    const normalizedPath = toPosixPath(normalizePathForSandbox(pathPattern, projectDir));
     if (containsGlobChars(normalizedPath)) {
       const regexPattern = globToRegex(normalizedPath);
       rules.push(
@@ -265,7 +273,7 @@ function generateWriteRules(
       );
     }
   }
-  rules.push(...generateMoveBlockingRules(denyPaths, logTag));
+  rules.push(...generateMoveBlockingRules(denyPaths, scope));
   return rules;
 }
 
@@ -291,7 +299,7 @@ function networkRulesFor(opts: SandboxProfileOptions): string[] {
   } else if (opts.allowUnixSockets && opts.allowUnixSockets.length > 0) {
     rules.push("(allow system-socket (socket-domain AF_UNIX))");
     for (const socketPath of opts.allowUnixSockets) {
-      const normalizedPath = normalizePathForSandbox(socketPath);
+      const normalizedPath = normalizePathForSandbox(socketPath, opts.projectDir);
       rules.push(
         `(allow network-bind (local unix-socket (subpath ${escapePath(normalizedPath)})))`,
         `(allow network-outbound (remote unix-socket (subpath ${escapePath(normalizedPath)})))`,
@@ -437,9 +445,9 @@ export function generateSandboxProfile(opts: SandboxProfileOptions): string {
   );
   profile.push(...networkRulesFor(opts), "");
   profile.push("; File read");
-  profile.push(...generateReadRules(readConfig, logTag, writeConfig?.allowOnly));
+  profile.push(...generateReadRules(readConfig, opts, writeConfig?.allowOnly));
   profile.push("", "; File write");
-  profile.push(...generateWriteRules(writeConfig, logTag, allowGitConfig));
+  profile.push(...generateWriteRules(writeConfig, opts, allowGitConfig));
   if (allowPty) {
     profile.push(
       "",
@@ -455,7 +463,7 @@ export function generateSandboxProfile(opts: SandboxProfileOptions): string {
 }
 
 function shellQuote(s: string): string {
-  const sanitized = s.replace(/[\x00-\x1F\x7F]/g, "");
+  const sanitized = s.replace(/[\x00-\x09\x0B-\x1F\x7F]/g, "");
   return `'${sanitized.replace(/'/g, "'\\''")}'`;
 }
 

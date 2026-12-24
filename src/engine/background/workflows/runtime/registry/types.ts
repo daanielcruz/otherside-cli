@@ -15,4 +15,9 @@ export interface WorkflowDefinition {
   plugin?: LoadedPlugin;
   pluginManifest?: PluginManifest;
   hidden?: boolean;
+  /**
+   * Built-in only: its agents run with Multi-provider on, whatever the session's
+   * setting. A workflow whose seats the user assigned by hand routes by concrete pins.
+   */
+  multiProvider?: boolean;
 }

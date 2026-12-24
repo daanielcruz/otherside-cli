@@ -4,7 +4,6 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
-  rmSync,
   symlinkSync,
   writeFileSync,
 } from "node:fs";
@@ -21,6 +20,7 @@ import {
 } from "@/engine/session/relocate-cwd.ts";
 import { canonicalizeCwd } from "@/kernel/std/fs/paths.ts";
 import { getTrackedCwd, setTrackedCwd } from "@/kernel/std/state/cwd-state.ts";
+import { removeScratch } from "@/kernel/std/testing/remove-scratch.ts";
 
 describe("session cwd relocation", () => {
   let root: string;
@@ -29,8 +29,10 @@ describe("session cwd relocation", () => {
   let priorConfigDir: string | undefined;
   let priorDisableMemory: string | undefined;
   let priorTrackedCwd: string;
+  let priorProcessCwd: string;
 
   beforeEach(() => {
+    priorProcessCwd = process.cwd();
     root = canonicalizeCwd(mkdtempSync(join(tmpdir(), "otherside-relocate-")));
     source = join(root, "source");
     destination = join(root, "destination");
@@ -46,13 +48,15 @@ describe("session cwd relocation", () => {
   });
 
   afterEach(() => {
+    // A move changes the process directory, which this suite then deletes.
+    process.chdir(priorProcessCwd);
     setTrackedCwd(priorTrackedCwd);
     if (priorConfigDir === undefined) delete process.env.OTHERSIDE_CONFIG_DIR;
     else process.env.OTHERSIDE_CONFIG_DIR = priorConfigDir;
     if (priorDisableMemory === undefined) delete process.env.OTHERSIDE_DISABLE_PROJECT_MEMORY;
     else process.env.OTHERSIDE_DISABLE_PROJECT_MEMORY = priorDisableMemory;
     resetSandboxState();
-    rmSync(root, { recursive: true, force: true });
+    removeScratch(root);
   });
 
   it("moves transcript storage and its session directory", async () => {

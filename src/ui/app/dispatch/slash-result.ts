@@ -1,5 +1,6 @@
 import { CATALOG, type PendingChange, type SlashResult } from "@/commands/index.ts";
 import type { Agent } from "@/engine/queue/index.ts";
+import { queueMetaMessages } from "@/engine/queue/meta-messages.ts";
 import { persistLocalCommand, type Session } from "@/engine/session/index.ts";
 import type { MacrotaskBatch } from "@/kernel/std/perf/macrotask-batch.ts";
 import type { Broker } from "@/store/app-store/broker.ts";
@@ -19,7 +20,7 @@ export interface ApplySlashResultDeps {
    */
   runSkill: (name: string, args: string, raw: string) => Promise<void>;
   runningRef: { current: boolean };
-  applyPendingChange: (change: PendingChange) => void;
+  applyPendingChange: (change: PendingChange) => void | Promise<string | undefined>;
   nextTranscriptId: (prefix: string) => string;
   setTranscript: (value: TranscriptWrite) => void;
   agent: Agent;
@@ -27,15 +28,21 @@ export interface ApplySlashResultDeps {
   transcriptBatch: MacrotaskBatch;
   session: Session;
   broker: Broker;
+  /** Runs `work` now when no turn is live, otherwise once the live turn settles. */
+  afterTurn: (work: () => Promise<void>) => Promise<void>;
   setPluginStatusNotice?: (notice: string | null) => void;
 }
 
 // A local command is recorded when it RAN and printed stdout-like feedback.
 // skill/workflow become real turns (recorded as turns), unknown is an error
 // surface, auth/external hand off to another surface, and /clear resets the
-// session the records would land in.
-const RECORDED_COMMAND_KINDS = ["instant", "toggle", "anchor", "panel"] as const;
+// session the records would land in. A refused command is recorded so the
+// device that sent it reads why it did not run.
+const RECORDED_COMMAND_KINDS = ["instant", "toggle", "anchor", "panel", "refused"] as const;
 const RECORDED_COMMAND_KIND_SET: ReadonlySet<string> = new Set(RECORDED_COMMAND_KINDS);
+
+/** Commands whose result reads under the line that was typed, the line shown as written. */
+const TYPED_LINE_ANCHORED: ReadonlySet<string> = new Set(["fork", "cd", "open", "code"]);
 
 export function shouldRecordLocalCommand(result: SlashResult): boolean {
   return (
@@ -66,26 +73,32 @@ export function createApplySlashResult(deps: ApplySlashResultDeps) {
     transcriptBatch,
     session,
     broker,
+    afterTurn,
     setPluginStatusNotice,
   } = deps;
 
   return async (result: SlashResult, text: string): Promise<void> => {
     const persistIfNeeded = async () => {
-      if (shouldRecordLocalCommand(result) && result.command && result.feedback) {
-        const brokerState = broker.read();
-        const commandName = result.command.name;
-        const args = commandArgsFromText(commandName, text);
-
+      if (!shouldRecordLocalCommand(result) || !result.command || !result.feedback) return;
+      const brokerState = broker.read();
+      const commandName = result.command.name;
+      const stdout = result.feedback;
+      const args = commandArgsFromText(commandName, text);
+      const sessionId = session.id;
+      await afterTurn(async () => {
+        // A conversation cleared or swapped while the turn ran is not where this command happened.
+        if (session.id !== sessionId) return;
         await persistLocalCommand({
           session,
           commandName,
           args,
-          stdout: result.feedback,
+          stdout,
+          ...(result.metaMessages ? { metaMessages: result.metaMessages } : {}),
           provider: brokerState.provider,
           model: brokerState.model,
           permissionMode: brokerState.permissionMode,
         });
-      }
+      });
     };
 
     // A command that stands in for a prompt never becomes a turn here: its
@@ -94,18 +107,30 @@ export function createApplySlashResult(deps: ApplySlashResultDeps) {
     // turn and silently discard the `context: fork` declaration.
     if ((result.kind === "skill" || result.kind === "workflow") && result.command) {
       const commandName = result.command.name;
-      await runSkill(commandName, commandArgsFromText(commandName, text), text.trim());
+      const args = result.skillArgs ?? commandArgsFromText(commandName, text);
+      await runSkill(commandName, args, text.trim());
       return;
     }
     if (result.pendingChange) {
-      const change = result.pendingChange;
       const isRunning = runningRef.current;
       // Everything applies immediately, never queued. effort/model/fast/ultracode
       // land on the running turn's next request (every request re-reads broker
-      // state); a goal's meta message is pushed onto the injection queue, drained
-      // at the next mid-turn boundary (or the next turn start when idle).
-      applyPendingChange(change);
-      await persistIfNeeded();
+      // state). A command's meta messages follow its record when idle; a running
+      // turn reads them at its next request instead, and the command stays a notice.
+      const pending = applyPendingChange(result.pendingChange);
+      const refusal = pending ? await pending : undefined;
+      if (refusal) {
+        setTranscript((entries) => [
+          ...entries,
+          { id: nextTranscriptId("slash_err"), kind: "slash_error", text: refusal },
+        ]);
+        return;
+      }
+      if (isRunning && result.command && result.metaMessages) {
+        queueMetaMessages(session.id, result.command.name, result.metaMessages);
+      } else {
+        await persistIfNeeded();
+      }
       const id = nextTranscriptId("slash_bullet");
       setTranscript((t) => [
         ...t,
@@ -116,7 +141,8 @@ export function createApplySlashResult(deps: ApplySlashResultDeps) {
           muted: true,
         },
       ]);
-      if (!isRunning && change.kind === "set_goal" && change.metaMessage) {
+      // The command's messages are already in the conversation, so the turn sends nothing new.
+      if (!isRunning && result.shouldQuery) {
         void runSubmittedTurnRef.current("", { suppressUserTranscript: true });
       }
       return;
@@ -130,9 +156,16 @@ export function createApplySlashResult(deps: ApplySlashResultDeps) {
         { id: userId, kind: "user", text: "/context", contextUsage: usage },
       ]);
     } else if (result.feedback) {
-      if (result.kind === "unknown") {
+      if (result.failed) {
+        const id = nextTranscriptId("slash_err");
+        setTranscript((t) => [...t, { id, kind: "api_error", text: result.feedback ?? "" }]);
+      } else if (result.kind === "unknown") {
         const id = nextTranscriptId("slash_err");
         setTranscript((t) => [...t, { id, kind: "slash_error", text: result.feedback ?? "" }]);
+      } else if (result.kind === "refused") {
+        // Before the per-command rows: those report what a command did, and this one did nothing.
+        const id = nextTranscriptId("sys");
+        setTranscript((t) => [...t, { id, kind: "system", text: result.feedback ?? "" }]);
       } else if (result.command?.name === "clear") {
         const userId = nextTranscriptId("user");
         setTranscript([
@@ -171,7 +204,7 @@ export function createApplySlashResult(deps: ApplySlashResultDeps) {
           { id: userId, kind: "user", text: "/reload" },
           { id: outId, kind: "command_output", text: result.feedback ?? "" },
         ]);
-      } else if (result.command?.name === "fork") {
+      } else if (result.command && TYPED_LINE_ANCHORED.has(result.command.name)) {
         const userId = nextTranscriptId("user");
         const outputId = nextTranscriptId("cmd_out");
         setTranscript((t) => [

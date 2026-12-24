@@ -36,10 +36,10 @@ type BackgroundDeadlineText = keyof typeof tool.backgroundDeadline;
 
 export interface BashDescriptionInput extends BashTimeoutLimits {
   lean?: boolean;
-  /** Lean only: steer the model toward the dedicated file tools instead of shell reads. */
-  dedicatedToolSteer?: boolean;
   sandbox: SandboxPromptInfo;
   includeGit: boolean;
+  backgroundEnabled: boolean;
+  alwaysBackground?: boolean;
 }
 
 // Fills the timeout numbers into the Bash description and input schema. The
@@ -132,12 +132,48 @@ function composeBashPrompt(
 }
 
 export function buildBashDescription(input: BashDescriptionInput): string {
-  if (!input.lean) {
-    return composeBashPrompt(tool.description.full, tool.description.git, input, "full");
-  }
+  return input.lean ? buildLeanDescription(input) : buildFullDescription(input);
+}
+
+function buildFullDescription(input: BashDescriptionInput): string {
+  const steer = applyTokens(tool.description.fullDedicatedToolSteer, {
+    "{{COMMUNICATION_NOTE}}": tool.description.fullCommunicationNote,
+  });
+  const conditionWait = input.backgroundEnabled ? "monitor" : "checkCommand";
+  const executionModel = input.alwaysBackground
+    ? tool.description.fullAlwaysBackgroundExecution
+    : applyTokens(tool.description.fullForegroundExecution, {
+        "{{BACKGROUND_SEQUENCE}}": input.backgroundEnabled
+          ? tool.description.fullBackgroundSequence
+          : "",
+      });
+  const sleepGuidance = input.alwaysBackground
+    ? tool.description.fullAlwaysBackgroundSleep
+    : applyTokens(tool.description.fullForegroundSleep, {
+        "{{MONITOR_STREAM}}": input.backgroundEnabled ? tool.description.fullMonitorStream : "",
+        "{{CONDITION_WAIT}}": tool.description.fullConditionWait[conditionWait],
+      });
+  const full = applyTokens(tool.description.full, {
+    "{{DEDICATED_TOOL_STEER}}": steer,
+    "{{FULL_EXECUTION_MODEL}}": executionModel,
+    "{{FULL_SLEEP_GUIDANCE}}": sleepGuidance,
+  });
+  return composeBashPrompt(full, tool.description.git, input, "full");
+}
+
+// A background shell under a time limit reports that limit instead of the completion notice.
+function buildLeanDescription(input: BashDescriptionInput): string {
+  const executionModel = input.alwaysBackground
+    ? tool.description.leanAlwaysBackgroundExecution
+    : applyTokens(tool.description.leanForegroundExecution, {
+        "{{BACKGROUND_NOTICE}}": input.backgroundDeadline
+          ? ""
+          : tool.description.leanBackgroundNotice,
+        "{{MONITOR_STEER}}": input.backgroundEnabled ? tool.description.leanMonitorSteer : "",
+      });
   const lean = applyTokens(tool.description.lean, {
-    "{{DEDICATED_TOOL_STEER}}":
-      (input.dedicatedToolSteer ?? true) ? tool.description.leanDedicatedToolSteer : "",
+    "{{DEDICATED_TOOL_STEER}}": tool.description.leanDedicatedToolSteer,
+    "{{EXECUTION_MODEL}}": executionModel,
   });
   return composeBashPrompt(lean, tool.description.gitLean, input, "lean");
 }

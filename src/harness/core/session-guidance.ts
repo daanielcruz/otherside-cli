@@ -35,14 +35,8 @@ export const sessionGuidanceLayer: CategorizedLayer = {
   },
 };
 
-const DEFAULT_ORCHESTRATION_GUIDANCE =
-  "Multi-provider orchestration is active in Default mode. Choose concrete provider/model pairs from # Available models for delegated Agent and Workflow calls; omit overrides to inherit the current route. Explicit pins are literal: if unavailable, report the failure instead of substituting another route.";
-
-const FEUDALISM_SESSION_BULLETS: readonly string[] = [
-  "Multi-provider orchestration is active in feudalism mode. Match the tier to the task shape: `emperor` for strategy, synthesis, hard calls, final judgment, and auditing what delegates bring back; `shogun` for complex execution with judgment (tactical planning, multi-step implementation, review passes); `daimyo` for implementation, exploration/collection, and tool-driven iteration (debugging, browsers, emulators, tmux captures); `samurai` ONLY on explicit choice for massive, purely mechanical fan-out.",
-  "Do not default to the strongest model for every delegated task. Fast daimyo models often beat emperor models on search, UI loops, flaky tests, and broad file sweeps because they can iterate faster.",
-  "The HOW is yours, the labor is theirs: make every decision (design, semantics, model-facing text) BEFORE dispatching a daimyo/samurai, and write the how-to into its prompt (steps, exact files, commands, checks, output shape) — a brief containing a decision verb is not ready. Delegated findings return as evidence (file:line + snippet), never verdicts — audit the load-bearing ones yourself before building on them.",
-];
+const MULTI_PROVIDER_GUIDANCE =
+  "Multi-provider orchestration is active in Default mode. Choose concrete provider/model pairs from # Available models for delegated Agent and Workflow calls; omit overrides to inherit the current route. A spawned agent can later move to another pair, keeping its conversation, through SendMessage `routing`. Explicit pins are literal: if unavailable, report the failure instead of substituting another route.";
 
 export const multiproviderGuidanceLayer: CategorizedLayer = {
   name: "multiprovider-guidance",
@@ -50,13 +44,7 @@ export const multiproviderGuidanceLayer: CategorizedLayer = {
   cache: "1h",
   phase: "dynamic",
   render(ctx: LayerContext) {
-    if (ctx.orchestrationMode === "default") {
-      return ["# Multi-provider orchestration", ` - ${DEFAULT_ORCHESTRATION_GUIDANCE}`].join("\n");
-    }
-    if (ctx.orchestrationMode !== "feudalism") return null;
-    return [
-      "# Multi-provider orchestration",
-      ...FEUDALISM_SESSION_BULLETS.map((b) => ` - ${b}`),
-    ].join("\n");
+    if (ctx.multiProvider !== true) return null;
+    return ["# Multi-provider orchestration", ` - ${MULTI_PROVIDER_GUIDANCE}`].join("\n");
   },
 };

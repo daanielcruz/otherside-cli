@@ -13,28 +13,37 @@ export function rightLaneBudget(width: number): number {
   return Math.max(0, Math.min(Math.floor(columns * RIGHT_LANE_SHARE), columns - 4));
 }
 
+function rowPadding(width: number): { pad: number; inner: number } {
+  const columns = Number.isFinite(width) ? Math.max(1, Math.floor(width)) : 1;
+  const pad = Math.min(HORIZONTAL_PADDING, columns);
+  return { pad, inner: Math.max(0, columns - pad * 2) };
+}
+
+/** Whether `right` keeps its place on a row of `inner` columns; it must fit with a gap. */
+function rightFits(right: string | undefined, inner: number): right is string {
+  if (right === undefined) return false;
+  const rightWidth = stringWidth(right);
+  return rightWidth > 0 && rightWidth + MIN_GAP <= inner;
+}
+
+/** Columns the left content gets on a row of `width` that also carries `right`. */
+function leftLaneBudget(width: number, right?: string): number {
+  const { inner } = rowPadding(width);
+  return rightFits(right, inner) ? inner - stringWidth(right) - MIN_GAP : inner;
+}
+
 /**
  * Assemble one status row: left content, filler spaces, optional right-aligned
  * segment. When the row is too narrow, the right segment is dropped entirely
  * rather than overflowing; the left side then uses the full inner width.
  */
 export function formatStatusRow(left: string, width: number, right?: string): string {
-  const columns = Number.isFinite(width) ? Math.max(1, Math.floor(width)) : 1;
-  const pad = Math.min(HORIZONTAL_PADDING, columns);
-  const inner = Math.max(0, columns - pad * 2);
+  const { pad, inner } = rowPadding(width);
   const leftPadding = " ".repeat(pad);
-
-  if (right === undefined || right.length === 0 || inner === 0) {
-    return leftPadding + truncateAnsiString(left, 0, inner);
-  }
+  const leftBudget = leftLaneBudget(width, right);
+  if (!rightFits(right, inner)) return leftPadding + truncateAnsiString(left, 0, leftBudget);
 
   const rightWidth = stringWidth(right);
-  // Right segment must fit with a gap; otherwise drop it.
-  if (rightWidth === 0 || rightWidth + MIN_GAP > inner) {
-    return leftPadding + truncateAnsiString(left, 0, inner);
-  }
-
-  const leftBudget = Math.max(0, inner - rightWidth - MIN_GAP);
   const leftClipped = truncateAnsiString(left, 0, leftBudget);
   const leftWidth = stringWidth(leftClipped);
   const filler = Math.max(MIN_GAP, inner - leftWidth - rightWidth);

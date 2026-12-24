@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import "@/engine/providers/bootstrap.ts";
 import { registerRuntimeModel, resetRuntimeModelsForTests } from "@/engine/model/catalog.ts";
 import { maybeMicroCompact } from "@/engine/queue/runtime/compact/micro.ts";
 import type { CompactOrchestrationDeps } from "@/engine/queue/runtime/compact/support.ts";
@@ -144,7 +145,7 @@ describe("microcompact and session heap pruning", () => {
         effort: null,
         fastMode: false,
         permissionMode: "default",
-        orchestrationMode: "disabled" as const,
+        multiProvider: false,
       }),
       dispatch: () => {},
     };
@@ -157,6 +158,7 @@ describe("microcompact and session heap pruning", () => {
       drain: () => [],
       peek: () => [],
       push: () => {},
+      clear: () => {},
     };
     const requestContext: RequestContext = {
       provider: "anthropic",

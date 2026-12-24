@@ -38,7 +38,7 @@ describe("an image a prompt returned", () => {
   test("reaches the turn as an image, not as the words standing in for it", () => {
     const store = createPasteStore("session-under-test");
 
-    const { blocks } = expandToContentBlocks(heldInto(store), store);
+    const { blocks } = expandToContentBlocks(heldInto(store), store, "session-under-test");
 
     const images = blocks.filter((block) => block.type === "image");
     expect(images).toHaveLength(1);
@@ -51,7 +51,7 @@ describe("an image a prompt returned", () => {
   test("keeps the words that came with it", () => {
     const store = createPasteStore("session-under-test");
 
-    const { blocks } = expandToContentBlocks(heldInto(store), store);
+    const { blocks } = expandToContentBlocks(heldInto(store), store, "session-under-test");
 
     const said = blocks
       .filter((block) => block.type === "text")

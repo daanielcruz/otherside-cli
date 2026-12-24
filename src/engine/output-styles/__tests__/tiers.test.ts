@@ -1,9 +1,10 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { listOutputStyles, resolveOutputStyle } from "@/engine/output-styles/loader.ts";
 import { clear as clearPlugins, register } from "@/engine/plugins/registry.ts";
+import { removeScratch } from "@/kernel/std/testing/remove-scratch.ts";
 
 // Owned by this file: the suite shares one process, so the registry and the two
 // path env vars another file set are that file's to restore.
@@ -42,7 +43,7 @@ afterEach(() => {
   else process.env.OTHERSIDE_CONFIG_DIR = priorConfigDir;
   if (priorPolicyDir === undefined) delete process.env.OTHERSIDE_POLICY_DIR;
   else process.env.OTHERSIDE_POLICY_DIR = priorPolicyDir;
-  rmSync(base, { recursive: true, force: true });
+  removeScratch(base);
 });
 
 describe("a style a plugin ships", () => {

@@ -1,18 +1,10 @@
 import {
-  addUsage,
-  appendAction,
-  appendAssistantText,
   type BackgroundTask,
-  completeAction,
-  discardAssistantText,
-  failAction,
   get as getBackgroundTask,
-  setRoute,
-  setUsageSnapshot,
   type TaskRunRef,
 } from "@/engine/background/tasks/background.ts";
-import { previewArgs } from "@/engine/queue/runtime/args-preview.ts";
-import type { ForkEvent } from "@/kernel/std/types/events.ts";
+import { routeForkEventToTask } from "@/engine/background/tasks/progress.ts";
+import type { ForkEvent, ForkEventSink } from "@/kernel/std/types/events.ts";
 
 export function activeTaskForRun(run: TaskRunRef): BackgroundTask | undefined {
   const current = getBackgroundTask(run.taskId);
@@ -26,26 +18,17 @@ export function activeTaskForRun(run: TaskRunRef): BackgroundTask | undefined {
   return current;
 }
 
-export function routeResumedEvent(run: TaskRunRef, event: ForkEvent): void {
-  if (activeTaskForRun(run) === undefined) return;
-  const taskId = run.taskId;
-  if (event.kind === "fork_tool_dispatch_start") {
-    appendAction(taskId, {
-      id: event.toolCallId,
-      toolName: event.toolName,
-      argsLabel: previewArgs(event.input),
-      running: true,
-      ts: Date.now(),
-    });
-  } else if (event.kind === "fork_tool_dispatch_complete") {
-    event.isError ? failAction(taskId, event.toolCallId) : completeAction(taskId, event.toolCallId);
-  } else if (event.kind === "fork_start") {
-    setRoute(taskId, { provider: event.provider, model: event.model }, event.effort);
-  } else if (event.kind === "fork_usage") {
-    event.isSnapshot ? setUsageSnapshot(taskId, event) : addUsage(taskId, event);
-  } else if (event.kind === "fork_text_delta") {
-    appendAssistantText(taskId, event.text);
-  } else if (event.kind === "fork_stream_reset") {
-    discardAssistantText(taskId, event.discardedChars);
+export function routeResumedEvent(run: TaskRunRef, event: ForkEvent, sink?: ForkEventSink): void {
+  const current = activeTaskForRun(run);
+  if (!current) return;
+  sink?.(event);
+  if (!("forkId" in event)) return;
+  // Nested Agent calls use their own task id as fork id, including under a resumed parent.
+  if (event.forkId !== (current.forkId ?? run.taskId)) {
+    const child = getBackgroundTask(event.forkId);
+    if (child && child.parentToolCallId === event.parentToolCallId)
+      routeForkEventToTask(child.id, event);
+    return;
   }
+  routeForkEventToTask(run.taskId, event);
 }

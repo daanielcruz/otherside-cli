@@ -1,8 +1,15 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { clear as clearInboxes, enqueue, resolveAgentId } from "@/engine/agents/inbox.ts";
+import {
+  clear as clearInboxes,
+  dequeue,
+  enqueue,
+  registerAgent,
+  registerMainAgent,
+  resolveAgentId,
+} from "@/engine/agents/inbox.ts";
 import {
   cancelTaskTree,
   clear as clearBackgroundTasks,
@@ -18,15 +25,18 @@ import {
 import * as bgControllers from "@/engine/background/tasks/background-controllers.ts";
 import type { Provider } from "@/engine/contract/types.ts";
 import * as providers from "@/engine/providers/registry.ts";
+import { emitQueue } from "@/engine/queue/emit.ts";
 import { loadSubagentTranscript } from "@/engine/session/transcript/subagent-transcript.ts";
 import { sessionRecordsToMessages } from "@/engine/session/transcript/to-messages.ts";
 import { readSetContains, readSetInsert } from "@/engine/tools/builtins/read/state.ts";
 import { SendMessage } from "@/engine/tools/builtins/sendmessage.ts";
 import { sanitizeMessages } from "@/engine/translator/sanitize.ts";
 import { addSessionHook, listSessionHooks } from "@/kernel/hooks/session-registry.ts";
+import { removeScratch } from "@/kernel/std/testing/remove-scratch.ts";
 import type { ProviderEvent } from "@/kernel/std/types/events.ts";
 import type { Message } from "@/kernel/std/types/message.ts";
 import type { RequestContext } from "@/kernel/std/types/request.ts";
+import { readDurableForkSpec, writeDurableForkSpec } from "../fork/durable-spec.ts";
 import { runForkLoopExternal } from "../fork/loop.ts";
 import { clearAgentSteers, pendingAgentSteerCount, queueAgentSteer } from "../fork/steering.ts";
 import {
@@ -178,9 +188,89 @@ afterEach(() => {
   resetEmitThrottleForTests();
   bgControllers._resetForTests();
   clearForkLifecyclesForTests();
+  emitQueue._resetForTests();
 });
 
 describe("subagent messaging lifecycle", () => {
+  test.each([
+    "live",
+    "durable",
+    "legacy",
+  ] as const)("keeps parent routing after a %s resume", async (resumeKind) => {
+    const cwd = mkdtempSync(join(tmpdir(), "agent-parent-resume-"));
+    const sessionId = `parent-resume-${resumeKind}`;
+    const providerId = `parent-resume-${resumeKind}` as RequestContext["provider"];
+    const captures: RequestCapture[] = [];
+    registerCapturingProvider({ providerId, captures });
+    registerMainAgent(sessionId);
+    registerAgent("coordinator");
+    const task = startTask({
+      parentToolCallId: "parent-resume-call",
+      agentName: "worker",
+      cwd,
+      sessionId,
+      isBackgrounded: true,
+    });
+    const ctx: RequestContext = {
+      ...minimalCtx(providerId, sessionId),
+      cwd,
+      bgTaskId: task.id,
+      agentId: "coordinator",
+      agentOwnerId: "coordinator",
+      parentAgentOwnerId: "grandparent",
+    };
+    try {
+      const result = await runForkLoopExternal({
+        ctx,
+        name: "worker",
+        body: "Complete the directive.",
+        allowSet: null,
+        prompt: "Initial directive",
+        forkId: task.id,
+      });
+      completeTask(task.id, { content: result.output, isError: result.isError });
+      expect(captures[0]?.ctx.parentAgentOwnerId).toBe("coordinator");
+      const ref = { cwd, sessionId, forkId: task.id };
+      const durable = await readDurableForkSpec(ref);
+      expect(durable?.parentAgentId).toBe("coordinator");
+      if (resumeKind !== "live") clearForkLifecyclesForTests();
+      if (resumeKind === "legacy") {
+        if (durable === null) throw new Error("missing sidecar");
+        const { parentAgentId: _parentAgentId, ...legacy } = durable;
+        await writeDurableForkSpec(ref, legacy);
+      }
+      const finished = completionForGeneration(task.id, 1);
+      const resumer = {
+        ...ctx,
+        agentId: "different-resumer",
+        agentOwnerId: "different-resumer",
+        parentAgentOwnerId: "unrelated-parent",
+      };
+      expect(await resumeForkWithMessage(task.id, "Follow up", resumer)).toMatchObject({
+        delivered: true,
+        resumed: true,
+      });
+      await finished;
+      const resumedCtx = captures.at(-1)!.ctx;
+      expect(resumedCtx.agentId).toBe(task.id);
+      expect(resumedCtx.parentAgentOwnerId).toBe(
+        resumeKind === "legacy" ? undefined : "coordinator",
+      );
+      const target = resumeKind === "legacy" ? sessionId : "coordinator";
+      expect(await sendMessage("parent", "Coordination after resume", resumedCtx)).toMatchObject({
+        delivered: true,
+        to: target,
+      });
+      expect(dequeue(target)).toMatchObject({
+        from: task.id,
+        message: "Coordination after resume",
+      });
+      expect(dequeue("unrelated-parent")).toBeNull();
+    } finally {
+      removeScratch(cwd);
+    }
+  });
+
   test("delivers a running message at the next boundary and resumes finished context", async () => {
     const storageCwd = mkdtempSync(join(tmpdir(), "otherside-agent-storage-"));
     const agentCwd = mkdtempSync(join(tmpdir(), "otherside-agent-cwd-"));
@@ -274,6 +364,79 @@ describe("subagent messaging lifecycle", () => {
     clearAgentSteers(task.id);
   });
 
+  test("records who sent each message beside the text the agent reads", async () => {
+    const storageCwd = mkdtempSync(join(tmpdir(), "otherside-agent-storage-"));
+    const providerId = "agent-sender-test" as RequestContext["provider"];
+    const captures: RequestCapture[] = [];
+    let releaseFirstTurn = (): void => {};
+    const firstTurnGate = new Promise<void>((resolve) => {
+      releaseFirstTurn = resolve;
+    });
+    registerTestProvider({ providerId, captures, waitForFirstTurn: firstTurnGate });
+    const task = startTask({
+      parentToolCallId: "sender-tool-call",
+      agentName: "Generalist",
+      agentId: "generalist",
+      description: "Find the HTTP client",
+      cwd: storageCwd,
+      sessionId: "sender-session",
+      isBackgrounded: true,
+    });
+    const ctx: RequestContext = {
+      ...minimalCtx(providerId, "sender-session"),
+      cwd: storageCwd,
+      bgTaskId: task.id,
+    };
+    const initialRun = runForkLoopExternal({
+      ctx,
+      name: "Generalist",
+      body: "Follow steering messages.",
+      allowSet: null,
+      prompt: "Original worker directive.",
+      forkId: task.id,
+      agentId: "generalist",
+    });
+    await waitUntil(() => resolveAgentId(task.id) === task.id);
+    await sendMessage(task.id, "Running steering marker.", ctx);
+    releaseFirstTurn();
+    const initialResult = await initialRun;
+    completeTask(task.id, { content: initialResult.output, isError: initialResult.isError });
+    const resumedCompletion = completionForGeneration(task.id, 1);
+    await sendMessage(task.id, "Finished follow-up marker.", ctx);
+    await resumedCompletion;
+
+    const records = await loadSubagentTranscript({
+      cwd: storageCwd,
+      sessionId: "sender-session",
+      forkId: task.id,
+    });
+    const sent = records.flatMap((record) =>
+      record.type === "user_message" && record.agentMessage !== undefined
+        ? [{ content: record.content, agentMessage: record.agentMessage }]
+        : [],
+    );
+    const addressing = {
+      from: { kind: "main" },
+      to: {
+        kind: "agent",
+        id: task.id,
+        agentType: "generalist",
+        description: "Find the HTTP client",
+      },
+    };
+    expect(sent).toEqual([
+      { content: "[From main]\nRunning steering marker.", agentMessage: addressing },
+      { content: "[From main]\nFinished follow-up marker.", agentMessage: addressing },
+    ] as never);
+    expect(JSON.stringify(captures[1]?.messages)).toContain(
+      "[From main]\\nRunning steering marker.",
+    );
+    expect(JSON.stringify(captures[2]?.messages)).toContain(
+      "[From main]\\nFinished follow-up marker.",
+    );
+    removeScratch(storageCwd);
+  });
+
   test("reports missing and stopped recipients distinctly", async () => {
     const ctx: RequestContext = {
       provider: "resume-failure-test" as RequestContext["provider"],
@@ -301,33 +464,6 @@ describe("subagent messaging lifecycle", () => {
 
     const released = await sendMessage("missing-task-agent", "continue", ctx);
     expect(released).toMatchObject({ delivered: false, code: "unknown_agent" });
-
-    const stoppedTask = startTask({
-      parentToolCallId: "stopped-tool-call",
-      agentName: "stopped-worker",
-    });
-    const releaseStopped = registerRunningFork(
-      stoppedTask.id,
-      "stopped-worker",
-      {
-        ctx,
-        name: "stopped-worker",
-        body: "",
-        allowSet: null,
-        prompt: "initial",
-      },
-      ctx,
-    );
-    releaseStopped();
-    completeTask(stoppedTask.id, {
-      content: "Stopped by user",
-      isError: false,
-      killed: true,
-      userInitiated: true,
-    });
-
-    const stopped = await sendMessage(stoppedTask.id, "continue", ctx);
-    expect(stopped).toMatchObject({ delivered: false, code: "stopped_by_user" });
   });
 
   test("addressing is id-only: two forks with the same label stay independently reachable", () => {
@@ -409,33 +545,6 @@ describe("subagent messaging lifecycle", () => {
     release();
   });
 
-  test("resume reports stopped_by_user while the stopped fork's inbox is still registered", async () => {
-    const ctx = minimalCtx("stopped-live-test", "stopped-live-session");
-    const stoppedTask = startTask({
-      parentToolCallId: "stopped-live-call",
-      agentName: "stopped-live-worker",
-    });
-    // Intentionally do NOT release the inbox before completing: the delivery
-    // handler is still registered, so this exercises the stopping gate on the
-    // fast path (the previous test dodges this window with an early release).
-    registerRunningFork(
-      stoppedTask.id,
-      "stopped-live-worker",
-      forkSpecFor(ctx, "stopped-live-worker"),
-      ctx,
-    );
-    completeTask(stoppedTask.id, {
-      content: "Stopped by user",
-      isError: false,
-      killed: true,
-      userInitiated: true,
-    });
-
-    const stopped = await sendMessage(stoppedTask.id, "continue", ctx);
-    expect(stopped).toMatchObject({ delivered: false, code: "stopped_by_user" });
-    expect(pendingAgentSteerCount(stoppedTask.id)).toBe(0);
-  });
-
   test("does not launch a resumed generation cancelled after reopening", async () => {
     const storageCwd = mkdtempSync(join(tmpdir(), "otherside-resume-cancel-"));
     const providerId = "resume-cancel-test" as RequestContext["provider"];
@@ -493,13 +602,13 @@ describe("subagent messaging lifecycle", () => {
       const resumed = await resumeForkWithMessage(task.id, "Resume directive.", ctx);
       expect(cancellationQueued).toBe(true);
       expect(cancellationApplied).toBe(true);
-      expect(resumed).toMatchObject({ delivered: false, code: "stopped_by_user" });
+      expect(resumed).toMatchObject({ delivered: false, code: "not_resumable" });
       expect(getBackgroundTask(task.id)?.status).toBe("killed");
       expect(captures).toHaveLength(1);
       expect(bgControllers.callIds()).not.toContain(task.parentToolCallId);
     } finally {
       unsubscribe();
-      rmSync(storageCwd, { recursive: true, force: true });
+      removeScratch(storageCwd);
     }
   });
 
@@ -660,7 +769,7 @@ describe("subagent messaging lifecycle", () => {
       expect(restored?.isBackgrounded).toBe(true);
       expect(restored?.isSidechain).toBeUndefined();
     } finally {
-      rmSync(storageCwd, { recursive: true, force: true });
+      removeScratch(storageCwd);
     }
   });
 });

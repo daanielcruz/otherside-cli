@@ -1,3 +1,4 @@
+import type { StopCtx } from "@/kernel/hooks/events.ts";
 import { fireEntry, type HookOutcome } from "@/kernel/hooks/exec.ts";
 import { hookStopReason, hookStopsFlow, jsonObjectFromStdout } from "@/kernel/hooks/response.ts";
 import type { CommandHookEntry } from "@/kernel/std/types/hook-entry.ts";
@@ -7,8 +8,8 @@ import type { CommandHookEntry } from "@/kernel/std/types/hook-entry.ts";
 // - exit 0 with no JSON decision (or decision "approve") allows the stop;
 // - exit 0 with stdout JSON `{"decision":"block","reason":...}` blocks with
 //   the reason (default "Blocked by hook");
-// - exit 0 with stdout JSON `{"continue":false}` blocks the same way, using
-//   `systemMessage` as the feedback when present;
+// - exit 0 with stdout JSON `{"continue":false}` prevents continuation and ends
+//   the turn immediately without feeding a retry back to the model;
 // - exit 2 blocks with `[<command>]: <stderr or "No stderr output">` — the
 //   stderr body is passed through unmodified (trailing newlines included);
 // - any other exit, a timeout, or a spawn failure is a non-blocking failure
@@ -20,15 +21,15 @@ import type { CommandHookEntry } from "@/kernel/std/types/hook-entry.ts";
 
 export type SyncStopHookVerdict =
   | { kind: "allow" }
+  | { kind: "stop"; reason: string }
   | { kind: "block"; feedback: string }
   | { kind: "failed"; message: string };
 
 export async function runSyncStopHook(
   entry: CommandHookEntry,
-  sessionId: string,
-  stopHookActive = false,
+  hookInput: StopCtx,
 ): Promise<SyncStopHookVerdict> {
-  const outcome = await fireEntry(entry, { kind: "stop", ctx: { sessionId, stopHookActive } });
+  const outcome = await fireEntry(entry, { kind: "stop", ctx: hookInput });
   return syncStopHookVerdict(entry, outcome);
 }
 
@@ -60,7 +61,7 @@ export function syncStopHookVerdict(
         message: `command "${entry.command}" failed to start: ${outcome.error}`,
       };
     case "prompt_blocked":
-      return { kind: "block", feedback: outcome.reason };
+      return { kind: "stop", reason: outcome.reason };
     default:
       // Prompt outcomes never reach the command path.
       return { kind: "allow" };
@@ -68,7 +69,7 @@ export function syncStopHookVerdict(
 }
 
 function verdictFromStdout(stdout: string): SyncStopHookVerdict {
-  if (hookStopsFlow(stdout)) return { kind: "block", feedback: hookStopReason(stdout) };
+  if (hookStopsFlow(stdout)) return { kind: "stop", reason: hookStopReason(stdout) };
   const parsed = jsonObjectFromStdout(stdout);
   if (!parsed) return { kind: "allow" };
   if (parsed.decision !== "block") return { kind: "allow" };

@@ -1,12 +1,7 @@
-import { existsSync } from "node:fs";
-import {
-  looksLikeCommand,
-  dispatch as slashDispatch,
-  lookup as slashLookup,
-} from "@/commands/dispatch.ts";
-import { estimateHarnessTokens } from "@/engine/session/compact/harness-baseline.ts";
+import { slashCommandName, dispatch as slashDispatch } from "@/commands/dispatch.ts";
+import { pairedDevicePanelRefusal, terminalPanelCommand } from "@/commands/panel.ts";
 import { clearLastUsage } from "@/engine/session/compact/last-usage.ts";
-import { estimateConversationTokens } from "@/engine/session/compact/token-count.ts";
+import { estimatedMainContext } from "@/engine/session/usage/main-context.ts";
 import { emptyTokenTotals } from "@/engine/session/usage/provider.ts";
 import {
   contextSnapshotWithEstimates,
@@ -15,26 +10,27 @@ import {
 import { dispatch, overlayStack } from "@/store/index.ts";
 import { addLiveOutputTokens, setLiveOutputTokens } from "@/store/live-tokens/index.ts";
 import { isOverlayName } from "@/store/overlay-stack/index.ts";
+import type { HandleSlash } from "@/store/turn-run/index.ts";
 import type { DispatchLoopDeps } from "@/ui/app/dispatch/types.ts";
 import { compactDoneText } from "@/ui/app/status-text.ts";
 
 export function createHandleSlash(
   deps: DispatchLoopDeps,
   requestBackgroundResume: () => void,
-): (rawText: string) => boolean {
+): HandleSlash {
   const {
     session,
     broker,
     agent,
     version,
     exit,
-    runtimeConfig,
     mainLastContext,
     turnGuard,
     turnLifecycle,
     clearTranscript,
     applySlashResult,
     enterBtwMode,
+    reopenBtwMode,
     slashLifecycle,
     setTranscript,
     setMainTokenTotals,
@@ -43,22 +39,21 @@ export function createHandleSlash(
     setProgressStartedAt,
     setConfigInitialTab,
     setLoginInitialProvider,
-    showErrorPanel,
     pushQueued,
   } = deps;
 
-  const handleSlash = (rawText: string): boolean => {
+  const handleSlash: HandleSlash = (rawText, reservation, origin) => {
     const text = rawText.trim();
-    if (!text.startsWith("/")) return false;
-    const trimmed = text.slice(1).trim().split(/\s+/)[0] ?? "";
-    if (trimmed === "") return false;
-    const isKnown = !!slashLookup(trimmed);
-    const looksLike = looksLikeCommand(trimmed);
-    if (!isKnown) {
-      if (!looksLike) return false;
-      if (existsSync("/" + trimmed)) return false;
+    const commandName = slashCommandName(text);
+    if (commandName === null) return false;
+    // A panel opened for a paired device would sit on this screen, unseen by
+    // whoever sent the command; they get a row saying so instead.
+    const panelCommand = origin === "paired-device" ? terminalPanelCommand(text) : null;
+    if (panelCommand) {
+      void applySlashResult(pairedDevicePanelRefusal(panelCommand), text);
+      return true;
     }
-    const isCompact = trimmed === "compact";
+    const isCompact = commandName === "compact";
     // Hold the TurnGuard for the compact's whole run: without
     // this a concurrent /compact, or a real turn dispatched while one is still
     // running, races it instead of being rejected/queued. begin() returning null
@@ -67,7 +62,7 @@ export function createHandleSlash(
     // the queue.
     let compactGeneration: number | null = null;
     if (isCompact) {
-      compactGeneration = turnGuard.begin();
+      compactGeneration = turnGuard.begin(reservation);
       if (compactGeneration === null) {
         pushQueued(text);
         return true;
@@ -79,15 +74,16 @@ export function createHandleSlash(
       let result: Awaited<ReturnType<typeof slashDispatch>>;
       try {
         result = await slashDispatch(text, {
+          directTerminalInput: origin === undefined && reservation === undefined,
           broker,
-          config: runtimeConfig,
+          // The agent holds the config in force; a directory move replaces it.
+          config: agent.deps.config,
           session,
           agent,
           version,
           exit,
           lifecycle: slashLifecycle,
           clearTranscript,
-          showErrorPanel,
           onCompactRetry: (attempt, maxAttempts, delayMs, reason) => {
             dispatch({
               type: "view/setRetryStatus",
@@ -119,15 +115,7 @@ export function createHandleSlash(
             setMainTokenTotals(emptyTokenTotals());
             if (info.mode !== "failed") {
               clearLastUsage();
-              const brokerNow = broker.read();
-              setMainLastContext({
-                inputTokens: 0,
-                outputTokens: 0,
-                cacheReadInputTokens:
-                  estimateConversationTokens(session.messages) +
-                  estimateHarnessTokens(brokerNow.provider, brokerNow.model),
-                cacheCreationInputTokens: 0,
-              });
+              setMainLastContext(estimatedMainContext(session.messages, broker.read()));
             }
             setProgressInputTokens(0);
             setLiveOutputTokens(0);
@@ -162,6 +150,7 @@ export function createHandleSlash(
           enterBtwMode: (question: string) => {
             enterBtwMode(question);
           },
+          ...(reopenBtwMode ? { reopenBtwMode } : {}),
           getServerInputTokens: () => {
             const base = contextUsageTotal(mainLastContext) ?? 0;
             return (

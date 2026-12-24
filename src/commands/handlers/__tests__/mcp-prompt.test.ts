@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { SlashCommand } from "@/commands/catalog.ts";
@@ -19,6 +19,7 @@ import type {
   McpServerCapabilities,
   McpToolInfo,
 } from "@/kernel/mcp/protocol/types.ts";
+import { removeScratch } from "@/kernel/std/testing/remove-scratch.ts";
 
 /**
  * A server offering one prompt. `getPrompt` either answers with what it was
@@ -97,7 +98,7 @@ afterEach(async () => {
   await closeAllClients();
   setMcpClientSpawnerForTests(null);
   forgetServerPrompts();
-  rmSync(configDir, { recursive: true, force: true });
+  removeScratch(configDir);
   if (previousConfigDir === undefined) delete process.env.OTHERSIDE_CONFIG_DIR;
   else process.env.OTHERSIDE_CONFIG_DIR = previousConfigDir;
 });

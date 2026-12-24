@@ -1,7 +1,9 @@
 import type { KeyEventData } from "@/terminal-runtime/input/key-decoder.js";
 import type { StringViewContext } from "@/terminal-runtime/string-view/component.js";
+import { renderPanelResult } from "@/ui/chrome/panel-result.ts";
 import { registerFrameClient } from "@/ui/chrome/progress/frame-clients.ts";
 import { FALLBACK_TERMINAL_ROWS } from "@/ui/chrome/string-view-panel.ts";
+import { reloadStagedChanges } from "@/ui/panels/plugins/activation.ts";
 import { consumePendingPluginCommandResult } from "@/ui/panels/plugins/command-result.ts";
 import { loadFavoriteNames } from "@/ui/panels/plugins/favorites.ts";
 import { LIVE_PANEL_IO, PanelActions, type PanelIo } from "@/ui/panels/plugins/panel-actions.ts";
@@ -13,7 +15,7 @@ import {
   type PanelViewport,
 } from "@/ui/panels/plugins/panel-model.ts";
 import { renderAddMarketplace, renderPanel } from "@/ui/panels/plugins/panel-render.ts";
-import { initialPanelState, type PanelState } from "@/ui/panels/plugins/panel-state.ts";
+import { initialPanelState, type PanelState, withData } from "@/ui/panels/plugins/panel-state.ts";
 import type { PluginsOverlayProps } from "@/ui/panels/plugins/types.ts";
 import type { StringViewPanel } from "@/ui/panels/string-view-types.ts";
 
@@ -75,6 +77,7 @@ class PluginsPanel implements StringViewPanel {
 
   unmount(): void {
     this.cancelled = true;
+    reloadStagedChanges();
     this.actions.invalidate();
     this.authAbort?.abort();
     this.authAbort = null;
@@ -98,6 +101,17 @@ class PluginsPanel implements StringViewPanel {
   render(width: number): string[] {
     const terminalRows = this.ctx?.terminalRows?.() ?? FALLBACK_TERMINAL_ROWS;
     this.viewport = { width, terminalRows };
+    if (this.state.data.result) {
+      return renderPanelResult(
+        {
+          command: "/plugins",
+          title: "Plugins",
+          result: this.state.data.result,
+          maxRows: terminalRows,
+        },
+        width,
+      );
+    }
     if (this.state.marketplaces.addInput !== null) {
       return renderAddMarketplace(this.state, width);
     }
@@ -107,13 +121,22 @@ class PluginsPanel implements StringViewPanel {
   }
 
   handleKey(key: KeyEventData): void {
-    // A busy panel swallows keys; Esc aborts an in-flight browser auth.
+    if (this.state.data.result) {
+      if (key.name !== "return" && key.name !== "escape" && key.name !== "left") return;
+      this.state = withData(this.state, { result: null });
+      this.ctx?.requestRender();
+      return;
+    }
+    // Browser authorization owns Escape until its cancellation has settled.
     if (this.state.data.busy && this.authAbort) {
       // Stops an authorization in flight, which is not a panel leaving.
       if (key.name === "escape") this.authAbort.abort();
       return;
     }
-    if (this.state.data.busy) return;
+    if (this.state.data.busy) {
+      if (key.name === "escape") this.close();
+      return;
+    }
 
     const outcome = panelKeyStep(this.state, key, this.readModel);
     if (outcome === undefined) return;

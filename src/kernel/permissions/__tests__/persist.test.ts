@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { RuleStore } from "@/kernel/permissions/index.ts";
@@ -8,10 +8,13 @@ import {
   loadRulesSync,
   saveRules,
 } from "@/kernel/permissions/persist.ts";
+import { type IsolatedTestEnv, isolateTestEnv } from "@/kernel/std/testing/isolate-env.ts";
+import { removeScratch } from "@/kernel/std/testing/remove-scratch.ts";
 
 const TMP = mkdtempSync(join(tmpdir(), "permissions-persist-"));
 const USER_DIR = join(TMP, "user");
 const CWD = join(TMP, "cwd");
+let isolatedEnv: IsolatedTestEnv | undefined;
 
 function writeJson(path: string, value: unknown): void {
   mkdirSync(join(path, ".."), { recursive: true });
@@ -19,15 +22,21 @@ function writeJson(path: string, value: unknown): void {
 }
 
 beforeEach(() => {
-  rmSync(TMP, { recursive: true, force: true });
+  removeScratch(TMP);
   mkdirSync(USER_DIR, { recursive: true });
   mkdirSync(join(CWD, ".otherside"), { recursive: true });
-  process.env.OTHERSIDE_CONFIG_DIR = USER_DIR;
+  isolatedEnv = isolateTestEnv({
+    root: TMP,
+    homeDir: join(TMP, "home"),
+    configDir: USER_DIR,
+    remoteHomeDir: USER_DIR,
+  });
 });
 
 afterEach(() => {
-  delete process.env.OTHERSIDE_CONFIG_DIR;
-  rmSync(TMP, { recursive: true, force: true });
+  isolatedEnv?.restore();
+  isolatedEnv = undefined;
+  removeScratch(TMP);
 });
 
 describe("isManagedPermissionRulesOnly", () => {
@@ -141,5 +150,56 @@ describe("loadRulesSync managed-only policy", () => {
 
     const written = JSON.parse(readFileSync(join(USER_DIR, "settings.json"), "utf8"));
     expect(written.permissions.allow).toContain("Bash(echo *)");
+  });
+});
+
+describe("approvals that name a credential", () => {
+  const FAKE_KEY = "sk-ant-api03-FIXTUREFIXTUREFIXTURE";
+  const rule = (ruleContent: string) => ({
+    source: "localSettings" as const,
+    ruleBehavior: "allow" as const,
+    ruleValue: { toolName: "Bash", ruleContent },
+  });
+
+  test("are never written to a settings file; the others are", async () => {
+    await saveRules(
+      [
+        rule(`curl -H "Authorization: Bearer ${FAKE_KEY}" https://api.example.test`),
+        rule("npm test"),
+      ],
+      CWD,
+    );
+    const written = readFileSync(join(CWD, ".otherside", "settings.local.json"), "utf8");
+    expect(written).not.toContain(FAKE_KEY);
+    expect(written).toContain("npm test");
+  });
+
+  test("include passwords given as command options", async () => {
+    await saveRules(
+      [rule("mysql -u root -pFixturePass42 app"), rule("psql --password FixturePass42 app")],
+      CWD,
+    );
+    const path = join(CWD, ".otherside", "settings.local.json");
+    expect(existsSync(path) ? readFileSync(path, "utf8") : "").not.toContain("FixturePass42");
+  });
+});
+
+describe("the local settings file", () => {
+  test("is kept out of git by its folder's own ignore file, with no project .gitignore", async () => {
+    mkdirSync(join(CWD, ".git"), { recursive: true });
+    await saveRules(
+      [
+        {
+          source: "localSettings",
+          ruleBehavior: "allow",
+          ruleValue: { toolName: "Bash", ruleContent: "npm test" },
+        },
+      ],
+      CWD,
+    );
+    expect(existsSync(join(CWD, ".gitignore"))).toBe(false);
+    expect(readFileSync(join(CWD, ".otherside", ".gitignore"), "utf8")).toBe(
+      "settings.local.json\n",
+    );
   });
 });

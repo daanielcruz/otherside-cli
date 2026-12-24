@@ -1,5 +1,12 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  symlinkSync,
+  utimesSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import * as agentRegistry from "@/engine/agents/registry.ts";
@@ -14,6 +21,7 @@ import {
   removePluginInstallationById,
 } from "@/engine/plugins/installations.ts";
 import {
+  markPluginPayloadOrphaned,
   markRemovedInstallationPayloads,
   ORPHANED_MARKER_FILENAME,
   ORPHANED_PAYLOAD_RETENTION_MS,
@@ -24,13 +32,15 @@ import { pluginStateStore } from "@/engine/plugins/state.ts";
 import * as skillRegistry from "@/engine/skills/registry.ts";
 import { configRoot } from "@/kernel/std/fs/paths.ts";
 import { getTrackedCwd, setTrackedCwd } from "@/kernel/std/state/cwd-state.ts";
+import { type IsolatedTestEnv, isolateTestEnv } from "@/kernel/std/testing/isolate-env.ts";
+import { removeScratch } from "@/kernel/std/testing/remove-scratch.ts";
 
 const PLUGIN_ID = "demo@local";
 const EXPIRED = ORPHANED_PAYLOAD_RETENTION_MS + 60_000;
 
 let root = "";
 let project = "";
-let previousConfigRoot: string | undefined;
+let isolatedEnv: IsolatedTestEnv | undefined;
 let previousTrackedCwd = "";
 
 function writePluginSource(dir: string, version: string): string {
@@ -51,12 +61,17 @@ function writeExpiredMarker(payloadDir: string): void {
 }
 
 beforeEach(() => {
-  previousConfigRoot = process.env.OTHERSIDE_CONFIG_DIR;
   previousTrackedCwd = getTrackedCwd();
   root = mkdtempSync(join(tmpdir(), "otherside-plugin-prune-"));
   project = join(root, "project");
+  const configDir = join(root, "config");
   mkdirSync(project, { recursive: true });
-  process.env.OTHERSIDE_CONFIG_DIR = join(root, "config");
+  isolatedEnv = isolateTestEnv({
+    root,
+    homeDir: join(root, "home"),
+    configDir,
+    remoteHomeDir: configDir,
+  });
   mkdirSync(configRoot(), { recursive: true });
   writeFileSync(join(configRoot(), "settings.json"), JSON.stringify({}));
   setTrackedCwd(project);
@@ -79,10 +94,10 @@ afterEach(() => {
   pluginRegistry.clear();
   agentRegistry.clear();
   skillRegistry.clear();
-  if (previousConfigRoot === undefined) delete process.env.OTHERSIDE_CONFIG_DIR;
-  else process.env.OTHERSIDE_CONFIG_DIR = previousConfigRoot;
+  isolatedEnv?.restore();
+  isolatedEnv = undefined;
   setTrackedCwd(previousTrackedCwd);
-  rmSync(root, { recursive: true, force: true });
+  removeScratch(root);
 });
 
 describe("uninstall payload marking", () => {
@@ -249,5 +264,19 @@ describe("mark helper refcounting", () => {
     expect(existsSync(marker(projectPath))).toBe(true);
     expect(existsSync(marker(userPath))).toBe(false);
     expect(existsSync(marker(cachePath))).toBe(false);
+  });
+
+  it("refuses to stamp paths outside managed roots or symlinked directories", () => {
+    const outside = join(root, "outside-dir");
+    mkdirSync(outside, { recursive: true });
+    markPluginPayloadOrphaned(outside);
+    expect(existsSync(marker(outside))).toBe(false);
+
+    const symlinkParent = join(pluginCacheRoot(), "mp", "plug");
+    mkdirSync(symlinkParent, { recursive: true });
+    const symlinkTarget = join(symlinkParent, "1.0.0");
+    symlinkSync(outside, symlinkTarget);
+    markPluginPayloadOrphaned(symlinkTarget);
+    expect(existsSync(marker(outside))).toBe(false);
   });
 });

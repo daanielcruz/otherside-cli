@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import {
@@ -11,6 +11,7 @@ import {
 import { agentTranscriptPathForCwd } from "@/engine/session/paths.ts";
 import { askGroup, clear as clearQuestions } from "@/kernel/channels/ask.ts";
 import { ask, clear as clearPermissions } from "@/kernel/channels/permission.ts";
+import { removeScratch } from "@/kernel/std/testing/remove-scratch.ts";
 import { appStore, dispatch } from "@/store/app-store/index.ts";
 import { transcriptActions } from "@/store/transcript/index.ts";
 import type { KeyEventData } from "@/terminal-runtime/input/key-decoder.js";
@@ -38,7 +39,7 @@ afterEach(() => {
   appStore.setState(() => initialAppState);
   clearBackgroundTasks();
   resetEmitThrottleForTests();
-  if (workspace !== undefined) rmSync(workspace, { recursive: true, force: true });
+  if (workspace !== undefined) removeScratch(workspace);
   workspace = undefined;
 });
 

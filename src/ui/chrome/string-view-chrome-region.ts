@@ -6,6 +6,7 @@ import {
 } from "@/terminal-runtime/string-view/component.js";
 import { StringViewStatusBar } from "@/ui/chrome/status/string-view-status-bar.ts";
 import { StringViewStatusLine } from "@/ui/chrome/status/string-view-status-line.ts";
+import { StringViewVoiceConversation } from "@/ui/chrome/string-view-voice-conversation.ts";
 
 export class StringViewChromeRegion extends StringContainer {
   private unsubPrompt: (() => void) | undefined;
@@ -14,6 +15,8 @@ export class StringViewChromeRegion extends StringContainer {
     super();
     this.addChild(new StringViewStatusLine(messages));
     this.addChild(new StringViewStatusBar());
+    // A running call's row is the footer's last row, right under the mode row.
+    this.addChild(new StringViewVoiceConversation());
   }
 
   override mount(ctx: StringViewContext): void {

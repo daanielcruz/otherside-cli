@@ -22,26 +22,13 @@ describe("string-view overlay routing", () => {
     expect(openPortedOverlayFromInput("/model gpt-5", dispatch)).toBe(false);
     expect(openPortedOverlayFromInput("/effort high", dispatch)).toBe(false);
     expect(openPortedOverlayFromInput("/plugins install example", dispatch)).toBe(false);
-    expect(openPortedOverlayFromInput("/design build a dashboard", dispatch)).toBe(false);
     expect(overlayStore.getState().openStack).toEqual([]);
   });
 
-  test("hands the design overlay a controller so start is reachable", () => {
-    let built = 0;
-    const withDesign = {
-      ...dispatch,
-      session: { id: "s1" },
-      designController: () => {
-        built += 1;
-        return { start: async () => {}, stop: async () => {} };
-      },
-    } as unknown as StringViewDispatch;
-
-    expect(openPortedOverlayFromInput("/design", withDesign)).toBe(true);
-    expect(built).toBe(1);
-    const opened = overlayStore.getState().openStack.at(-1);
-    expect(opened?.name).toBe("design");
-    expect((opened?.props as { controller?: unknown }).controller).toBeDefined();
+  test("leaves panels the app opens to their commands", () => {
+    expect(openPortedOverlayFromInput("/exit", dispatch)).toBe(false);
+    expect(openPortedOverlayFromInput("/error", dispatch)).toBe(false);
+    expect(overlayStore.getState().openStack).toEqual([]);
   });
 
   test("opens plain panels directly", () => {

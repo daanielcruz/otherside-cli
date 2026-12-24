@@ -127,6 +127,22 @@ function writeTextOutput(options: {
   }
 }
 
+/**
+ * Saves every image block to the session's tool-results folder and leaves a
+ * reference to the saved file in its place, for a reader that takes text only.
+ */
+export function persistImageBlocks(
+  content: string | ToolResultContentBlock[],
+  context: McpOutputContext,
+): string | ToolResultContentBlock[] {
+  if (typeof content === "string") return content;
+  return content.map((block) =>
+    block.type === "image"
+      ? persistBinaryBlock(block.source.data, block.source.media_type, "", context)
+      : block,
+  );
+}
+
 export function persistBinaryBlock(
   data: string,
   mimeTypeValue: unknown,

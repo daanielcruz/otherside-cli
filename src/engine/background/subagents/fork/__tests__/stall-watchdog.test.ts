@@ -11,15 +11,12 @@ import { registerProviderConfig, unregisterProviderConfig } from "@/engine/contr
 import type { ApiProviderSourceId, ProviderConfig } from "@/engine/contract/types.ts";
 import type { WireFingerprint } from "@/engine/contract/wire-fingerprint.ts";
 import { emitQueue } from "@/engine/queue/emit.ts";
-import { announceDeferredTool, clearDeferredAnnouncements } from "@/engine/tools/deferred.ts";
 import { registerAllBuiltins } from "@/engine/tools/register-builtins.ts";
-import * as toolRegistry from "@/engine/tools/registry.ts";
 import { classifyProviderError } from "@/engine/transport/_infra/classify/classify.ts";
 import { StreamSilenceError } from "@/kernel/std/stream/idle-timeout.ts";
 import type { ForkEvent, ProviderEvent } from "@/kernel/std/types/events.ts";
 import type { Message } from "@/kernel/std/types/message.ts";
 import type { ProviderId } from "@/kernel/std/types/provider-ids.ts";
-import type { RequestContext } from "@/kernel/std/types/request.ts";
 import { runForkLoopInContext } from "../loop-runner.ts";
 import type { ForkSpec } from "../types.ts";
 
@@ -121,7 +118,7 @@ function createMockProviderConfig(
 }
 
 describe("fork shared stream watchdog integration", () => {
-  it("aborts one ping-fed stream after terminal content idle", async () => {
+  it("reconnects one ping-fed stream once, then aborts after terminal content idle", async () => {
     const providerId = "watchdog-content-idle-provider";
     const callerAbort = new AbortController();
     let streamCalls = 0;
@@ -184,12 +181,15 @@ describe("fork shared stream watchdog integration", () => {
 
     try {
       const result = await runForkLoopInContext(spec, "fork-content-idle", spec.ctx);
-      expect(result).toEqual({
+      // No parsed frame ever arrives, so the 25ms deadline keeps the one-second
+      // upload allowance the request body earns before the first frame.
+      expect(result).toMatchObject({
         output:
-          "fork error: content stream idle 25ms — aborting (live connection, no model output)",
+          "fork error: content stream idle 1025ms — aborting (live connection, no model output)",
         isError: true,
+        requestError: { meta: { providerContext: { provider: providerId, model: "mock-model" } } },
       });
-      expect(streamCalls).toBe(1);
+      expect(streamCalls).toBe(2);
       expect(spec.ctx.abortSignal).toBe(originalSignal);
       expect(callerAbort.signal.aborted).toBe(false);
       expect(attemptSignal?.aborted).toBe(true);
@@ -250,107 +250,6 @@ describe("fork shared stream watchdog integration", () => {
       expect(provider.getCallCount()).toBe(2);
       expect(emitted.filter((event) => event.kind === "fork_retry_status")).toHaveLength(1);
     } finally {
-      unregisterProviderConfig(providerId as ProviderId);
-    }
-  });
-});
-
-describe("fork task reminders", () => {
-  it("injects a task reminder after ten substantive subagent rounds", async () => {
-    const providerId = "fork-task-reminder-provider";
-    const toolName = "task_reminder_round_tool";
-    const forkId = "fork-task-reminder";
-    const requestHadReminder: boolean[] = [];
-
-    toolRegistry.register({
-      schema: {
-        name: toolName,
-        description: "Advance one reminder test round",
-        inputSchema: {
-          type: "object",
-          properties: { index: { type: "number" } },
-        },
-      },
-      async run(call) {
-        return { tool_use_id: call.id, content: "continue" };
-      },
-    });
-    // The declaration set is per-agent: announce in the fork's own scope, as
-    // its own ToolSearch load would.
-    announceDeferredTool("TaskUpdate", forkId);
-
-    const streamEvents: ProviderEvent[][] = Array.from({ length: 10 }, (_, index) => [
-      { kind: "message_start" },
-      {
-        kind: "tool_call_complete",
-        id: `round-${index}`,
-        name: toolName,
-        input: { index },
-      },
-      { kind: "message_stop", stop_reason: "tool_calls" },
-    ]);
-    streamEvents.push([
-      { kind: "message_start" },
-      {
-        kind: "text_delta",
-        text: "The subagent completed all reminder rounds and is returning a sufficiently detailed final report.",
-      },
-      { kind: "message_stop", stop_reason: "stop" },
-    ]);
-    createMockProviderConfig(providerId, {
-      streamEvents,
-      translateRequest: (messages) => {
-        requestHadReminder.push(
-          messages.some((message) =>
-            message.content.some(
-              (block) =>
-                block.type === "text" &&
-                "reminder_type" in block &&
-                block.reminder_type === "task_reminder",
-            ),
-          ),
-        );
-        return {};
-      },
-    });
-
-    try {
-      const ctx: RequestContext = {
-        provider: providerId as ProviderId,
-        model: "mock-model",
-        cwd: tempDir,
-        sessionId: "test-session-task-reminder",
-        permissionMode: "default",
-        effort: null,
-        agentOwnerId: forkId,
-      };
-      const spec: ForkSpec = {
-        name: "task-reminder-fork",
-        body: "Test task reminder injection",
-        allowSet: new Set([toolName, "TaskUpdate"]),
-        prompt: "Run ten rounds",
-        maxTurns: 11,
-        extraDeclarations: [
-          {
-            name: toolName,
-            description: "Advance one reminder test round",
-            input_schema: {
-              type: "object",
-              properties: { index: { type: "number" } },
-            },
-          },
-        ],
-        ctx,
-      };
-
-      const result = await runForkLoopInContext(spec, forkId, ctx);
-      expect(result.isError).toBe(false);
-      expect(requestHadReminder).toHaveLength(11);
-      expect(requestHadReminder.slice(0, 10)).toEqual(Array(10).fill(false));
-      expect(requestHadReminder[10]).toBe(true);
-    } finally {
-      clearDeferredAnnouncements();
-      toolRegistry.unregister(toolName);
       unregisterProviderConfig(providerId as ProviderId);
     }
   });

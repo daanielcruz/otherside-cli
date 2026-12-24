@@ -1,9 +1,29 @@
+import { extraTokenSlot } from "@/engine/accounts/extra-sign-in-support.ts";
+import {
+  type SessionSignIn,
+  SessionSignInStop,
+  STANDARD_SIGN_IN,
+} from "@/engine/accounts/session-sign-in.ts";
+import { notSignedInMessage } from "@/engine/accounts/sign-in-guidance.ts";
 import type { AuthStrategy } from "@/engine/contract/types.ts";
+import { signInConnectionInit } from "@/engine/providers/_shared/connection.ts";
 import { buildOauthAuthStrategy } from "@/engine/providers/_shared/oauth/auth-strategy.ts";
 import { type PkceFlowHandle, runPkceFlow } from "@/engine/providers/_shared/oauth/handle.ts";
+import {
+  chatgptOnlyRefusal,
+  codexApiKeyOf,
+  codexSignInApiKey,
+} from "@/engine/providers/codex/lane.ts";
 import { openBrowser } from "@/kernel/std/browser.ts";
 import { uuidv4 } from "@/kernel/std/id.ts";
-import { type CodexTokens, loadFor, saveFor } from "@/kernel/storage/credentials.ts";
+import { isRecord } from "@/kernel/std/value-guards.ts";
+import {
+  type CodexApiKeyCreds,
+  type CodexCredential,
+  type CodexTokens,
+  loadFor,
+  saveFor,
+} from "@/kernel/storage/credentials.ts";
 import {
   CALLBACK_PATH,
   CALLBACK_PORTS,
@@ -85,10 +105,16 @@ export function parseJwtAccountId(jwt: string): string | null {
   return null;
 }
 
+/** The account email an id token names, when it names one. */
+export function parseJwtEmail(jwt: string): string | null {
+  const email = decodeJwtPayload(jwt)?.email;
+  return typeof email === "string" ? email : null;
+}
+
 /**
- * Build the authorize URL, byte-identical to the live ChatGPT Desktop wire.
+ * Build the authorize URL.
  *
- * Key/value order matches the captured authorize exactly. `originStableId` is
+ * Key/value order is fixed. `originStableId` is
  * the per-install surface id (persisted `installationId`, generate-once). The
  * `redirect_uri` MUST use an IdP-registered loopback port (see CALLBACK_PORTS);
  * any other port returns authorize_hydra_invalid_request.
@@ -116,11 +142,13 @@ function buildAuthorizeUrl(
   return u.toString();
 }
 
-async function exchangeCode(
-  code: string,
-  verifier: string,
-  redirectUri: string,
-): Promise<ExchangeResponse> {
+async function exchangeCode(input: {
+  code: string;
+  verifier: string;
+  redirectUri: string;
+  signal: AbortSignal;
+}): Promise<ExchangeResponse> {
+  const { code, verifier, redirectUri, signal } = input;
   const form = new URLSearchParams();
   form.set("grant_type", "authorization_code");
   form.set("code", code);
@@ -135,16 +163,15 @@ async function exchangeCode(
       Accept: "*/*",
     },
     body: form.toString(),
+    signal,
   });
-  if (!resp.ok) {
-    const t = await resp.text().catch(() => "");
-    throw new Error(`codex token exchange ${resp.status}: ${t}`);
-  }
+  if (!resp.ok) throw new Error("Token exchange failed.");
   return (await resp.json()) as ExchangeResponse;
 }
 
-async function refreshOauth(refreshToken: string): Promise<RefreshResponse> {
+async function refreshOauth(refreshToken: string, init: RequestInit): Promise<RefreshResponse> {
   const resp = await fetch(OAUTH_TOKEN_URL, {
+    ...init,
     method: "POST",
     headers: {
       "Content-Type": "application/json",
@@ -165,7 +192,7 @@ async function refreshOauth(refreshToken: string): Promise<RefreshResponse> {
   return (await resp.json()) as RefreshResponse;
 }
 
-function tokensFromExchange(resp: ExchangeResponse, prior?: CodexTokens): CodexTokens {
+function tokensFromExchange(resp: ExchangeResponse, prior?: CodexCredential): CodexTokens {
   const expS = parseJwtExp(resp.access_token) ?? 0;
   const expiresAt = expS * 1000;
   const accountId = parseJwtAccountId(resp.id_token) ?? undefined;
@@ -212,6 +239,19 @@ export async function ensureInstallationId(): Promise<{
   return { installationId, windowId };
 }
 
+/** A new installation identity, made as the standard sign-in's own was. */
+export function freshCodexInstall(): { installationId: string; windowId: string } {
+  return { installationId: uuidv4(), windowId: uuidv4() };
+}
+
+/** The installation id a sign-in's requests carry: the standard one, or the extra entry's own. */
+export async function installationIdOf(signIn: SessionSignIn): Promise<string> {
+  if (signIn.kind === "standard") return (await ensureInstallationId()).installationId;
+  const own = signIn.entry.install.installationId;
+  if (!own) throw new SessionSignInStop("gone", "codex", signIn.entry.id);
+  return own;
+}
+
 export async function login(): Promise<CodexTokens> {
   const flow = await beginLogin();
   await openBrowser(flow.url);
@@ -220,10 +260,43 @@ export async function login(): Promise<CodexTokens> {
 
 export type CodexLoginHandle = PkceFlowHandle<CodexTokens>;
 
-export async function beginLogin(): Promise<CodexLoginHandle> {
+export async function beginLogin(signal?: AbortSignal): Promise<CodexLoginHandle> {
   const prior = (await loadFor("codex")) ?? undefined;
   const originStableId = prior?.installationId ?? uuidv4();
+  return runCodexLogin(originStableId, signal, async (exchanged, storeSignal) => {
+    const next = tokensFromExchange(exchanged, prior);
+    if (!next.installationId) next.installationId = originStableId;
+    if (!next.windowId) next.windowId = uuidv4();
+    await saveFor("codex", next, storeSignal);
+    return next;
+  });
+}
+
+/**
+ * The browser sign-in of an extra entry: it presents the entry's own
+ * installation id, and its tokens go to `store` instead of the standard sign-in.
+ */
+export function beginExtraLogin(
+  install: Readonly<Record<string, string>>,
+  store: (tokens: CodexTokens, signal?: AbortSignal) => Promise<void>,
+  signal?: AbortSignal,
+): Promise<CodexLoginHandle> {
+  const originStableId = install.installationId;
+  if (!originStableId) return Promise.reject(new Error("That sign-in is no longer stored."));
+  return runCodexLogin(originStableId, signal, async (exchanged, storeSignal) => {
+    const tokens = tokensFromExchange(exchanged);
+    await store(tokens, storeSignal);
+    return tokens;
+  });
+}
+
+function runCodexLogin(
+  originStableId: string,
+  signal: AbortSignal | undefined,
+  keep: (exchanged: ExchangeResponse, signal: AbortSignal) => Promise<CodexTokens>,
+): Promise<CodexLoginHandle> {
   return runPkceFlow<CodexTokens>({
+    signal,
     providerLabel: "Codex",
     callbackPath: CALLBACK_PATH,
     portStart: DEFAULT_PORT,
@@ -236,88 +309,193 @@ export async function beginLogin(): Promise<CodexLoginHandle> {
     verifierBytes: 64,
     buildAuthorizeUrl: ({ challenge, state, redirectUri }) =>
       buildAuthorizeUrl(challenge, state, redirectUri, originStableId),
-    exchange: async ({ code, verifier, redirectUri }) => {
-      const exchanged = await exchangeCode(code, verifier, redirectUri);
-      const next = tokensFromExchange(exchanged, prior);
-      if (!next.installationId) next.installationId = originStableId;
-      if (!next.windowId) next.windowId = uuidv4();
-      await saveFor("codex", next);
-      return next;
-    },
+    exchange: async (input) => keep(await exchangeCode(input), input.signal),
   });
 }
 
-let activeRefreshPromise: Promise<CodexTokens> | null = null;
-
-async function executeRefresh(
-  prior?: CodexTokens,
-  opts?: { force?: boolean },
-): Promise<CodexTokens> {
-  try {
-    let tokens = await loadFor("codex");
-    if (!tokens) {
-      if (prior) {
-        tokens = prior;
-      } else {
-        throw new Error("not logged in — run `otherside login --provider codex`");
-      }
-    }
-    // A token pair written by another flow won the rotation race. Use it instead
-    // of spending the single-use refresh token the caller originally observed.
-    if (prior && tokensChanged(tokens, prior)) return tokens;
-    if (!opts?.force && tokens.expiresAt - REFRESH_SAFETY_MARGIN_MS > Date.now()) {
-      return tokens;
-    }
-    try {
-      const refreshed = await refreshOauth(tokens.refreshToken);
-      const next = applyRefresh(tokens, refreshed);
-      await saveFor("codex", next);
-      return next;
-    } catch (err) {
-      // ChatGPT reports a spent rotating refresh token as either standard
-      // invalid_grant or refresh_token_reused. Another process may have
-      // persisted its winning pair after our initial storage read; use it once.
-      if (isRotatedRefreshTokenError(err)) {
-        const reloaded = await loadFor("codex");
-        if (reloaded && tokensChanged(reloaded, tokens)) return reloaded;
-      }
-      if (!opts?.force && tokens.expiresAt > Date.now()) {
-        return tokens;
-      }
-      throw err;
-    }
-  } finally {
-    activeRefreshPromise = null;
-  }
+/** Where one sign-in's tokens are read and its renewals written. */
+interface CodexTokenSlot {
+  read(): Promise<CodexTokens | null>;
+  /** Stores renewed tokens; `spent` is the refresh token they replace. */
+  save(tokens: CodexTokens, spent: string): Promise<void>;
+  /** What a renewal starts from when the slot holds no tokens, or the failure that says why not. */
+  missing(prior: CodexTokens | undefined): CodexTokens;
+  /** The failure when the token service refused the refresh token and no other flow renewed it. */
+  refused(error: Error): Error;
+  /** Options every renewal request of this sign-in carries. */
+  requestInit: RequestInit;
 }
 
-function runRefresh(prior?: CodexTokens, opts?: { force?: boolean }): Promise<CodexTokens> {
-  if (!activeRefreshPromise) {
-    activeRefreshPromise = executeRefresh(prior, opts);
+const standardSlot: CodexTokenSlot = {
+  read: async () => {
+    const stored = await loadFor("codex");
+    return isCodexTokens(stored) ? stored : null;
+  },
+  save: (tokens) => saveFor("codex", tokens),
+  missing: (prior) => {
+    if (prior) return prior;
+    throw new Error(notSignedInMessage("codex"));
+  },
+  refused: (error) => error,
+  requestInit: {},
+};
+
+function createCodexOAuth(slot: CodexTokenSlot) {
+  let activeRefreshPromise: Promise<CodexTokens> | null = null;
+
+  async function executeRefresh(
+    prior?: CodexTokens,
+    opts?: { force?: boolean },
+  ): Promise<CodexTokens> {
+    try {
+      const tokens = (await slot.read()) ?? slot.missing(prior);
+      // A token pair written by another flow won the rotation race. Use it instead
+      // of spending the single-use refresh token the caller originally observed.
+      if (prior && tokensChanged(tokens, prior)) return tokens;
+      if (!opts?.force && tokens.expiresAt - REFRESH_SAFETY_MARGIN_MS > Date.now()) {
+        return tokens;
+      }
+      try {
+        const refreshed = await refreshOauth(tokens.refreshToken, slot.requestInit);
+        const next = applyRefresh(tokens, refreshed);
+        await slot.save(next, tokens.refreshToken);
+        return next;
+      } catch (err) {
+        // ChatGPT reports a spent rotating refresh token as either standard
+        // invalid_grant or refresh_token_reused. Another process may have
+        // persisted its winning pair after our initial storage read; use it once.
+        const rotated = isRotatedRefreshTokenError(err);
+        if (rotated) {
+          const reloaded = await slot.read();
+          if (reloaded && tokensChanged(reloaded, tokens)) return reloaded;
+        }
+        if (!opts?.force && tokens.expiresAt > Date.now()) {
+          return tokens;
+        }
+        throw rotated ? slot.refused(err) : err;
+      }
+    } finally {
+      activeRefreshPromise = null;
+    }
   }
-  return activeRefreshPromise;
+
+  function runRefresh(prior?: CodexTokens, opts?: { force?: boolean }): Promise<CodexTokens> {
+    if (!activeRefreshPromise) {
+      activeRefreshPromise = executeRefresh(prior, opts);
+    }
+    return activeRefreshPromise;
+  }
+
+  async function currentTokens(): Promise<CodexTokens> {
+    let tokens = await slot.read();
+    if (!tokens) tokens = slot.missing(undefined);
+    if (tokens.expiresAt - REFRESH_SAFETY_MARGIN_MS <= Date.now()) {
+      tokens = await runRefresh(tokens);
+    }
+    return tokens;
+  }
+
+  return { runRefresh, currentTokens };
+}
+
+const standardOAuth = createCodexOAuth(standardSlot);
+
+/** Each extra sign-in renews its own tokens, one renewal at a time, written to its entry only. */
+const entryOAuth = new Map<string, ReturnType<typeof createCodexOAuth>>();
+
+function oauthOf(signIn: SessionSignIn): ReturnType<typeof createCodexOAuth> {
+  if (signIn.kind === "standard") return standardOAuth;
+  const id = signIn.entry.id;
+  let flow = entryOAuth.get(id);
+  if (!flow) {
+    const slot = extraTokenSlot("codex", id, isCodexTokens);
+    flow = createCodexOAuth({
+      ...slot,
+      missing: () => {
+        throw slot.missing();
+      },
+      refused: () => slot.refused(),
+      requestInit: signInConnectionInit("codex", signIn),
+    });
+    entryOAuth.set(id, flow);
+  }
+  return flow;
+}
+
+/** Whether a stored value has the shape of Codex tokens. */
+export function isCodexTokens(credential: unknown): credential is CodexTokens {
+  return (
+    isRecord(credential) &&
+    typeof credential.accessToken === "string" &&
+    typeof credential.refreshToken === "string" &&
+    typeof credential.expiresAt === "number"
+  );
 }
 
 // Server-driven 401 recovery: the token looked valid locally but the server
 // rejected it, so the expiry margin must not short-circuit the refresh.
-export function forceRefreshTokens(prior?: CodexTokens): Promise<CodexTokens> {
-  return runRefresh(prior, { force: true });
+export function forceRefreshTokens(
+  prior?: CodexTokens,
+  signIn: SessionSignIn = STANDARD_SIGN_IN,
+): Promise<CodexTokens> {
+  return oauthOf(signIn).runRefresh(prior, { force: true });
 }
 
-export const Auth: AuthStrategy = buildOauthAuthStrategy<CodexTokens>({
+const oauthStrategy: AuthStrategy = buildOauthAuthStrategy<CodexTokens>({
   providerId: "codex",
   refresh: async (prior) => {
-    return runRefresh(prior);
+    return standardOAuth.runRefresh(prior);
   },
 });
 
-export async function currentTokens(): Promise<CodexTokens> {
-  let tokens = await loadFor("codex");
-  if (!tokens) {
-    throw new Error("not logged in — run `otherside login --provider codex`");
-  }
-  if (tokens.expiresAt - REFRESH_SAFETY_MARGIN_MS <= Date.now()) {
-    tokens = await runRefresh(tokens);
-  }
-  return tokens;
+/** The standard sign-in as stored: a Platform key never expires and is never refreshed. */
+export const Auth: AuthStrategy = {
+  async load() {
+    const stored = await loadFor("codex");
+    const key = codexApiKeyOf(stored);
+    if (key) return { kind: "api_key", raw: key };
+    return oauthStrategy.load();
+  },
+  async refresh(creds) {
+    return creds.kind === "api_key" ? creds : oauthStrategy.refresh(creds);
+  },
+  isExpired(creds) {
+    return creds.kind === "oauth" && oauthStrategy.isExpired(creds);
+  },
+};
+
+/** What a request of one sign-in signs with: ChatGPT tokens, or a Platform key. */
+export type CodexRequestAuth =
+  | { kind: "oauth"; tokens: CodexTokens }
+  | { kind: "api_key"; credential: CodexApiKeyCreds };
+
+/**
+ * The one answer to how a sign-in's request signs: its Platform key when it
+ * holds one, else its ChatGPT tokens, renewed first when they are about to expire.
+ */
+export async function currentRequestAuth(
+  signIn: SessionSignIn = STANDARD_SIGN_IN,
+): Promise<CodexRequestAuth> {
+  const key =
+    signIn.kind === "extra" ? codexSignInApiKey(signIn) : codexApiKeyOf(await loadFor("codex"));
+  if (key) return { kind: "api_key", credential: key };
+  return { kind: "oauth", tokens: await oauthOf(signIn).currentTokens() };
+}
+
+/**
+ * The ChatGPT tokens a ChatGPT-only feature signs with. A Platform key sign-in
+ * is refused, naming `feature`.
+ */
+export async function chatgptTokens(
+  feature: string,
+  signIn: SessionSignIn = STANDARD_SIGN_IN,
+): Promise<CodexTokens> {
+  const auth = await currentRequestAuth(signIn);
+  if (auth.kind === "api_key") throw new Error(chatgptOnlyRefusal(feature));
+  return auth.tokens;
+}
+
+/** The tokens a ChatGPT sign-in's request signs with, renewed first when they are about to expire. */
+export function currentTokens(signIn: SessionSignIn = STANDARD_SIGN_IN): Promise<CodexTokens> {
+  return chatgptTokens("This request", signIn);
 }

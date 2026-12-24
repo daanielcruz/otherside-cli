@@ -1,18 +1,19 @@
 import { open } from "node:fs/promises";
 import { basename, dirname } from "node:path";
 import { canonicalizeCwd, projectSlug } from "@/kernel/std/fs/paths.ts";
-import { isProviderId, type ProviderId } from "@/kernel/std/types/provider-ids.ts";
+import { canonicalProviderId } from "@/kernel/std/types/provider-ids.ts";
 import {
   hydratePreservedImages,
   type PreservedImageLedger,
 } from "./compact/preserved-image-ledger.ts";
-import { findSessionPath, sessionCwdFilterFor } from "./paths.ts";
+import { findSessionPath, sessionCwdFilterFor, sessionPathForCwd } from "./paths.ts";
 import {
   measuredStamp,
   recordsFromParsedLine,
   type SessionRecord,
   type UsageRecord,
 } from "./record/index.ts";
+import { isApiErrorEnvelope } from "./record/reader.ts";
 import { isChainEnvelope, isSessionMetaEnvelope, objectRecord } from "./record-envelope.ts";
 import {
   chainHeadFromLines,
@@ -35,6 +36,7 @@ import type { PrecompactChainEntry } from "./transcript/precompact-chain.ts";
 import { parseLineEnvelope } from "./transcript/truncate.ts";
 import {
   isMainChainLine,
+  pacedScanCollector,
   readTranscriptLineRanges,
   scanTranscriptLines,
   selectTranscriptLineRanges,
@@ -67,6 +69,9 @@ export interface ResumeLoad {
   preservedImageLedger?: PreservedImageLedger;
 }
 
+/** Enough of a transcript to hold its first record, whose envelope names where it began. */
+const FIRST_LINE_SCAN_BYTES = 1_048_576;
+
 export class SessionNotFoundError extends Error {
   constructor(id: string) {
     super(`No conversation found with session ID: ${id}`);
@@ -90,6 +95,30 @@ function partitionResumeRecords(all: SessionRecord[]): {
     }
   }
   return { records, usageRecords };
+}
+
+/**
+ * Brings a session that moved away (worktree enter, /cd) back to `cwd` when it
+ * began there, so a client that can only reopen it from that directory keeps
+ * writing one transcript. A session that began elsewhere is left where it is.
+ */
+export async function returnSessionHome(id: string, cwd: string): Promise<void> {
+  const path = findSessionPath(id);
+  if (path === null) return;
+  const projectDirName = basename(dirname(path));
+  const canonical = canonicalizeCwd(cwd);
+  if (projectSlug(cwd) === projectDirName || projectSlug(canonical) === projectDirName) return;
+  const began = await firstRecordedCwd(path);
+  if (began === null) return;
+  if (began !== cwd && canonicalizeCwd(began) !== canonical) return;
+  const { moveTranscriptFiles } = await import("./relocate-cwd.ts");
+  await moveTranscriptFiles(path, sessionPathForCwd(cwd, id), id);
+}
+
+/** The cwd a transcript's first record names, read from the head of the file alone. */
+async function firstRecordedCwd(path: string): Promise<string | null> {
+  const head = await Bun.file(path).slice(0, FIRST_LINE_SCAN_BYTES).text();
+  return persistedCwdFromLines(head.split("\n", 1));
 }
 
 export async function loadSessionForResume(
@@ -141,24 +170,6 @@ interface HeadSummaryBucket {
   records: SessionRecord[];
 }
 
-/**
- * The envelope pass allocates a transient parse tree per line and keeps almost
- * none of it, but the collector never runs inside the tight scan loop, so
- * committed pages grow with file size. Paced synchronous collection bounds
- * that growth (measured ~13% lower true peak on a ~150MB transcript for ~10ms).
- */
-const SCAN_COLLECT_BUDGET_BYTES = 8_388_608;
-
-function pacedScanCollector(): (line: Buffer) => void {
-  let pending = 0;
-  return (line) => {
-    pending += line.length;
-    if (pending < SCAN_COLLECT_BUDGET_BYTES) return;
-    pending = 0;
-    Bun.gc(true);
-  };
-}
-
 async function loadSessionForResumeLarge(
   id: string,
   path: string,
@@ -180,7 +191,7 @@ async function loadSessionForResumeLarge(
 
     const collect = pacedScanCollector();
     await scanTranscriptLines(handle, size, (line, offset) => {
-      collect(line);
+      collect(line.length);
       const text = line.toString("utf8");
       const envelope = parseLineEnvelope(text);
       if (envelope === null || envelope.isSidechain === true) return;
@@ -376,12 +387,20 @@ async function loadSessionForResumeLarge(
       usageRecords.push(rec);
     }
 
-    const syntheticLinesForCwd = firstCwd !== null ? [`{"cwd":${JSON.stringify(firstCwd)}}`] : [];
-    await assertResumeCwdFromPersisted(firstCwd, currentCwd, projectDirName);
+    const linesForCwd = [
+      ...(firstCwd !== null ? [`{"cwd":${JSON.stringify(firstCwd)}}`] : []),
+      ...fullTailLines,
+    ];
+    await assertResumeCwdFromPersisted(
+      firstCwd,
+      currentCwd,
+      projectDirName,
+      relocatedHomeCwd(fullTailLines, projectDirName),
+    );
     const cwd =
       firstCwd !== null && projectSlug(firstCwd) === projectDirName
         ? firstCwd
-        : resumeStorageCwd(syntheticLinesForCwd, currentCwd, projectDirName);
+        : resumeStorageCwd(linesForCwd, currentCwd, projectDirName);
 
     // chain head from planned latest / native scan of materialized tail lines
     const chainHead =
@@ -410,6 +429,7 @@ async function loadSessionForResumeLarge(
  * so large pre-tail history is not retained as typed records.
  */
 function headSummaryFromEnvelope(envelope: Record<string, unknown>): SessionRecord[] {
+  if (isApiErrorEnvelope(envelope)) return [];
   const sidecar = objectRecord(envelope._os);
   if (sidecar !== null && typeof sidecar.type === "string") {
     const type = sidecar.type;
@@ -468,9 +488,7 @@ function brokerUsageStubsFromEnvelope(
         : typeof sidecar?.model === "string"
           ? sidecar.model
           : undefined;
-    const provider: ProviderId | undefined = isProviderId(sidecar?.provider)
-      ? sidecar.provider
-      : undefined;
+    const provider = canonicalProviderId(sidecar?.provider);
     const usageRaw = message?.usage;
     const usageObj =
       usageRaw && typeof usageRaw === "object" ? (usageRaw as Record<string, unknown>) : null;
@@ -524,9 +542,7 @@ function brokerUsageStubsFromEnvelope(
   }
 
   if (envelope.type === "user") {
-    const provider: ProviderId | undefined = isProviderId(sidecar?.provider)
-      ? sidecar.provider
-      : undefined;
+    const provider = canonicalProviderId(sidecar?.provider);
     const model = typeof sidecar?.model === "string" ? sidecar.model : undefined;
     const permissionMode =
       typeof envelope.permissionMode === "string" ? envelope.permissionMode : undefined;
@@ -549,45 +565,68 @@ function nonNeg(value: unknown): number {
   return Number.isFinite(n) && n > 0 ? Math.floor(n) : 0;
 }
 
+/**
+ * Where a relocated transcript lives now: the newest recorded cwd whose project
+ * directory is the one holding the file. Null when no line names it.
+ */
+function relocatedHomeCwd(lines: string[], projectDirName: string): string | null {
+  for (let index = lines.length - 1; index >= 0; index -= 1) {
+    const envelope = parseLineEnvelope(lines[index] ?? "");
+    const cwd = envelope?.cwd;
+    if (typeof cwd === "string" && cwd.length > 0 && projectSlug(cwd) === projectDirName)
+      return cwd;
+  }
+  return null;
+}
+
+/**
+ * Refuses a resume from a directory the session does not belong to. A session
+ * that moved (worktree enter or exit, /cd) belongs where its transcript lives
+ * now, not where it began: resumed from the first directory it would write a
+ * second transcript there.
+ */
 async function assertResumeCwdFromPersisted(
   persistedCwd: string | null,
   currentCwd: string,
   projectDirName: string,
+  homeCwd: string | null,
 ): Promise<void> {
   if (persistedCwd === null) return;
   const canonicalPersistedCwd = canonicalizeCwd(persistedCwd);
   const filter = await sessionCwdFilterFor(currentCwd);
-  if (filter.matchSet.has(persistedCwd) || filter.matchSet.has(canonicalPersistedCwd)) return;
-  if (filter.slugSet.has(projectDirName)) return;
-  throw new Error(
-    `This session belongs to a different directory. Open ${persistedCwd} to resume it.`,
-  );
-}
-
-async function assertResumeCwd(
-  lines: string[],
-  currentCwd: string,
-  projectDirName: string,
-): Promise<void> {
-  const persistedCwd = persistedCwdFromLines(lines);
-  if (persistedCwd === null) return;
-  const canonicalPersistedCwd = canonicalizeCwd(persistedCwd);
-  const filter = await sessionCwdFilterFor(currentCwd);
-  if (filter.matchSet.has(persistedCwd) || filter.matchSet.has(canonicalPersistedCwd)) return;
   // A relocated transcript belongs to the project directory it now lives in,
   // even when its recorded cwd names a directory that no longer exists (e.g.
   // a removed worktree). Same dual rule as listSessionFiles.
   if (filter.slugSet.has(projectDirName)) return;
+  const began = filter.matchSet.has(persistedCwd) || filter.matchSet.has(canonicalPersistedCwd);
+  const movedAway =
+    homeCwd !== null &&
+    projectSlug(persistedCwd) !== projectDirName &&
+    projectSlug(canonicalPersistedCwd) !== projectDirName;
+  if (began && !movedAway) return;
   throw new Error(
-    `This session belongs to a different directory. Open ${persistedCwd} to resume it.`,
+    `This session belongs to a different directory. Open ${movedAway ? homeCwd : persistedCwd} to resume it.`,
+  );
+}
+
+function assertResumeCwd(
+  lines: string[],
+  currentCwd: string,
+  projectDirName: string,
+): Promise<void> {
+  return assertResumeCwdFromPersisted(
+    persistedCwdFromLines(lines),
+    currentCwd,
+    projectDirName,
+    relocatedHomeCwd(lines, projectDirName),
   );
 }
 
 /**
  * Storage home for the resumed session. Normally the recorded cwd; for a
  * relocated transcript (its file no longer lives under the recorded cwd's
- * project dir) the current cwd is the new home, so appends keep landing in
- * the file's actual project directory instead of resurrecting the old one.
+ * project dir) the home is the directory it moved to, so appends keep landing
+ * in the file's actual project directory instead of resurrecting the old one.
  */
 function resumeStorageCwd(
   lines: string[],
@@ -599,7 +638,7 @@ function resumeStorageCwd(
   if (projectSlug(currentCwd) === projectDirName) return currentCwd;
   const canonical = canonicalizeCwd(currentCwd);
   if (projectSlug(canonical) === projectDirName) return canonical;
-  return persistedCwd;
+  return relocatedHomeCwd(lines, projectDirName) ?? persistedCwd;
 }
 
 function persistedCwdFromLines(lines: string[]): string | null {

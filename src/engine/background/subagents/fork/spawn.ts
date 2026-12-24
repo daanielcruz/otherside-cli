@@ -1,10 +1,20 @@
 import { recordCodexRawReplayDiagnostic } from "@/devtools/codex-raw-stream.ts";
 import { runWithPermissionResolver } from "@/engine/agents/agent-context.ts";
 import { get as getAgent, type SubagentDef } from "@/engine/agents/registry.ts";
+import { snapshotMessages } from "@/engine/background/subagents/resume-messages.ts";
+import { setRoute } from "@/engine/background/tasks/background.ts";
+import { agentRunRoute } from "@/engine/background/tasks/progress.ts";
 import { settleEffortForModel } from "@/engine/model/catalog.ts";
+import { decideLaunchOnFreshQuota } from "@/engine/model/facts/launch-quota.ts";
+import { commandForkPrompt, commandInvocationHeader } from "@/engine/session/command-invocation.ts";
 import type { RequestContext } from "@/kernel/std/types/request.ts";
-import { assembleForkMessages } from "./builder.ts";
+import {
+  assembleForkMessages,
+  hasConversationTurn,
+  SKILL_FORK_PLACEHOLDER_RESULT,
+} from "./builder.ts";
 import { mcpDeclarationsForDef } from "./declarations.ts";
+import { definitionForRun } from "./folder-trust.ts";
 import { withLiveBrokerEffort } from "./live-effort.ts";
 import { runForkLoopExternal } from "./loop.ts";
 import {
@@ -13,12 +23,7 @@ import {
   resolveDefaultAllowSetForFork,
 } from "./profile.ts";
 import { authorizeForkSpawnRoute } from "./route-override.ts";
-import {
-  inheritedRouteRefusal,
-  quotaRerouteForInvocation,
-  resolveSubagentRoutingForDispatch,
-  resolveToolTierQuotaReroute,
-} from "./routing.ts";
+import { inheritedRouteRefusal, resolveSubagentRoutingForDispatch } from "./routing.ts";
 import { skillMessagesForDef } from "./skill-messages.ts";
 import { isRootAgentRun, nestedForkUnavailableMessage } from "./spawn-depth.ts";
 import type {
@@ -62,13 +67,14 @@ export async function dispatchSubagent(
   invocation: SubagentInvocation,
   ctx: RequestContext,
 ): Promise<SubagentResult> {
-  const def = getAgent(invocation.subagentType);
-  if (!def) {
+  const registered = getAgent(invocation.subagentType);
+  if (!registered) {
     return {
       output: `unknown subagent_type: ${invocation.subagentType}`,
       isError: true,
     };
   }
+  const def = definitionForRun(registered);
   const baseCtx = withLiveBrokerEffort(ctx);
   recordCodexRawReplayDiagnostic({
     event: "agent_route_start",
@@ -88,106 +94,119 @@ export async function dispatchSubagent(
   if (!resolvedOverride.ok) {
     return { output: resolvedOverride.error, isError: true };
   }
-  if (resolvedOverride.routingNotice !== undefined) {
-    ctx.progressSink?.({ kind: "text", text: resolvedOverride.routingNotice });
-  }
-  const addTierClampNotice = (result: SubagentResult): SubagentResult =>
-    resolvedOverride.tierClampNotice === undefined
-      ? result
-      : {
-          ...result,
-          output: `${resolvedOverride.tierClampNotice}\n\n${result.output}`,
-        };
   const allowedAgentTypes = computeAllowedAgentTypes(def);
   const body = def.body.trim().length > 0 ? def.body : `You are the ${def.name} subagent.`;
   const detaches = subagentLaunchDetaches(invocation, def);
   const shouldAvoidPermissionPrompts = shouldAvoidPermissionPromptsForSubagent(invocation, def);
   if (detaches) {
+    // Detaching records the launch receipt before the first fork event can arrive.
+    if (invocation.forkId) setRoute(invocation.forkId, agentRunRoute(resolvedOverride.ctx));
     ctx.backgroundController?.signal();
   }
 
-  const runResolved = (nextCtx: RequestContext): Promise<SubagentResult> => {
-    const subCtx: RequestContext = {
-      ...withEffortOverride(nextCtx, invocation.effortOverride),
-      suppressThinkingSummary: true,
-    };
-    const allowSet = resolveAllowSetForFork(def, "subagent", subCtx);
-    const extraDeclarations = mcpDeclarationsForDef(def, allowSet);
-    const { messages: skillMessages, warnings: setupWarnings } = skillMessagesForDef(def);
-    recordCodexRawReplayDiagnostic({
-      event: "agent_loop_start",
-      subagentType: invocation.subagentType,
-      provider: subCtx.provider,
-      model: subCtx.model,
-      sessionId: subCtx.sessionId,
-    });
-    return runForkLoopExternal({
-      ctx: subCtx,
-      name: def.name,
-      body,
-      allowSet,
-      prompt: invocation.prompt,
-      description: invocation.description,
-      sink: ctx.eventSink,
-      parentToolCallId: invocation.parentToolCallId,
-      agentId: invocation.subagentType,
-      ...(invocation.forkId !== undefined ? { forkId: invocation.forkId } : {}),
-      extraDeclarations,
-      skillMessages,
-      ...(setupWarnings.length > 0 ? { setupWarnings } : {}),
-      agentHooks: def.hooks ?? null,
-      allowedAgentTypes,
-      allowNestedAgents: true,
-      ...(shouldAvoidPermissionPrompts ? { shouldAvoidPermissionPrompts: true } : {}),
-      inlineMcpServers: def.mcpServers,
-      ...(def.maxTurns !== undefined ? { maxTurns: def.maxTurns } : {}),
-      ...((invocation.permissionMode ?? def.permissionMode)
-        ? { permissionMode: invocation.permissionMode ?? def.permissionMode }
-        : {}),
-      ...(invocation.permissionMode === undefined && def.permissionMode !== undefined
-        ? { permissionModeIsDefinitionPinned: true }
-        : {}),
-      ...(invocation.isolation !== undefined ? { isolation: invocation.isolation } : {}),
-    });
+  const subCtx: RequestContext = {
+    ...withEffortOverride(resolvedOverride.ctx, invocation.effortOverride),
+    suppressThinkingSummary: true,
+    agentType: invocation.subagentType,
+    agentTypeIsBuiltin: registered.scope === "builtin",
   };
-
-  const result = await runResolved(resolvedOverride.ctx);
-  const reroute = quotaRerouteForInvocation(resolvedOverride.ctx, invocation, result);
-  if (reroute === undefined) return addTierClampNotice(result);
-  const rerouted = resolveToolTierQuotaReroute(
-    resolvedOverride.ctx,
-    reroute.tier,
-    reroute.provider,
-  );
-  if (!rerouted.ok) {
-    // Only the disabled-fallback refusal is surfaced; a resolution failure with
-    // fallback enabled keeps the original quota output untouched, as before.
-    if (rerouted.gated === true) {
-      return addTierClampNotice({ ...result, output: `${result.output}\n\n${rerouted.error}` });
-    }
-    return addTierClampNotice(result);
-  }
-  return addTierClampNotice(await runResolved(rerouted.ctx));
+  const allowSet = resolveAllowSetForFork(def, "subagent", subCtx);
+  const extraDeclarations = mcpDeclarationsForDef(def, allowSet);
+  const { messages: skillMessages, warnings: setupWarnings } = skillMessagesForDef(def);
+  recordCodexRawReplayDiagnostic({
+    event: "agent_loop_start",
+    subagentType: invocation.subagentType,
+    provider: subCtx.provider,
+    model: subCtx.model,
+    sessionId: subCtx.sessionId,
+  });
+  return runForkLoopExternal({
+    ctx: subCtx,
+    name: def.name,
+    body,
+    allowSet,
+    prompt: invocation.prompt,
+    description: invocation.description,
+    sink: ctx.eventSink,
+    parentToolCallId: invocation.parentToolCallId,
+    agentId: invocation.subagentType,
+    ...(invocation.forkId !== undefined ? { forkId: invocation.forkId } : {}),
+    extraDeclarations,
+    skillMessages,
+    ...(setupWarnings.length > 0 ? { setupWarnings } : {}),
+    agentHooks: def.hooks ?? null,
+    allowedAgentTypes,
+    allowNestedAgents: true,
+    ...(shouldAvoidPermissionPrompts ? { shouldAvoidPermissionPrompts: true } : {}),
+    inlineMcpServers: def.mcpServers,
+    ...(def.maxTurns !== undefined ? { maxTurns: def.maxTurns } : {}),
+    ...((invocation.permissionMode ?? def.permissionMode)
+      ? { permissionMode: invocation.permissionMode ?? def.permissionMode }
+      : {}),
+    ...(invocation.permissionMode === undefined && def.permissionMode !== undefined
+      ? { permissionModeIsDefinitionPinned: true }
+      : {}),
+    ...(invocation.isolation !== undefined ? { isolation: invocation.isolation } : {}),
+  });
 }
 
 export async function dispatchSkillFork(args: SkillForkInvocation): Promise<SubagentResult> {
   if (!isRootAgentRun(args.ctx)) {
     return { output: nestedForkUnavailableMessage, isError: true };
   }
-  const refusal = inheritedRouteRefusal(args.ctx);
+  const refusal = await decideLaunchOnFreshQuota(
+    () => inheritedRouteRefusal(args.ctx),
+    args.ctx.abortSignal,
+  );
   if (refusal !== null) return { output: refusal, isError: true };
   return runWithPermissionResolver(args.permissionResolver, () =>
-    runForkLoopExternal({
-      ctx: { ...args.ctx, suppressThinkingSummary: true },
-      name: args.name,
-      body: args.body,
-      allowSet: resolveDefaultAllowSetForFork("subagent", args.ctx),
-      prompt: `<command-name>${args.name}</command-name>\n${args.prompt}`,
-      sink: args.ctx.eventSink,
-      parentToolCallId: args.parentToolCallId,
-      agentId: args.name,
-    }),
+    runForkLoopExternal(buildSkillForkSpec(args)),
   );
+}
+
+/**
+ * The one place that decides what a skill's agent starts from. A skill that
+ * asks for the conversation, run where there is one, becomes a fork of it: the
+ * parent's system prompt, tools and messages, then the command and its
+ * instructions as the last user message, so its first request reads the
+ * parent's cached prefix. Every other skill starts from its instructions alone.
+ */
+export function buildSkillForkSpec(args: SkillForkInvocation): ForkSpec {
+  const conversation = args.conversation ?? [];
+  if (args.forkStart === "conversation" && hasConversationTurn(conversation)) {
+    const fork = buildForkSpec(
+      {
+        directive: `${commandInvocationHeader({ name: args.name, args: args.args })}${args.body}`,
+        name: args.name,
+        parentToolCallId: args.parentToolCallId,
+        ...(args.forkId !== undefined ? { forkId: args.forkId } : {}),
+        openCallResult: SKILL_FORK_PLACEHOLDER_RESULT,
+      },
+      args.ctx,
+      snapshotMessages([...conversation]) ?? [],
+    );
+    // The parent's tools stay declared for its cached prefix; a call outside
+    // what a skill's agent may run is refused when it is made.
+    return { ...fork, allowSet: skillAgentTools(args.ctx) };
+  }
+  return {
+    ctx: { ...args.ctx, suppressThinkingSummary: true },
+    name: args.name,
+    body: args.body,
+    allowSet: resolveDefaultAllowSetForFork("subagent", args.ctx),
+    prompt: commandForkPrompt({ name: args.name, args: args.args }),
+    sink: args.ctx.eventSink,
+    parentToolCallId: args.parentToolCallId,
+    agentId: args.name,
+    ...(args.forkId !== undefined ? { forkId: args.forkId } : {}),
+  };
+}
+
+/** What a skill's agent may run: an agent's tools, without spawning agents of its own. */
+function skillAgentTools(ctx: RequestContext): Set<string> {
+  const tools = resolveDefaultAllowSetForFork("subagent", ctx);
+  tools.delete("Agent");
+  return tools;
 }
 
 export async function dispatchFork(
@@ -210,9 +229,13 @@ export async function dispatchFork(
   // approval prompt, and the pin all name the route the fork actually runs.
   const authorized = await authorizeForkSpawnRoute(invocation.route, ctx);
   if (!authorized.ok) return { output: authorized.error, isError: true };
-  const refusal = inheritedRouteRefusal(authorized.ctx);
+  const refusal = await decideLaunchOnFreshQuota(
+    () => inheritedRouteRefusal(authorized.ctx),
+    authorized.ctx.abortSignal,
+  );
   if (refusal !== null) return { output: refusal, isError: true };
   if (invocation.runInBackground === true) {
+    if (invocation.forkId) setRoute(invocation.forkId, agentRunRoute(authorized.ctx));
     ctx.backgroundController?.signal();
   }
   return runForkLoopExternal(buildForkSpec(invocation, authorized.ctx, parent));
@@ -226,7 +249,11 @@ export function buildForkSpec(
   ctx: RequestContext,
   parent: readonly import("@/kernel/std/types/message.ts").Message[],
 ): ForkSpec {
-  const initialMessages = assembleForkMessages(invocation.directive, parent);
+  const initialMessages = assembleForkMessages(
+    invocation.directive,
+    parent,
+    invocation.openCallResult,
+  );
   const forkName = invocation.name && invocation.name.length > 0 ? invocation.name : "fork";
   const forkCtx = withLiveBrokerEffort(ctx);
   return {

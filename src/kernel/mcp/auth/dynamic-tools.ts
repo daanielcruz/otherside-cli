@@ -1,9 +1,12 @@
+import { openSessionClient } from "@/kernel/mcp/client/registry.ts";
 import { resolveAuthHeader } from "@/kernel/mcp/oauth/credentials.ts";
+import { describeMcpError } from "@/kernel/mcp/oauth/errors.ts";
 import { startOAuthFlow } from "@/kernel/mcp/oauth/flow.ts";
 import type { McpServerConfig, RemoteServerConfig } from "@/kernel/mcp/protocol/types.ts";
 import { parseWireToolName, wireToolName } from "@/kernel/mcp/protocol/wire-name.ts";
 import { hasManualAuthHeader } from "@/kernel/mcp/transport/headers.ts";
 import type { ToolHandler } from "@/kernel/std/tool-contract.ts";
+import type { ToolCall, ToolResult } from "@/kernel/std/types/message.ts";
 
 const AUTHENTICATE_TOOL_KIND = "authenticate";
 const COMPLETE_AUTHENTICATION_TOOL_KIND = "complete_authentication";
@@ -22,6 +25,43 @@ export function isMcpAuthToolName(name: string): boolean {
   return tool === AUTHENTICATE_TOOL_KIND || tool === COMPLETE_AUTHENTICATION_TOOL_KIND;
 }
 
+export function mcpAuthenticationCompleteResult(
+  call: ToolCall,
+  serverName: string,
+  toolNames: readonly string[],
+): ToolResult {
+  const available = toolNames.length > 0 ? ` Available tools: ${toolNames.join(", ")}.` : "";
+  return {
+    tool_use_id: call.id,
+    content: JSON.stringify({
+      status: "success",
+      message: `MCP server "${serverName}" is already authenticated and connected. Its tools are now available.${available}`,
+    }),
+  };
+}
+
+function connectedAuthResult(
+  call: ToolCall,
+  serverName: string,
+  config: McpServerConfig,
+): Promise<ToolResult> | null {
+  const client = openSessionClient(serverName, config);
+  if (!client) return null;
+  return client.listTools().then(
+    (tools) =>
+      mcpAuthenticationCompleteResult(
+        call,
+        serverName,
+        tools.map((tool) => wireToolName(serverName, tool.name)),
+      ),
+    (error: unknown) => ({
+      tool_use_id: call.id,
+      content: `MCP server "${serverName}" is connected, but its tools could not be listed: ${describeMcpError(serverName, error)}`,
+      is_error: true,
+    }),
+  );
+}
+
 function buildAuthDescription(serverName: string, location: string): string {
   return (
     `The \`${serverName}\` MCP server (${location}) is installed but requires authentication. ` +
@@ -34,13 +74,13 @@ function buildCompleteAuthDescription(serverName: string): string {
   const authToolName = wireToolName(serverName, "authenticate");
   return (
     `Complete an in-progress OAuth flow for the \`${serverName}\` MCP server by submitting the callback URL. Call \`${authToolName}\` first to start the flow and get the authorization URL. ` +
-    "After the user authorizes in their browser, the browser is redirected to a `http://localhost:<port>/callback?code=...&state=...` URL — " +
+    "After the user authorizes in their browser, the browser is redirected to a `http://127.0.0.1:<port>/oauth/callback?code=...&state=...` URL — " +
     "on remote sessions that page fails to load, but the URL in the address bar is still valid. Pass that full URL here as `callback_url`."
   );
 }
 
 interface InFlightFlow {
-  submitCode: (code: string) => void;
+  submitCallbackUrl: (callbackUrl: string) => void;
   done: Promise<{ kind: string; reason?: string }>;
 }
 
@@ -77,6 +117,8 @@ export function createMcpAuthToolPair(
     },
     isConcurrencySafe: false,
     async run(call, _ctx) {
+      const connected = connectedAuthResult(call, serverName, config);
+      if (connected) return connected;
       if (config.type !== "http" && config.type !== "sse") {
         return {
           tool_use_id: call.id,
@@ -94,7 +136,13 @@ export function createMcpAuthToolPair(
         };
       }
       try {
-        const result = await startOAuthFlow({ serverName, baseUrl: url });
+        const result = await startOAuthFlow({
+          serverName,
+          baseUrl: url,
+          ...(config.oauthScopes ? { scope: config.oauthScopes } : {}),
+          ...(config.oauth?.clientId ? { clientId: config.oauth.clientId } : {}),
+          ...(config.oauth?.callbackPort ? { callbackPort: config.oauth.callbackPort } : {}),
+        });
         // Outcomes reach the model through the complete_authentication result
         // that awaits this promise; nothing else reports them.
         const done = result.done.then(async (outcome) => {
@@ -103,11 +151,11 @@ export function createMcpAuthToolPair(
             await refreshAuthenticatedServer({ serverName, config, cwd: _ctx.cwd });
             return outcome;
           } catch (error) {
-            const reason = error instanceof Error ? error.message : String(error);
+            const reason = describeMcpError(serverName, error);
             return { kind: "refresh-failed", reason: `tools could not refresh: ${reason}` };
           }
         });
-        const flow = { submitCode: result.submitCode, done };
+        const flow = { submitCallbackUrl: result.submitCallbackUrl, done };
         inFlightFlows.set(serverName, flow);
         void done.finally(() => {
           if (inFlightFlows.get(serverName) === flow) inFlightFlows.delete(serverName);
@@ -123,7 +171,7 @@ export function createMcpAuthToolPair(
       } catch (e) {
         return {
           tool_use_id: call.id,
-          content: `Failed to start OAuth flow for ${serverName}: ${(e as Error).message}. Ask the user to run /mcp and authenticate manually.`,
+          content: `Failed to start OAuth flow for ${serverName}: ${describeMcpError(serverName, e)}. Ask the user to run /mcp and authenticate manually.`,
           is_error: true,
         };
       }
@@ -141,7 +189,7 @@ export function createMcpAuthToolPair(
           callback_url: {
             type: "string",
             description:
-              "The full callback URL from the browser address bar after authorizing, e.g. http://localhost:<port>/callback?code=...&state=...",
+              "The full callback URL from the browser address bar after authorizing, e.g. http://127.0.0.1:<port>/oauth/callback?code=...&state=...",
           },
         },
         required: ["callback_url"],
@@ -150,6 +198,8 @@ export function createMcpAuthToolPair(
     },
     isConcurrencySafe: false,
     async run(call, _ctx) {
+      const connected = connectedAuthResult(call, serverName, config);
+      if (connected) return connected;
       const input = (call.input ?? {}) as { callback_url?: unknown };
       const callbackUrl = typeof input.callback_url === "string" ? input.callback_url : null;
       if (!callbackUrl) {
@@ -185,7 +235,7 @@ export function createMcpAuthToolPair(
         };
       }
       try {
-        flow.submitCode(callbackUrl);
+        flow.submitCallbackUrl(callbackUrl);
         const outcome = await flow.done;
         if (outcome.kind === "saved") {
           return {

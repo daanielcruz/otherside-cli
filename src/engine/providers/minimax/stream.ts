@@ -1,3 +1,5 @@
+import { noteRequestSigner } from "@/engine/accounts/quota-account.ts";
+import { signInGuidance } from "@/engine/accounts/sign-in-guidance.ts";
 import { connectionHeaders, connectionInit } from "@/engine/providers/_shared/connection.ts";
 import {
   detectQuotaExhaustion,
@@ -5,7 +7,7 @@ import {
   parseRetryAfterHeader,
 } from "@/engine/providers/_shared/retry.ts";
 import { readResponseBody } from "@/engine/providers/_shared/stream-body.ts";
-import { currentApiKey as currentMinimaxApiKey } from "@/engine/providers/minimax/auth.ts";
+import { requestSigning } from "@/engine/providers/minimax/auth.ts";
 import {
   API_MESSAGES_URL as MINIMAX_MESSAGES_URL,
   authHeader as minimaxAuthHeader,
@@ -20,7 +22,8 @@ export const minimaxStream: StreamFn = async function* minimaxStreamFn(
   body: unknown,
   signal: AbortSignal,
 ): AsyncIterable<Uint8Array> {
-  const apiKey = await currentMinimaxApiKey();
+  const { signIn, apiKey, connection } = await requestSigning(ctx);
+  noteRequestSigner(ctx, "minimax", signIn);
   const fp = minimaxFingerprint(ctx);
 
   const headers: Record<string, string> = {
@@ -37,13 +40,14 @@ export const minimaxStream: StreamFn = async function* minimaxStreamFn(
     headers,
     body: JSON.stringify(body),
     signal,
+    ...connection,
     ...connectionInit(ctx),
   });
 
   if (resp.status === 401) {
     const text = await resp.text().catch(() => "");
     throw new Error(
-      `HTTP 401 from minimax /anthropic/v1/messages: ${truncateEllipsis(text, 300)} — run \`otherside login --provider minimax\``,
+      `HTTP 401 from minimax /anthropic/v1/messages: ${truncateEllipsis(text, 300)} — ${signInGuidance("minimax")}`,
     );
   }
   if (!resp.ok) {

@@ -1,6 +1,8 @@
 import { getActiveSessionId } from "@/engine/background/tasks/output-files.ts";
 import { formatGoalStatusBar } from "@/engine/queue/runtime.ts";
 import { getActiveGoal } from "@/engine/queue/state.ts";
+import { type ProviderId, providerDisplayName } from "@/kernel/std/types/provider-ids.ts";
+import { RightNoticeKey } from "@/store/app-store/right-region-notices.ts";
 import {
   type NoticeTone,
   type RightRegionSegment,
@@ -38,7 +40,6 @@ function toneColor(tone: NoticeTone): ColorValue {
   if (tone === "warning") return Color.warning;
   if (tone === "success") return Color.success;
   if (tone === "primary") return Color.primaryGlow;
-  if (tone === "design") return Color.designSession;
   return Color.muted;
 }
 
@@ -146,28 +147,76 @@ function activeGoal(): ReturnType<typeof getActiveGoal> {
   return sessionId === null ? undefined : getActiveGoal(sessionId);
 }
 
+export interface StatusLineRightOptions {
+  /** Provider whose left-hand badge names an extra sign-in (`[Provider₂]`). */
+  extraSignInProvider?: ProviderId;
+  /** When viewing a subagent, its own active context tokens replace the leader's counter and context notices. */
+  threadTokens?: number;
+}
+
+function isOtherSignInQuotaSegment(
+  segment: RightRegionSegment,
+  extraSignInProvider: ProviderId | undefined,
+): boolean {
+  if (extraSignInProvider === undefined || segment.key !== RightNoticeKey.quota) return false;
+  const label = `[${providerDisplayName(extraSignInProvider)}]`;
+  if (segment.text.startsWith(label)) return true;
+  return !segment.text.startsWith("[");
+}
+
 /**
  * Right side of the model/context row: a transient warning takes it alone for as long
  * as it lives — quota, usage, voice — and when none is up the lasting readout and the
  * session token total have it. Exactly one row, so the chrome never grows a third.
  */
-export function buildStatusLineRight(state: AppState, maxWidth: number): string {
+export function buildStatusLineRight(
+  state: AppState,
+  maxWidth: number,
+  options?: StatusLineRightOptions,
+): string {
   if (maxWidth <= 0) return "";
 
   const now = Date.now();
   const view = selectRightRegionView(state.rightRegion, now, "statusline");
-  if (view.ephemeral.length > 0) {
-    return joinPieces(fromStoreSegments(view.ephemeral, now), maxWidth);
+  const ephemeral = view.ephemeral.filter(
+    (segment) => !isOtherSignInQuotaSegment(segment, options?.extraSignInProvider),
+  );
+  if (ephemeral.length > 0) {
+    return joinPieces(fromStoreSegments(ephemeral, now), maxWidth);
   }
 
-  const pieces: StyledPiece[] = view.persistent.map((segment) => ({
-    text: segment.text,
-    tone: segment.tone,
-    bold: segment.bold,
-    dim: segment.dim,
-    dimSuffix: segment.dimSuffix,
-    dropFirst: segment.key === "tokens",
-  }));
+  const pieces: StyledPiece[] = [];
+  const threadTokens = options?.threadTokens;
+  const forAgent = threadTokens !== undefined;
+  for (const segment of view.persistent) {
+    if (
+      forAgent &&
+      (segment.key === RightNoticeKey.context || segment.key === RightNoticeKey.autoCompact)
+    ) {
+      continue;
+    }
+    if (forAgent && segment.key === "tokens") {
+      if (threadTokens > 0) {
+        pieces.push({
+          text: `${threadTokens} tokens`,
+          tone: segment.tone,
+          bold: segment.bold,
+          dim: segment.dim,
+          dimSuffix: segment.dimSuffix,
+          dropFirst: true,
+        });
+      }
+      continue;
+    }
+    pieces.push({
+      text: segment.text,
+      tone: segment.tone,
+      bold: segment.bold,
+      dim: segment.dim,
+      dimSuffix: segment.dimSuffix,
+      dropFirst: segment.key === "tokens",
+    });
+  }
   return joinPieces(pieces, maxWidth);
 }
 

@@ -13,7 +13,7 @@ const RECORD: AssistantMessageRecord = {
   thinking: "reasoning",
   thinkingSignature: "B".repeat(420),
   provider: "anthropic",
-  model: "claude-fable-5-1",
+  model: "claude-fable-5-2",
   producedAccount: "acct-uuid-1",
 };
 
@@ -59,7 +59,10 @@ describe("producedAccount persistence round-trip", () => {
     expect(JSON.parse(line)).toMatchObject({ toolUseResult: { ok: true } });
   });
 
-  it("preserves PDF blocks through record serialization, reload, and native translation", () => {
+  it.each([
+    1,
+    null,
+  ])("preserves PDF bytes with page count %s through serialization, reload, and native translation", (pageCount) => {
     const records: SessionRecord[] = [
       {
         type: "tool_call",
@@ -77,7 +80,7 @@ describe("producedAccount persistence round-trip", () => {
             type: "pdf",
             source: { type: "base64", media_type: "application/pdf", data: "cGRm" },
             filename: "report.pdf",
-            pageCount: 1,
+            pageCount,
             bytes: 3,
           },
         ],
@@ -104,7 +107,7 @@ describe("producedAccount persistence round-trip", () => {
             type: "pdf",
             source: { type: "base64", media_type: "application/pdf", data: "cGRm" },
             filename: "report.pdf",
-            pageCount: 1,
+            pageCount,
             bytes: 3,
           },
         ],
@@ -127,5 +130,41 @@ describe("producedAccount persistence round-trip", () => {
         ],
       },
     ]);
+  });
+
+  it.each([
+    undefined,
+    "3",
+    false,
+    {},
+  ])("does not restore a PDF with invalid page count %s", (pageCount) => {
+    const messages = sessionRecordsToMessages([
+      {
+        type: "tool_call",
+        ts: "2026-07-02T12:00:00.000Z",
+        call_id: "pdf-invalid-count",
+        tool_name: "Read",
+        args: { file_path: "/work/report.pdf" },
+      },
+      {
+        type: "tool_result",
+        ts: "2026-07-02T12:00:01.000Z",
+        call_id: "pdf-invalid-count",
+        result: [
+          {
+            type: "pdf",
+            source: { type: "base64", media_type: "application/pdf", data: "cGRm" },
+            filename: "report.pdf",
+            ...(pageCount !== undefined ? { pageCount } : {}),
+            bytes: 3,
+          },
+        ],
+        is_error: false,
+      },
+    ]);
+    const result = messages[1]?.content[0];
+    expect(result?.type).toBe("tool_result");
+    if (result?.type !== "tool_result") throw new Error("Expected tool result");
+    expect(typeof result.content).toBe("string");
   });
 });

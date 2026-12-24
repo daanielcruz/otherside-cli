@@ -217,15 +217,15 @@ describe("nested agent lifecycle behavior", () => {
       releaseOwner();
       expect(get(child.id)).toBeUndefined();
       expect(notifications(child.id)[0]?.target).toBe("both");
-      expect(emitQueue.drainForBoundary("turn_start").notificationTexts).toHaveLength(1);
-      expect(emitQueue.drainForBoundary("turn_start").notificationTexts).toHaveLength(0);
+      expect(emitQueue.drainForBoundary("turn_start").notifications).toHaveLength(1);
+      expect(emitQueue.drainForBoundary("turn_start").notifications).toHaveLength(0);
       expect(
         cancelTaskTree(taskRunRef(parent), {
           reason: "parent cancelled",
           suppressRootNotification: true,
         }),
       ).toBe(true);
-      expect(emitQueue.drainForBoundary("turn_start").notificationTexts).toHaveLength(0);
+      expect(emitQueue.drainForBoundary("turn_start").notifications).toHaveLength(0);
     }
   });
 
@@ -256,7 +256,7 @@ describe("nested agent lifecycle behavior", () => {
 
     releaseOwner();
     expect(notifications(child.id)).toHaveLength(0);
-    expect(emitQueue.drainForBoundary("turn_start").notificationTexts).toHaveLength(0);
+    expect(emitQueue.drainForBoundary("turn_start").notifications).toHaveLength(0);
     await Bun.sleep(15);
     expect(get(child.id)).toBeUndefined();
   });
@@ -290,8 +290,8 @@ describe("nested agent lifecycle behavior", () => {
     releaseOwner();
     expect(get(child.id)?.terminalNotification).toBe("main");
     expect(notifications(child.id)[0]?.target).toBe("both");
-    expect(emitQueue.drainForBoundary("turn_start").notificationTexts).toHaveLength(1);
-    expect(emitQueue.drainForBoundary("turn_start").notificationTexts).toHaveLength(0);
+    expect(emitQueue.drainForBoundary("turn_start").notifications).toHaveLength(1);
+    expect(emitQueue.drainForBoundary("turn_start").notifications).toHaveLength(0);
     await Bun.sleep(15);
     expect(get(child.id)).toBeUndefined();
   });
@@ -317,7 +317,7 @@ describe("nested agent lifecycle behavior", () => {
     releaseChildOwner();
     releaseRootOwner();
     expect(notifications(grandchild.id)).toHaveLength(0);
-    expect(emitQueue.drainForBoundary("turn_start").notificationTexts).toHaveLength(0);
+    expect(emitQueue.drainForBoundary("turn_start").notifications).toHaveLength(0);
 
     const unreadRootOwner = registerForkOwner("root-fork-unread");
     const unreadChildOwner = registerForkOwner("child-fork-unread");
@@ -342,8 +342,8 @@ describe("nested agent lifecycle behavior", () => {
     expect(get(unreadGrandchild.id)?.terminalNotification).toBe("main");
     expect(notifications(unreadGrandchild.id)[0]?.target).toBe("both");
     expect(emitQueue.takeForOwner("root-fork-unread")).toHaveLength(0);
-    expect(emitQueue.drainForBoundary("turn_start").notificationTexts).toHaveLength(1);
-    expect(emitQueue.drainForBoundary("turn_start").notificationTexts).toHaveLength(0);
+    expect(emitQueue.drainForBoundary("turn_start").notifications).toHaveLength(1);
+    expect(emitQueue.drainForBoundary("turn_start").notifications).toHaveLength(0);
     unreadRootOwner();
   });
 

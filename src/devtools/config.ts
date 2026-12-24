@@ -4,34 +4,50 @@ const CONFIG_ENV = "OTHERSIDE_DEVTOOLS_CONFIG";
 const SECRET_NAME = /(API_?KEY|AUTH|CREDENTIAL|PASSWORD|SECRET|TOKEN)/i;
 const ENV_NAME = /^(OTHERSIDE_|BASH_|TASK_|MAX_|ENABLE_|DISABLE_)[A-Z0-9_]+$/;
 
-export type ProviderDevtoolId =
-  | "anthropic"
-  | "antigravity"
-  | "codex"
-  | "deepseek"
-  | "glm"
-  | "kimi"
-  | "minimax"
-  | "openai"
-  | "xai";
+const PROVIDER_DEVTOOL_IDS = [
+  "anthropic",
+  "antigravity",
+  "codex",
+  "deepseek",
+  "zai",
+  "kimi",
+  "minimax",
+  "openai",
+  "opencode-go",
+  "xai",
+] as const;
 
-export type ProviderEndpointName =
-  | "authorize"
-  | "balance"
-  | "base"
-  | "countTokens"
-  | "images"
-  | "messages"
-  | "models"
-  | "profile"
-  | "responses"
-  | "responsesWs"
-  | "search"
-  | "token"
-  | "usage"
-  | "voice"
-  | "voiceCalls"
-  | "userinfo";
+export type ProviderDevtoolId = (typeof PROVIDER_DEVTOOL_IDS)[number];
+const PROVIDER_DEVTOOL_ID_SET: ReadonlySet<string> = new Set(PROVIDER_DEVTOOL_IDS);
+
+const PROVIDER_ENDPOINT_NAMES = [
+  "authorize",
+  "balance",
+  "base",
+  "countTokens",
+  "images",
+  "loginStart",
+  "loginPoll",
+  "messages",
+  "models",
+  "orgs",
+  "platform",
+  "profile",
+  "responses",
+  "responsesWs",
+  "revoke",
+  "search",
+  "token",
+  "usage",
+  "voice",
+  "voiceCall",
+  "voiceCalls",
+  "voiceLive",
+  "screenAgent",
+  "userinfo",
+] as const;
+export type ProviderEndpointName = (typeof PROVIDER_ENDPOINT_NAMES)[number];
+const PROVIDER_ENDPOINT_NAME_SET: ReadonlySet<string> = new Set(PROVIDER_ENDPOINT_NAMES);
 
 interface DevtoolsConfig {
   version: 1;
@@ -139,36 +155,9 @@ function isObject(value: unknown): value is Record<string, unknown> {
 }
 
 function isProvider(value: string): value is ProviderDevtoolId {
-  return [
-    "anthropic",
-    "antigravity",
-    "codex",
-    "deepseek",
-    "glm",
-    "kimi",
-    "minimax",
-    "openai",
-    "xai",
-  ].includes(value);
+  return PROVIDER_DEVTOOL_ID_SET.has(value);
 }
 
 function isEndpoint(value: string): value is ProviderEndpointName {
-  return [
-    "authorize",
-    "balance",
-    "base",
-    "countTokens",
-    "images",
-    "messages",
-    "models",
-    "profile",
-    "responses",
-    "responsesWs",
-    "search",
-    "token",
-    "usage",
-    "voice",
-    "voiceCalls",
-    "userinfo",
-  ].includes(value);
+  return PROVIDER_ENDPOINT_NAME_SET.has(value);
 }

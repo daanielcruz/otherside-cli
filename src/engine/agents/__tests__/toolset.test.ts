@@ -83,7 +83,7 @@ describe("resolveToolsetFor", () => {
     spawnDepth: 0,
   };
 
-  it("keeps planning tasks out of ordinary async agents", () => {
+  it("keeps TaskStop in ordinary async agents and omits removed checklist tools", () => {
     const tools = resolveToolsetFor("subagent", ctx);
 
     expect(tools).toContain("TaskStop");
@@ -93,17 +93,16 @@ describe("resolveToolsetFor", () => {
     expect(tools).not.toContain("TaskUpdate");
   });
 
-  it("gives workflow workers the synchronous pool: planning tasks in, Agent and TaskOutput out", () => {
+  it("gives workflow workers the synchronous pool without Agent or removed checklist tools", () => {
     const tools = resolveToolsetFor("workflow", ctx);
 
-    expect(tools).toContain("TaskCreate");
-    expect(tools).toContain("TaskGet");
-    expect(tools).toContain("TaskList");
     expect(tools).toContain("TaskStop");
-    expect(tools).toContain("TaskUpdate");
+    expect(tools).not.toContain("TaskCreate");
+    expect(tools).not.toContain("TaskGet");
+    expect(tools).not.toContain("TaskList");
+    expect(tools).not.toContain("TaskUpdate");
     // Synchronous filter: tools outside the async allowlist survive too.
     expect(tools).toContain("CronCreate");
-    expect(tools).not.toContain("TaskOutput");
     expect(tools).not.toContain("Agent");
     expect(tools).not.toContain("Workflow");
     expect(tools).not.toContain("AskUserQuestion");

@@ -69,9 +69,8 @@ export function clientHeaders(): Record<string, string> {
   };
 }
 
-// The exact header set the grok-cli sends to the chat proxy /responses endpoint.
-// The x-grok-{conv,req,session,agent}-id fields ride empty on a fresh turn.
-export function inferenceHeaders(bearer: string): Record<string, string> {
+// Conversation affinity follows the session; a prompt id spans its tool-loop requests.
+export function inferenceHeaders(bearer: string, ctx?: RequestContext): Record<string, string> {
   return {
     "Content-Type": "application/json",
     Accept: "text/event-stream",
@@ -81,9 +80,9 @@ export function inferenceHeaders(bearer: string): Record<string, string> {
     "x-grok-client-version": GROK_CLIENT_VERSION,
     "x-grok-client-identifier": GROK_CLIENT_IDENTIFIER,
     "x-grok-model-override": GROK_PRODUCT_TAG,
-    "x-grok-conv-id": "",
-    "x-grok-req-id": "",
-    "x-grok-session-id": "",
+    "x-grok-conv-id": ctx?.sessionId ?? "",
+    "x-grok-req-id": ctx?.turnId ?? "",
+    "x-grok-session-id": ctx?.sessionId ?? "",
     "x-grok-agent-id": "",
     "User-Agent": userAgent(),
   };

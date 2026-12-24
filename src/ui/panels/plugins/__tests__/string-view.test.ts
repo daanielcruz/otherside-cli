@@ -1,10 +1,9 @@
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import chalk from "chalk";
 import {
-  _markOfficialCheckoutUnavailableForTesting,
   _resetOfficialCatalogForTesting,
   addMarketplace,
   OFFICIAL_MARKETPLACE_NAME,
@@ -20,9 +19,13 @@ import {
   replaceSnapshot as replaceSkillSnapshot,
   snapshot as skillSnapshot,
 } from "@/engine/skills/registry.ts";
+import { type IsolatedTestEnv, isolateTestEnv } from "@/kernel/std/testing/isolate-env.ts";
+import { removeScratch } from "@/kernel/std/testing/remove-scratch.ts";
 import type { KeyEventData } from "@/terminal-runtime/input/key-decoder.ts";
+import { stringWidth } from "@/terminal-runtime/text/cell-width.js";
 import { renderTextWithStyles } from "@/terminal-runtime/text/color-codes.js";
 import { stripAnsi } from "@/terminal-runtime/text/presentation-sequences.js";
+import { discoverDetailView } from "@/ui/panels/plugins/discover-detail.ts";
 import { renderAddMarketplace } from "@/ui/panels/plugins/panel-render.ts";
 import {
   initialPanelState,
@@ -44,6 +47,7 @@ const TERMINAL_ROWS = 40;
 const originalColorLevel = chalk.level;
 const originalSkills = skillSnapshot();
 let marketplaceDir = "";
+let isolatedEnv: IsolatedTestEnv | undefined;
 
 // The panel reads geometry from its mount context and its config loads go
 // through the io seam, so the rig never touches process.stdout or real config.
@@ -65,6 +69,15 @@ function testPanel(
   return panel;
 }
 
+/** A panel whose mount-time catalog read has settled, so Discover shows its list. */
+async function settledTestPanel(
+  terminalRows = TERMINAL_ROWS,
+): Promise<ReturnType<typeof createPluginsPanel>> {
+  const panel = testPanel(() => {}, terminalRows);
+  await Bun.sleep(0);
+  return panel;
+}
+
 function pluginName(index: number): string {
   return `plugin-${String(index + 1).padStart(2, "0")}`;
 }
@@ -74,10 +87,8 @@ function skillName(index: number): string {
 }
 
 beforeAll(async () => {
+  isolatedEnv = isolateTestEnv({ prefix: "otherside-plugins-string-view-" });
   chalk.level = 3;
-  // Never attempt the official-marketplace network bootstrap from a test.
-  _markOfficialCheckoutUnavailableForTesting();
-
   marketplaceDir = mkdtempSync(join(tmpdir(), "plugins-panel-test-"));
   mkdirSync(join(marketplaceDir, ".claude-plugin"), { recursive: true });
   writeFileSync(
@@ -116,8 +127,10 @@ afterAll(() => {
   chalk.level = originalColorLevel;
   replaceSkillSnapshot(originalSkills);
   removeKnownMarketplace(MARKETPLACE_NAME);
-  rmSync(marketplaceDir, { recursive: true, force: true });
+  removeScratch(marketplaceDir);
   _resetOfficialCatalogForTesting();
+  isolatedEnv?.restore();
+  isolatedEnv = undefined;
 });
 
 function key(name: string, overrides: Partial<KeyEventData> = {}): KeyEventData {
@@ -169,8 +182,8 @@ function headerRowOf(lines: string[]): string {
 }
 
 describe("plugins panel windows", () => {
-  it("windows the discover list to five items with dim markers and the (N/M) counter", () => {
-    const panel = testPanel();
+  it("windows the discover list to five items with dim markers and the (N/M) counter", async () => {
+    const panel = await settledTestPanel();
     const lines = panel.render(WIDTH);
     const plain = lines.map(stripAnsi);
 
@@ -185,8 +198,8 @@ describe("plugins panel windows", () => {
     expect(marker).toContain(renderTextWithStyles(" ↓ more below", { dim: true }));
   });
 
-  it("separates discover entries with a blank row and insets descriptions under the name", () => {
-    const panel = testPanel();
+  it("separates discover entries with a blank row and insets descriptions under the name", async () => {
+    const panel = await settledTestPanel();
     const plain = renderPlain(panel);
     const first = plain.findIndex((line) => line.includes(pluginName(0)));
     expect(plain[first + 1]).toContain(`    Test plugin 1`);
@@ -197,8 +210,8 @@ describe("plugins panel windows", () => {
     expect(plain[last + 2]?.trim()).toBe("↓ more below");
   });
 
-  it("fits the discover window and its guide inside the shared frame budget", () => {
-    const panel = testPanel(() => {}, 32);
+  it("fits the discover window and its guide inside the shared frame budget", async () => {
+    const panel = await settledTestPanel(32);
     const lines = panel.render(WIDTH);
     const plain = lines.map(stripAnsi);
 
@@ -220,8 +233,8 @@ describe("plugins panel windows", () => {
     expect(plain[header + 2]).toContain("╭");
   });
 
-  it("slides the discover window with the cursor and shows both markers mid-list", () => {
-    const panel = testPanel();
+  it("slides the discover window with the cursor and shows both markers mid-list", async () => {
+    const panel = await settledTestPanel();
     for (let presses = 0; presses < 7; presses++) panel.handleKey(key("down"));
     const plain = renderPlain(panel);
 
@@ -311,7 +324,7 @@ describe("plugins panel search", () => {
     const panel = testPanel();
     typeText(panel, pluginName(8));
     const plain = renderPlain(panel);
-    expect(plain.some((line) => line.includes("Discover plugins (1/1)"))).toBe(true);
+    expect(plain.some((line) => line.trim() === "Discover plugins")).toBe(true);
     expect(plain.some((line) => line.includes(pluginName(8)))).toBe(true);
     expect(plain.some((line) => line.includes(pluginName(0)))).toBe(false);
   });
@@ -429,6 +442,25 @@ function freshPanelState() {
   return initialPanelState({ commandResult: null, favorites: new Set() });
 }
 
+describe("plugin installation progress", () => {
+  it("replaces each scope choice with an installing label without adding a spinner row", () => {
+    const view = discoverDetailView({
+      item: {
+        marketplace: "fixture",
+        entry: { name: "sample", source: "./sample" },
+        installed: false,
+      },
+      contentWidth: 76,
+      optionIndex: 0,
+      installing: true,
+    });
+    const rows = view.body.map(stripAnsi);
+    expect(rows.filter((row) => row.includes("Installing…"))).toHaveLength(3);
+    expect(rows.some((row) => row.includes("Install for you"))).toBe(false);
+    expect(view.ownsBusy).toBe(true);
+  });
+});
+
 describe("marketplace add and remove flows", () => {
   function toMarketplacesTab(panel: ReturnType<typeof createPluginsPanel>): void {
     panel.handleKey(key("tab"));
@@ -448,6 +480,31 @@ describe("marketplace add and remove flows", () => {
     expect(busyLine?.trim().length).toBeGreaterThan("Adding marketplace to configuration…".length);
   });
 
+  it("lets Escape release focus while a marketplace request is pending", async () => {
+    const response = Promise.withResolvers<Response>();
+    const server = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => response.promise });
+    let closed = false;
+    const panel = testPanel(() => {
+      closed = true;
+      panel.unmount?.();
+    });
+    try {
+      toMarketplacesTab(panel);
+      panel.handleKey(key("a"));
+      typeText(panel, `http://127.0.0.1:${server.port}/marketplace.json`);
+      panel.handleKey(key("return"));
+      expect(renderPlain(panel).join("\n")).toContain("Adding marketplace");
+      panel.handleKey(key("escape"));
+      expect(closed).toBe(true);
+      response.resolve(new Response("fixture failure", { status: 500 }));
+      await Bun.sleep(20);
+    } finally {
+      response.resolve(new Response("fixture failure", { status: 500 }));
+      panel.unmount?.();
+      server.stop(true);
+    }
+  });
+
   it("keeps a blank margin row between the tab header and the remove confirmation", () => {
     const panel = testPanel();
     toMarketplacesTab(panel);
@@ -465,6 +522,47 @@ describe("marketplace add and remove flows", () => {
     expect(titleIndex).toBe(headerIndex + 2);
   });
 
+  it("the add form is a rounded box of its own under the /plugins line", () => {
+    const panel = testPanel();
+    toMarketplacesTab(panel);
+    panel.handleKey(key("a"));
+    typeText(panel, "owner/repo");
+    const plain = renderPlain(panel).map((line) => line.trimEnd());
+    const inner = WIDTH - 2;
+    const row = (text: string) => `│ ${text.padEnd(inner - 2)} │`;
+
+    expect(plain).toEqual([
+      "❯ /plugins",
+      `╭${"─".repeat(inner)}╮`,
+      row("Add Marketplace"),
+      row(""),
+      row("Enter marketplace source:"),
+      row("Examples:"),
+      row(" · owner/repo (GitHub)"),
+      row(" · git@github.com:owner/repo.git (SSH)"),
+      row(" · https://example.com/marketplace.json"),
+      row(" · ./path/to/marketplace"),
+      row(""),
+      row("owner/repo "),
+      `╰${"─".repeat(inner)}╯`,
+      "   Enter to add · Esc to cancel",
+      "",
+    ]);
+    expect(panel.render(WIDTH).join("\n")).toContain(renderTextWithStyles(" ", { inverse: true }));
+  });
+
+  it("a source longer than the field shows its end, so the caret stays in view", () => {
+    const panel = testPanel();
+    toMarketplacesTab(panel);
+    panel.handleKey(key("a"));
+    const source = `/fixture/${"deep/".repeat(30)}marketplace-end`;
+    typeText(panel, source);
+    const field = renderPlain(panel).find((line) => line.includes("marketplace-end"))!;
+
+    expect(field).toEndWith("marketplace-end  │");
+    expect(stringWidth(field)).toBe(WIDTH);
+  });
+
   it("a repeated Enter on a failing add settles back to the list without a stuck busy", async () => {
     const panel = testPanel();
     toMarketplacesTab(panel);
@@ -475,12 +573,16 @@ describe("marketplace add and remove flows", () => {
 
     for (let attempt = 0; attempt < 200; attempt++) {
       const plain = renderPlain(panel);
-      if (!plain.some((line) => line.includes("Add marketplace"))) break;
+      if (!plain.some((line) => line.includes("Add Marketplace"))) break;
       await Bun.sleep(1);
     }
     const plain = renderPlain(panel);
-    expect(plain.some((line) => line.includes("Add marketplace"))).toBe(false);
+    expect(plain.some((line) => line.includes("Add Marketplace"))).toBe(false);
     expect(plain.some((line) => line.includes("Adding marketplace"))).toBe(false);
+    expect(plain.some((line) => line.includes("path not found"))).toBe(true);
+    expect(plain.some((line) => line.includes("to continue"))).toBe(true);
+    panel.handleKey(key("escape"));
+    expect(renderPlain(panel).some((line) => line.includes("Manage marketplaces"))).toBe(true);
   });
 });
 
@@ -498,7 +600,7 @@ describe("marketplace browse", () => {
     throw new Error("test marketplace detail not reached");
   }
 
-  function withInstalledFirstPlugin(run: () => void): void {
+  async function withInstalledFirstPlugin(run: () => void | Promise<void>): Promise<void> {
     const before = pluginSnapshot();
     registerPlugin({
       name: pluginName(0),
@@ -507,15 +609,15 @@ describe("marketplace browse", () => {
       manifest: { name: pluginName(0), description: "Test plugin 1" },
     });
     try {
-      run();
+      await run();
     } finally {
       replacePluginSnapshot(before);
     }
   }
 
-  it("browses the whole marketplace catalogue, ticking what is already installed", () => {
-    withInstalledFirstPlugin(() => {
-      const panel = testPanel();
+  it("browses the whole marketplace catalogue, ticking what is already installed", async () => {
+    await withInstalledFirstPlugin(async () => {
+      const panel = await settledTestPanel();
       openTestMarketplaceDetail(panel);
       panel.handleKey(key("return"));
 
@@ -544,9 +646,9 @@ describe("marketplace browse", () => {
     });
   });
 
-  it("keeps installed plugins out of the unscoped discover feed", () => {
-    withInstalledFirstPlugin(() => {
-      const plain = renderPlain(testPanel());
+  it("keeps installed plugins out of the unscoped discover feed", async () => {
+    await withInstalledFirstPlugin(async () => {
+      const plain = renderPlain(await settledTestPanel());
       expect(plain.some((line) => line.includes("Discover plugins (1/8)"))).toBe(true);
       expect(plain.some((line) => line.includes(pluginName(0)))).toBe(false);
     });

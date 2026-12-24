@@ -74,10 +74,10 @@ function shortResetOrUnknown(resetsAt: number | string | null | undefined): stri
  * - Codex: primary|secondary (wire) → session|weekly; product window is weekly
  * - Kimi Code: "Weekly limit", "5h limit", duration labels from /usages
  * - MiniMax: "general · 5-hour", "video · weekly"
- * - Z.AI/GLM: "5-hour prompt pool", "Weekly quota", "MCP quota"
+ * - Z.AI: "5-hour prompt pool", "Weekly quota", "MCP quota"
  * - xAI: "Monthly credits"
  */
-function mapWindowOrFamilyLabel(label: string): string {
+export function mapWindowOrFamilyLabel(label: string): string {
   const raw = label.trim();
   if (raw.length === 0) return raw;
   let text = raw

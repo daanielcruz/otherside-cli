@@ -1,8 +1,20 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "bun:test";
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import chalk from "chalk";
+import { closeSessionSignIns, openSessionSignIns } from "@/engine/accounts/session-sign-in.ts";
+import {
+  clear as clearBackgroundTasks,
+  setRoute as setTaskRoute,
+  setUsageSnapshot,
+  startTask,
+} from "@/engine/background/tasks/background.ts";
 import { setTaskOutputSession } from "@/engine/background/tasks/output-files.ts";
 import { registerAllProviders } from "@/engine/providers/bootstrap.ts";
 import { clearActiveGoal, setActiveGoal } from "@/engine/queue/state.ts";
+import { removeScratch } from "@/kernel/std/testing/remove-scratch.ts";
+import { addExtraSignIn } from "@/kernel/storage/extra-sign-ins.ts";
 import type { BrokerState } from "@/store/app-store/broker.ts";
 import { appStore, dispatch } from "@/store/app-store/index.ts";
 import {
@@ -21,9 +33,10 @@ import {
   setPromptPasteExpandHint,
   setPromptSearch,
 } from "@/store/prompt/index.ts";
+import { voiceConversationActions } from "@/store/voice-conversation/index.ts";
 import { renderTextWithStyles } from "@/terminal-runtime/text/color-codes.js";
 import { stripAnsi } from "@/terminal-runtime/text/presentation-sequences.js";
-import { resetOrchestrationNoticeState } from "@/ui/chrome/status/line-input.ts";
+import { resetMultiProviderNoticeState } from "@/ui/chrome/status/line-input.ts";
 import { statusLineRefreshMs } from "@/ui/chrome/status/string-view-right-region.ts";
 import { StringViewStatusBar } from "@/ui/chrome/status/string-view-status-bar.ts";
 import { StringViewStatusLine } from "@/ui/chrome/status/string-view-status-line.ts";
@@ -39,11 +52,11 @@ const initialAppState = appStore.getState();
 const initialPromptState = promptStore.getState();
 const broker: BrokerState = {
   provider: "codex",
-  model: "gpt-5.6-terra",
+  model: "gpt-6.1-terra",
   effort: "high",
   fastMode: true,
   permissionMode: "yolo",
-  orchestrationMode: "disabled",
+  multiProvider: false,
 };
 
 beforeAll(() => {
@@ -69,7 +82,7 @@ beforeEach(() => {
 afterEach(() => {
   appStore.setState(() => initialAppState);
   promptStore.setState(() => initialPromptState);
-  resetOrchestrationNoticeState();
+  resetMultiProviderNoticeState();
 });
 
 afterAll(() => {
@@ -80,7 +93,7 @@ describe("StringViewStatusLine", () => {
   it("renders provider, model, available context, and used context; effort rides the promptbar badge", () => {
     const [line] = new StringViewStatusLine().render(100);
 
-    expect(stripAnsi(line ?? "")).toBe("  [Codex] GPT-5.6 Terra Fast · 272K available · 27% used");
+    expect(stripAnsi(line ?? "")).toBe("  [Codex] GPT-6.1 Terra Fast · 772K available · 11% used");
     expect(line).toContain(renderTextWithStyles("Fast", { color: Color.fastMode, bold: true }));
   });
 
@@ -98,8 +111,8 @@ describe("StringViewStatusLine", () => {
       { role: "user", content: [{ type: "text", text: "x".repeat(40_000) }] },
     ]);
     const rendered = stripAnsi(line.render(100)[0] ?? "");
-    expect(rendered).toContain("312K available");
-    expect(rendered).toContain("16% used");
+    expect(rendered).toContain("812K available");
+    expect(rendered).toContain("7% used");
     expect(appStore.getState().usage.mainLastContext).toEqual(usage);
   });
 
@@ -117,8 +130,8 @@ describe("StringViewStatusLine", () => {
       { role: "user", content: [{ type: "text", text: "x".repeat(40_000) }] },
     ]);
     const rendered = stripAnsi(line.render(100)[0] ?? "");
-    expect(rendered).toContain("346K available");
-    expect(rendered).toContain("7% used");
+    expect(rendered).toContain("846K available");
+    expect(rendered).toContain("3% used");
     expect(appStore.getState().usage.mainLastContext).toEqual(usage);
   });
 
@@ -166,7 +179,7 @@ describe("StringViewStatusLine", () => {
     // Still one row: the warning owns the side while it lives, and the readout
     // comes back when it expires rather than being stacked under it.
     expect(rows).toHaveLength(1);
-    expect(rows[0]).toContain("[Codex] GPT-5.6 Terra");
+    expect(rows[0]).toContain("[Codex] GPT-6.1 Terra");
     expect(rows[0]).toContain("weekly limit reached");
     expect(rows[0]).not.toContain("1200 tokens");
   });
@@ -263,38 +276,88 @@ describe("StringViewStatusLine", () => {
     expect(stripAnsi(row ?? "")).not.toContain("/mcp");
   });
 
-  it("announces the orchestration mode once at startup and again on a switch", () => {
-    resetOrchestrationNoticeState();
+  it("announces Multi-provider once at startup and again on a switch", () => {
+    resetMultiProviderNoticeState();
     dispatch({
       type: "engine/setSlice",
       key: "broker",
-      value: { ...broker, orchestrationMode: "default" },
+      value: { ...broker, multiProvider: true },
     });
     const line = new StringViewStatusLine();
 
-    // The first paint observes the startup mode and submits; the notice rides
+    // The first paint observes the startup state and submits; the notice rides
     // the same row's right lane in the warning tone from the next paint on.
     line.render(120);
     const startup = line.render(120)[0] ?? "";
-    expect(stripAnsi(startup)).toContain("Multiprovider orchestration is active in default mode");
+    expect(stripAnsi(startup)).toContain("Multi-provider is on");
     expect(startup).toContain(
-      renderTextWithStyles("Multiprovider orchestration is active in default mode", {
+      renderTextWithStyles("Multi-provider is on", {
         color: Color.warning,
       }),
     );
 
-    // Repeated paints of the same mode never re-announce.
-    removeNotice(RightNoticeKey.orchestration);
-    expect(stripAnsi(line.render(120)[0] ?? "")).not.toContain("Multiprovider orchestration");
+    // Repeated paints of the same state never re-announce.
+    removeNotice(RightNoticeKey.multiProvider);
+    expect(stripAnsi(line.render(120)[0] ?? "")).not.toContain("Multi-provider");
 
     // A real switch announces once more.
     dispatch({
       type: "engine/setSlice",
       key: "broker",
-      value: { ...broker, orchestrationMode: "disabled" },
+      value: { ...broker, multiProvider: false },
     });
     line.render(120);
-    expect(stripAnsi(line.render(120)[0] ?? "")).toContain("Multiprovider orchestration disabled");
+    expect(stripAnsi(line.render(120)[0] ?? "")).toContain("Multi-provider turned off");
+  });
+
+  it("never shows a standard-sign-in quota warning beside an extra sign-in badge", async () => {
+    const configDir = mkdtempSync(join(tmpdir(), "status-signin-warning-"));
+    const previousConfig = process.env.OTHERSIDE_CONFIG_DIR;
+    process.env.OTHERSIDE_CONFIG_DIR = configDir;
+    const sessionId = "status-extra-signin-session";
+    try {
+      const extraId = await addExtraSignIn("anthropic", () => ({
+        kind: "api_key",
+        addedAt: "2026-11-12T00:00:00.000Z",
+        install: { deviceId: "d".repeat(64) },
+        credential: { apiKey: "sk-ant-fixture-extra" },
+      }));
+      setTaskOutputSession({ sessionId, cwd: configDir });
+      openSessionSignIns(sessionId, { anthropic: extraId });
+      dispatch({
+        type: "engine/setSlice",
+        key: "broker",
+        value: { ...broker, provider: "anthropic", model: "claude-fable-5-2", fastMode: false },
+      });
+      dispatch({ type: "rightRegion/setCounter", text: "1200 tokens" });
+      submitQuotaWarning("[Anthropic] 100% Fable weekly · resets 4pm", "error");
+
+      const line = new StringViewStatusLine();
+      const extraRow = stripAnsi(line.render(140)[0] ?? "");
+      expect(extraRow).toContain("[Anthropic₂]");
+      expect(extraRow).not.toContain("100% Fable weekly");
+      expect(extraRow).toContain("1200 tokens");
+
+      // A warning for a different provider (e.g. Codex) is not another Anthropic sign-in.
+      submitQuotaWarning("[Codex] 95% Weekly · resets 4pm", "warning");
+      const otherProviderRow = stripAnsi(line.render(140)[0] ?? "");
+      expect(otherProviderRow).toContain("[Anthropic₂]");
+      expect(otherProviderRow).toContain("[Codex] 95% Weekly");
+
+      // Back on the standard Anthropic sign-in, the Anthropic warning is shown.
+      openSessionSignIns(sessionId, {});
+      submitQuotaWarning("[Anthropic] 100% Fable weekly · resets 4pm", "error");
+      const standardRow = stripAnsi(line.render(140)[0] ?? "");
+      expect(standardRow).toContain("[Anthropic]");
+      expect(standardRow).not.toContain("[Anthropic₂]");
+      expect(standardRow).toContain("100% Fable weekly");
+    } finally {
+      closeSessionSignIns(sessionId);
+      setTaskOutputSession({ sessionId: "", cwd: process.cwd() });
+      if (previousConfig === undefined) delete process.env.OTHERSIDE_CONFIG_DIR;
+      else process.env.OTHERSIDE_CONFIG_DIR = previousConfig;
+      removeScratch(configDir);
+    }
   });
 });
 
@@ -336,30 +399,9 @@ describe("StringViewStatusBar", () => {
     );
   });
 
-  it("right-aligns the design session notice with the design tone", () => {
-    upsertPersistent({
-      key: RightNoticeKey.design,
-      text: "Design session active",
-      lane: "statusbar",
-      tone: "design",
-      priority: "medium",
-      bold: true,
-    });
-    const [line] = new StringViewStatusBar().render(100);
-    const plain = stripAnsi(line ?? "");
-
-    expect(plain).toContain("Design session active");
-    expect(line).toContain(
-      renderTextWithStyles("Design session active", {
-        color: Color.designSession,
-        bold: true,
-      }),
-    );
-  });
-
   it("uses the accept-edits chip vocabulary and colors", () => {
     for (const [permissionMode, symbol, label, color] of [
-      ["accept-edits", Glyph.fastForward.repeat(2), "accept edits on", Color.modeAccept],
+      ["accept-edits", Glyph.fastForward.repeat(2), "auto-accept edits on", Color.modeAccept],
     ] as const) {
       dispatch({
         type: "engine/setSlice",
@@ -379,7 +421,9 @@ describe("StringViewStatusBar", () => {
     expect(renders).toBe(1);
 
     setPromptBashMode(true);
-    expect(stripAnsi(bar.render(80)[0] ?? "")).toBe("  ! for shell mode");
+    expect(stripAnsi(bar.render(80)[0] ?? "")).toBe(
+      "  ! for shell mode · !& keeps it running after exit",
+    );
     setPromptSearch({ query: "deploy", failed: false, scope: "everywhere" });
     expect(stripAnsi(bar.render(80)[0] ?? "")).toBe("  search prompts (everywhere): deploy ");
     expect(renders).toBe(3);
@@ -482,21 +526,82 @@ describe("the two right-hand lanes", () => {
     expect(new StringViewStatusLine().render(120)).toHaveLength(1);
     expect(new StringViewStatusBar().render(120)).toHaveLength(1);
   });
+
+  it("replaces the leader's right-hand token counter and context notices with the viewed subagent's own tokens", () => {
+    dispatch({ type: "rightRegion/setCounter", text: "22897 tokens" });
+    upsertPersistent({
+      key: RightNoticeKey.context,
+      text: "Context low · 8% remaining",
+      tone: "warning",
+      priority: "high",
+    });
+    upsertPersistent({
+      key: RightNoticeKey.autoCompact,
+      text: "5% until auto-compact",
+      tone: "warning",
+      priority: "medium",
+    });
+
+    const task = startTask({
+      parentToolCallId: "call-status-sub",
+      agentName: "Generalist",
+      isBackgrounded: true,
+    });
+    setTaskRoute(task.id, { provider: "codex", model: "gpt-6-luna" }, "low");
+    setUsageSnapshot(task.id, { inputTokens: 4_100, outputTokens: 200 });
+    dispatch({ type: "view/setViewingAgent", id: task.id });
+    try {
+      const line = new StringViewStatusLine();
+      let renders = 0;
+      line.mount({ requestRender: () => renders++, pushFocus: () => {}, popFocus: () => {} });
+      const first = stripAnsi(line.render(120)[0] ?? "");
+      expect(first).toContain("4300 tokens");
+      expect(first).not.toContain("22897 tokens");
+      expect(first).not.toContain("Context low");
+      expect(first).not.toContain("auto-compact");
+
+      const rendersBefore = renders;
+      setUsageSnapshot(task.id, { inputTokens: 5_000, outputTokens: 350 });
+      expect(renders).toBeGreaterThanOrEqual(rendersBefore);
+      const updated = stripAnsi(line.render(120)[0] ?? "");
+      expect(updated).toContain("5350 tokens");
+      line.unmount();
+    } finally {
+      dispatch({ type: "view/setViewingAgent", id: null });
+      clearBackgroundTasks();
+    }
+  });
 });
 
 describe("StringViewChromeRegion", () => {
-  it("renders status line before mode line and fans lifecycle to both", () => {
+  it("puts a running call's row right under the mode row, before the bottom margin", () => {
+    voiceConversationActions.begin("Claude");
+    voiceConversationActions.update({ state: "listening" });
+    try {
+      const chrome = new StringViewChromeRegion();
+      chrome.mount({ requestRender: () => {}, pushFocus: () => {}, popFocus: () => {} });
+      const rows = chrome.render(100).map(stripAnsi);
+      expect(rows[1]).toContain("yolo mode on");
+      expect(rows[2]).toStartWith("  ✔ Call · listening");
+      expect(rows.slice(3)).toEqual(["", ""]);
+      chrome.unmount();
+    } finally {
+      voiceConversationActions.end();
+    }
+  });
+
+  it("renders status line before mode line and fans lifecycle to every footer row", () => {
     const chrome = new StringViewChromeRegion();
     let renders = 0;
     chrome.mount({ requestRender: () => renders++, pushFocus: () => {}, popFocus: () => {} });
     const rows = chrome.render(100).map(stripAnsi);
 
     expect(rows).toHaveLength(4);
-    expect(rows[0]).toContain("[Codex] GPT-5.6 Terra Fast");
+    expect(rows[0]).toContain("[Codex] GPT-6.1 Terra Fast");
     expect(rows[1]).toContain("yolo mode on");
     expect(rows[2]).toBe("");
     expect(rows[3]).toBe("");
-    expect(renders).toBe(2);
+    expect(renders).toBe(3);
     chrome.unmount();
   });
 });

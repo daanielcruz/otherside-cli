@@ -1,6 +1,29 @@
 import { describe, expect, it } from "bun:test";
 import { TurnGuard } from "../turn/guard.ts";
 
+describe("TurnGuard reservation ownership", () => {
+  it("rejects a dispatcher without the reservation ticket", () => {
+    const guard = new TurnGuard();
+    const ticket = guard.reserve();
+    expect(ticket).toBeTruthy();
+    expect(guard.claim()).toBeNull();
+    expect(guard.begin()).toBeNull();
+    expect(guard.claim(ticket!)).toBe(ticket);
+    expect(guard.begin(ticket!)).not.toBeNull();
+  });
+
+  it("does not let cancelled cleanup release a newer reservation", () => {
+    const guard = new TurnGuard();
+    const old = guard.reserve()!;
+    guard.abort();
+    const fresh = guard.reserve()!;
+    guard.cancelReservation(old);
+    expect(guard.claim(old)).toBeNull();
+    expect(guard.begin(old)).toBeNull();
+    expect(guard.claim(fresh)).toBe(fresh);
+  });
+});
+
 describe("TurnGuard lifecycle", () => {
   it("begins idle and inactive", () => {
     const guard = new TurnGuard();
@@ -84,104 +107,98 @@ describe("TurnGuard cancel race — the cancelled turn's finally is a no-op", ()
   });
 });
 
-describe("TurnGuard reservation — the dispatching state", () => {
-  it("reserve() claims an idle guard (idle→dispatching) and marks it active", () => {
+describe("TurnGuard reservations", () => {
+  it("holds an exclusive ticket and promotes it to a generation", () => {
     const guard = new TurnGuard();
-    expect(guard.active).toBe(false);
-    expect(guard.reserve()).toBe(true);
-    expect(guard.active).toBe(true); // dispatching counts as active
-    expect(guard.generation).toBe(0); // no turn ran yet — generation untouched
-  });
-
-  it("reserve() loses when the guard is already dispatching", () => {
-    const guard = new TurnGuard();
-    expect(guard.reserve()).toBe(true);
-    expect(guard.reserve()).toBe(false); // second claimant loses the race
+    const ticket = guard.claim()!;
     expect(guard.active).toBe(true);
+    expect(guard.reserve()).toBeNull();
+    expect(guard.claim(ticket)).toBe(ticket);
+    expect(guard.begin(ticket)).toBe(1);
+    expect(guard.settle(1)).toBe(true);
   });
-
-  it("reserve() loses when a turn is already running", () => {
+  it("releases only its own pending ticket", () => {
     const guard = new TurnGuard();
-    guard.begin();
-    expect(guard.reserve()).toBe(false);
-  });
-
-  it("begin() promotes a reservation to running (dispatching→running) with a fresh generation", () => {
-    const guard = new TurnGuard();
-    guard.reserve();
-    const gen = guard.begin();
-    expect(gen).toBe(1);
+    const ticket = guard.reserve()!;
+    guard.cancelReservation(ticket);
+    expect(guard.active).toBe(false);
+    const next = guard.claim()!;
+    const generation = guard.begin(next)!;
+    guard.cancelReservation(next);
     expect(guard.active).toBe(true);
-    expect(guard.settle(gen!)).toBe(true); // running→idle
-    expect(guard.active).toBe(false);
-  });
-
-  it("cancelReservation() releases a reservation (dispatching→idle) without bumping the generation", () => {
-    const guard = new TurnGuard();
-    guard.reserve();
-    const before = guard.generation;
-    guard.cancelReservation();
-    expect(guard.active).toBe(false);
-    expect(guard.generation).toBe(before); // nothing ran → no cancel epoch bump
-    expect(guard.reserve()).toBe(true); // guard is idle again and reusable
-  });
-
-  it("cancelReservation() is a no-op when idle or running", () => {
-    const guard = new TurnGuard();
-    guard.cancelReservation(); // idle → no-op
-    expect(guard.active).toBe(false);
-    const gen = guard.begin()!; // running
-    guard.cancelReservation(); // must NOT end a running turn
-    expect(guard.active).toBe(true);
-    expect(guard.settle(gen)).toBe(true);
-  });
-
-  it("abort() clears a bare reservation (dispatching→idle)", () => {
-    const guard = new TurnGuard();
-    guard.reserve();
-    guard.abort();
-    expect(guard.active).toBe(false);
-  });
-
-  it("full reserve→begin→settle cycle mirrors a forced queue promotion", () => {
-    const guard = new TurnGuard();
-    expect(guard.reserve()).toBe(true); // cancelled turn's finally claims the guard
-    const gen = guard.begin()!; // runSubmittedTurn dispatches the promoted message
-    expect(guard.active).toBe(true);
-    expect(guard.settle(gen)).toBe(true); // promoted turn ends cleanly
-    expect(guard.active).toBe(false);
+    expect(guard.settle(generation)).toBe(true);
   });
 });
 
-describe("TurnGuard.claim() — idempotent single-flight gate", () => {
-  it("claims an idle guard (idle→dispatching)", () => {
+describe("TurnGuard.afterTurn() — conversation edits wait for the live turn", () => {
+  it("runs the work at once when no turn is running", async () => {
     const guard = new TurnGuard();
-    expect(guard.claim()).toBe(true);
-    expect(guard.active).toBe(true);
-    expect(guard.generation).toBe(0); // no turn ran yet
+    const ran: string[] = [];
+    await guard.afterTurn(async () => {
+      ran.push("idle");
+    });
+    expect(guard.reserve()).toBeTruthy();
+    await guard.afterTurn(async () => {
+      ran.push("dispatching");
+    });
+    expect(ran).toEqual(["idle", "dispatching"]);
   });
 
-  it("is a no-op when already dispatching (a caller pre-reserved)", () => {
+  it("holds the work while a turn runs and releases it in order when the turn settles", async () => {
     const guard = new TurnGuard();
-    guard.reserve();
-    expect(guard.claim()).toBe(true); // does not fail on its own reservation
-    expect(guard.active).toBe(true);
     const gen = guard.begin()!;
+    const ran: string[] = [];
+    await guard.afterTurn(async () => {
+      ran.push("first");
+    });
+    await guard.afterTurn(async () => {
+      ran.push("second");
+    });
+    expect(ran).toEqual([]);
     expect(guard.settle(gen)).toBe(true);
+    expect(ran).toEqual(["first", "second"]);
   });
 
-  it("fails when a turn is already running", () => {
+  it("releases a cancelled turn's held work from that turn's settle, not from the cancel", async () => {
     const guard = new TurnGuard();
-    guard.begin();
-    expect(guard.claim()).toBe(false);
-    expect(guard.active).toBe(true); // the running turn is untouched
+    const gen = guard.begin()!;
+    const ran: string[] = [];
+    await guard.afterTurn(async () => {
+      ran.push("held");
+    });
+    guard.abort();
+    expect(ran).toEqual([]);
+    expect(guard.settle(gen)).toBe(false);
+    expect(ran).toEqual(["held"]);
   });
 
-  it("claim() then begin() runs the claiming turn", () => {
+  it("keeps held work for a turn that began before the cancelled one settled", async () => {
     const guard = new TurnGuard();
-    expect(guard.claim()).toBe(true);
-    const gen = guard.begin();
-    expect(gen).not.toBe(null);
-    expect(guard.settle(gen!)).toBe(true);
+    const cancelled = guard.begin()!;
+    const ran: string[] = [];
+    await guard.afterTurn(async () => {
+      ran.push("held");
+    });
+    guard.abort();
+    const next = guard.begin()!;
+    expect(guard.settle(cancelled)).toBe(false);
+    expect(ran).toEqual([]);
+    expect(guard.settle(next)).toBe(true);
+    expect(ran).toEqual(["held"]);
+  });
+
+  it("runs the remaining held work when one piece fails", async () => {
+    const guard = new TurnGuard();
+    const gen = guard.begin()!;
+    const ran: string[] = [];
+    await guard.afterTurn(async () => {
+      throw new Error("write failed");
+    });
+    await guard.afterTurn(async () => {
+      ran.push("after");
+    });
+    guard.settle(gen);
+    await Promise.resolve();
+    expect(ran).toEqual(["after"]);
   });
 });

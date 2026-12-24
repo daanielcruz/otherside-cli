@@ -14,6 +14,8 @@ export function decodeTaskNoticeXml(value: string | undefined): string | undefin
 }
 
 export function taskNoticeTextFromNotification(content: string): string {
+  // A notification written as a plain sentence reads as itself.
+  if (!content.trimStart().startsWith("<")) return content.trim();
   const summary = decodeTaskNoticeXml(content.match(/<summary>([\s\S]*?)<\/summary>/)?.[1]?.trim());
   return summary && summary.length > 0 ? summary : "Background task completed";
 }

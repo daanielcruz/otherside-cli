@@ -17,6 +17,7 @@ import {
 } from "@/engine/providers/antigravity/fingerprint.ts";
 import { resolveAntigravityModel } from "@/engine/providers/antigravity/models.ts";
 import { translateRequestAntigravity } from "@/engine/providers/antigravity/translate.ts";
+import { encodeRequestBody } from "@/engine/providers/antigravity/wire-json.ts";
 import { registerAllProviders } from "@/engine/providers/bootstrap.ts";
 import {
   API_MESSAGES_URL as DEEPSEEK_URL,
@@ -24,12 +25,6 @@ import {
   fingerprint as deepseekFingerprint,
 } from "@/engine/providers/deepseek/fingerprint.ts";
 import { translateRequestDeepseek } from "@/engine/providers/deepseek/translate.ts";
-import {
-  API_MESSAGES_URL as GLM_URL,
-  authHeader as glmAuth,
-  fingerprint as glmFingerprint,
-} from "@/engine/providers/glm/fingerprint.ts";
-import { translateRequestGlm } from "@/engine/providers/glm/translate.ts";
 import {
   API_MESSAGES_URL as KIMI_URL,
   authHeader as kimiAuth,
@@ -51,6 +46,12 @@ import {
   type OpenAiTranslated,
   translateRequest as translateRequestOpenAi,
 } from "@/engine/providers/openai/translate.ts";
+import {
+  API_MESSAGES_URL as ZAI_URL,
+  authHeader as zaiAuth,
+  fingerprint as zaiFingerprint,
+} from "@/engine/providers/zai/fingerprint.ts";
+import { translateRequestZai } from "@/engine/providers/zai/translate.ts";
 import type { ComposedHarness } from "@/harness/composer/injections.ts";
 import type { Message } from "@/kernel/std/types/message.ts";
 import type { RequestContext } from "@/kernel/std/types/request.ts";
@@ -75,7 +76,7 @@ import type { RequestContext } from "@/kernel/std/types/request.ts";
 //   antigravity — body is deterministic but ships through the Google SDK; add
 //                   a body-only snapshot when prioritized. This is also where the
 //                   per-fork `suppressThinkingSummary` summary-drop on codex/antigravity
-//                   would be locked (anthropic/glm/deepseek/kimi couple it → no-op).
+//                   would be locked (anthropic/zai/deepseek/kimi couple it → no-op).
 
 registerAllProviders();
 
@@ -174,6 +175,8 @@ const REDACT = new Set([
   "authorization",
   "x-api-key",
   "x-client-request-id",
+  "x-client-language",
+  "x-client-timezone",
   "x-os-category",
   "x-os-version",
   "x-platform",
@@ -254,7 +257,7 @@ function fromWire(
 }
 
 function anthropicSnapshot(ctx: RequestContext, harness: ComposedHarness): WireSnapshot {
-  const composed = composeAnthropicMessages(harness, MESSAGES);
+  const composed = composeAnthropicMessages(harness, MESSAGES, null);
   const body = translateRequestAnthropic(ctx, composed, TOOLS) as Record<string, unknown>;
   pinMetadata(body, ctx.sessionId);
   const wire = applyCchAttestation(JSON.stringify(body));
@@ -279,16 +282,23 @@ function compatSnapshot(spec: {
   pin: boolean;
 }): WireSnapshot {
   const body = spec.translate(spec.ctx, COMPAT_MESSAGES, TOOLS) as Record<string, unknown>;
-  // deepseek reuses anthropic's translate → its metadata reads device-id + the
-  // real account_uuid; pin it (the others use empty shared metadata).
   if (spec.pin) pinMetadata(body, spec.ctx.sessionId);
+  if (spec.ctx.provider === "zai") {
+    const metadata = body.metadata as { user_id: string };
+    const deviceField = /"device_id":"[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}"/;
+    expect(metadata.user_id).toMatch(deviceField);
+    metadata.user_id = metadata.user_id.replace(
+      deviceField,
+      '"device_id":"00000000-0000-4000-8000-000000000000"',
+    );
+  }
   const wire = JSON.stringify(body);
   return fromWire(
     spec.url,
     spec.fp(spec.ctx),
     spec.auth("<redacted>"),
     wire,
-    spec.ctx.provider === "glm",
+    spec.ctx.provider === "zai",
   );
 }
 
@@ -348,7 +358,7 @@ const ANTHROPIC_MATRIX: ReadonlyArray<{
   },
   {
     label: "fable / agentic",
-    ctx: context({ model: "claude-fable-5-1" }),
+    ctx: context({ model: "claude-fable-5-2" }),
     harness: HARNESS_FLAGSHIP,
   },
   {
@@ -388,7 +398,7 @@ function antigravitySnapshot(ctx: RequestContext): WireSnapshot {
     requestId: "agent/conversation-fixture/1700000000000/trajectory-fixture/1",
     request,
   });
-  const wire = JSON.stringify(envelope);
+  const wire = encodeRequestBody(envelope);
   const url = `${DAILY_HOST}${STREAM_GENERATE_CONTENT_PATH}?alt=sse`;
   const headers = buildInferenceHeaders({ bearer: "Bearer fixture-token" });
   const userAgent = headers["User-Agent"];
@@ -433,13 +443,13 @@ const COMPAT_MATRIX: ReadonlyArray<{
     },
   },
   {
-    label: "glm / glm-5.2",
+    label: "zai / glm-5.2",
     spec: {
-      translate: translateRequestGlm,
-      fp: glmFingerprint,
-      auth: glmAuth,
-      url: GLM_URL,
-      ctx: context({ provider: "glm", model: "glm-5.2", effort: "high" }),
+      translate: translateRequestZai,
+      fp: zaiFingerprint,
+      auth: zaiAuth,
+      url: ZAI_URL,
+      ctx: context({ provider: "zai", model: "glm-5.2", effort: "high" }),
       pin: false,
     },
   },
@@ -504,7 +514,7 @@ describe("OpenAI Custom wire-request golden", () => {
 describe("Antigravity wire-request golden", () => {
   it("captures the Gemini-family wire envelope", () => {
     expect(
-      antigravitySnapshot(context({ provider: "antigravity", model: "gemini-3.8-flash-medium" })),
+      antigravitySnapshot(context({ provider: "antigravity", model: "gemini-4-hydrogen-medium" })),
     ).toMatchSnapshot();
   });
 
@@ -513,7 +523,7 @@ describe("Antigravity wire-request golden", () => {
       antigravitySnapshot(
         context({
           provider: "antigravity",
-          model: "gemini-3.8-flash-medium",
+          model: "gemini-4-hydrogen-medium",
           agentOwnerId: "fork-fixture",
           suppressThinkingSummary: true,
         }),

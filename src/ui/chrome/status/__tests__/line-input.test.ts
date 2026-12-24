@@ -2,9 +2,9 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { registerAllProviders } from "@/engine/providers/bootstrap.ts";
 import {
   buildStatuslineInput,
-  nextOrchestrationNotice,
+  nextMultiProviderNotice,
   renderNativeStatusline,
-  resetOrchestrationNoticeState,
+  resetMultiProviderNoticeState,
 } from "../line-input.ts";
 
 registerAllProviders();
@@ -49,42 +49,35 @@ describe("statusline output style", () => {
   });
 });
 
-describe("orchestration notice dedup", () => {
+describe("Multi-provider notice dedup", () => {
   beforeEach(() => {
-    resetOrchestrationNoticeState();
+    resetMultiProviderNoticeState();
   });
 
   afterEach(() => {
-    resetOrchestrationNoticeState();
+    resetMultiProviderNoticeState();
   });
 
   test("fires the startup notice once and never for repeated observations", () => {
-    expect(nextOrchestrationNotice("default")).toBe(
-      "Multiprovider orchestration is active in default mode",
-    );
-    expect(nextOrchestrationNotice("default")).toBeNull();
-    expect(nextOrchestrationNotice("default")).toBeNull();
+    expect(nextMultiProviderNotice(true)).toBe("Multi-provider is on");
+    expect(nextMultiProviderNotice(true)).toBeNull();
+    expect(nextMultiProviderNotice(true)).toBeNull();
   });
 
-  test("stays silent at startup when orchestration is disabled", () => {
-    expect(nextOrchestrationNotice("disabled")).toBeNull();
-    expect(nextOrchestrationNotice("disabled")).toBeNull();
+  test("stays silent at startup while Multi-provider is off", () => {
+    expect(nextMultiProviderNotice(false)).toBeNull();
+    expect(nextMultiProviderNotice(false)).toBeNull();
   });
 
-  test("fires exactly once per mode switch, including switching off", () => {
-    expect(nextOrchestrationNotice("default")).not.toBeNull();
-    expect(nextOrchestrationNotice("feudalism")).toBe(
-      "Multiprovider orchestration set to feudalism mode",
-    );
-    expect(nextOrchestrationNotice("feudalism")).toBeNull();
-    expect(nextOrchestrationNotice("disabled")).toBe("Multiprovider orchestration disabled");
-    expect(nextOrchestrationNotice("disabled")).toBeNull();
+  test("fires exactly once per switch, including switching off", () => {
+    expect(nextMultiProviderNotice(true)).not.toBeNull();
+    expect(nextMultiProviderNotice(true)).toBeNull();
+    expect(nextMultiProviderNotice(false)).toBe("Multi-provider turned off");
+    expect(nextMultiProviderNotice(false)).toBeNull();
   });
 
-  test("announces enabling after a disabled startup as a switch", () => {
-    expect(nextOrchestrationNotice("disabled")).toBeNull();
-    expect(nextOrchestrationNotice("default")).toBe(
-      "Multiprovider orchestration set to default mode",
-    );
+  test("announces turning on after an off startup as a switch", () => {
+    expect(nextMultiProviderNotice(false)).toBeNull();
+    expect(nextMultiProviderNotice(true)).toBe("Multi-provider turned on");
   });
 });

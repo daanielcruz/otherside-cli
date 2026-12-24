@@ -1,8 +1,4 @@
-export type Api =
-  | "anthropic-messages"
-  | "openai-completions"
-  | "codex-responses"
-  | "cloud-sessions";
+export type Api = "anthropic-messages" | "openai-completions" | "codex-responses";
 
 export interface ApiCompatBase {
   readonly api: Api;

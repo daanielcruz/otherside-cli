@@ -4,6 +4,7 @@ export const OVERLAY_DEFINITIONS = [
   { name: "help", ownsDismiss: false },
   { name: "model", ownsDismiss: false },
   { name: "effort", ownsDismiss: false },
+  { name: "goal", ownsDismiss: false },
   { name: "agents", ownsDismiss: false },
   { name: "tasks", ownsDismiss: false },
   { name: "bashes", ownsDismiss: false },
@@ -24,15 +25,22 @@ export const OVERLAY_DEFINITIONS = [
   { name: "resume", ownsDismiss: true },
   { name: "theme", ownsDismiss: false },
   { name: "remote", ownsDismiss: false },
-  { name: "design", ownsDismiss: false },
   { name: "workflows", ownsDismiss: false },
-  { name: "ultracode-effort", ownsDismiss: false },
   { name: "plugins", ownsDismiss: true },
-  { name: "orchestration", ownsDismiss: true },
   { name: "btw", ownsDismiss: true },
+  { name: "quorum", ownsDismiss: true },
+  { name: "memory", ownsDismiss: false },
+  { name: "import", ownsDismiss: false },
+  { name: "exit", ownsDismiss: true },
+  { name: "folderTrust", ownsDismiss: true, holdsPrompt: true },
+  { name: "mcpApproval", ownsDismiss: true, holdsPrompt: true },
+  { name: "conversationFallback", ownsDismiss: true },
+  { name: "computerUse", ownsDismiss: true, holdsPrompt: true },
 ] as const satisfies readonly {
   name: string;
   ownsDismiss: boolean;
+  /** The overlay is a question the reader answers instead of typing, so the prompt gives way. */
+  holdsPrompt?: boolean;
 }[];
 
 export type OverlayName = (typeof OVERLAY_DEFINITIONS)[number]["name"];
@@ -47,12 +55,16 @@ export function isOverlayName(name: string): name is OverlayName {
 
 export interface OverlayMetadata {
   ownsDismiss: boolean;
+  holdsPrompt: boolean;
 }
 
 export const OVERLAY_METADATA: Readonly<Record<OverlayName, OverlayMetadata>> = Object.fromEntries(
   OVERLAY_DEFINITIONS.map((definition) => [
     definition.name,
-    { ownsDismiss: definition.ownsDismiss },
+    {
+      ownsDismiss: definition.ownsDismiss,
+      holdsPrompt: "holdsPrompt" in definition && definition.holdsPrompt,
+    },
   ]),
 ) as Record<OverlayName, OverlayMetadata>;
 export type Overlay = OverlayName | null;
@@ -100,6 +112,15 @@ export const overlayStack = {
     }));
   },
 
+  /** An interrupted request can withdraw its own entry without dismissing its replacement. */
+  withdraw(name: OverlayName, props: object): void {
+    overlayStore.setState((prev) => {
+      const openStack = prev.openStack.filter((item) => item.name !== name || item.props !== props);
+      if (openStack.length === prev.openStack.length) return prev;
+      return drainNext({ ...prev, openStack });
+    });
+  },
+
   closeTop(): void {
     overlayStore.setState((prev) => {
       if (prev.openStack.length === 0) return prev;
@@ -115,3 +136,9 @@ export const overlayStack = {
     });
   },
 };
+
+/** Whether the overlay on top is a question that takes the prompt's place while it is open. */
+export function isPromptHeldByOverlay(): boolean {
+  const top = overlayStore.getState().openStack.at(-1);
+  return top !== undefined && OVERLAY_METADATA[top.name].holdsPrompt;
+}

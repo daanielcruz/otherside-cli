@@ -5,6 +5,7 @@ import {
 } from "@/engine/agents/registry.ts";
 import { getProviderConfig } from "@/engine/contract/registry.ts";
 import { computeItemCountWindow } from "@/kernel/std/list-window.ts";
+import { permissionModeName } from "@/kernel/std/types/permission-mode.ts";
 import type { KeyEventData } from "@/terminal-runtime/input/key-decoder.js";
 import type { StringViewContext } from "@/terminal-runtime/string-view/component.js";
 import { wrapProse } from "@/terminal-runtime/text/ansi-wrap.js";
@@ -20,6 +21,8 @@ import {
   renderFooterPanel,
   renderListPanel,
   renderPanelRowLine,
+  scrollBodyLines,
+  scrollKeyAction,
 } from "@/ui/chrome/string-view-panel.ts";
 import type { StringViewPanel } from "@/ui/panels/string-view-types.ts";
 import { Color } from "@/ui/theme/theme.ts";
@@ -53,6 +56,9 @@ class AgentsPanel implements StringViewPanel {
    * at — which only the render knows.
    */
   private lastWidth = FALLBACK_TERMINAL_COLUMNS;
+  private detailScrollOffset = 0;
+  private detailMaxScrollOffset = 0;
+  private detailPageRows = 1;
 
   constructor(private readonly close: () => void) {}
 
@@ -83,8 +89,19 @@ class AgentsPanel implements StringViewPanel {
     if (detail) {
       if (panelLeaves(key)) {
         this.detailId = null;
+        this.detailScrollOffset = 0;
+        this.detailMaxScrollOffset = 0;
         this.ctx?.requestRender();
         return;
+      }
+      const nextScroll = scrollKeyAction(key, {
+        offset: this.detailScrollOffset,
+        maxOffset: this.detailMaxScrollOffset,
+        pageSize: this.detailPageRows,
+      });
+      if (nextScroll !== undefined) {
+        this.detailScrollOffset = nextScroll;
+        this.ctx?.requestRender();
       }
       return;
     }
@@ -112,6 +129,8 @@ class AgentsPanel implements StringViewPanel {
         const agent = library[this.cursor];
         if (agent) {
           this.detailId = agent.id;
+          this.detailScrollOffset = 0;
+          this.detailMaxScrollOffset = 0;
           this.ctx?.requestRender();
         }
         return;
@@ -176,11 +195,12 @@ class AgentsPanel implements StringViewPanel {
    */
   private listPageRows(library: SubagentDef[]): number {
     const spec = this.listSpec(library);
-    const footerSpec: FooterPanelSpec = { title: spec.title, body: [] };
+    const terminalRows = this.terminalRows();
+    const footerSpec: FooterPanelSpec = { title: spec.title, maxRows: terminalRows, body: [] };
     if (spec.command !== undefined) footerSpec.command = spec.command;
     if (spec.subtitle !== undefined) footerSpec.subtitle = spec.subtitle;
     if (spec.footerHints !== undefined) footerSpec.footerHints = spec.footerHints;
-    return footerPanelBodyBudget(footerSpec, this.terminalRows(), this.lastWidth);
+    return footerPanelBodyBudget(footerSpec, terminalRows, this.lastWidth);
   }
 
   private terminalRows(): number {
@@ -259,7 +279,7 @@ class AgentsPanel implements StringViewPanel {
     if (agent.permissionMode !== undefined) {
       body.push(
         renderPanelRowLine(
-          { label: "Permissions", value: agent.permissionMode },
+          { label: "Permissions", value: permissionModeName(agent.permissionMode) },
           contentWidth,
           DETAIL_ROW_WIDTH,
         ),
@@ -285,12 +305,34 @@ class AgentsPanel implements StringViewPanel {
       }
     }
 
-    const spec: FooterPanelSpec = {
+    const terminalRows = this.terminalRows();
+    const baseSpec: FooterPanelSpec = {
       command: "/agents",
       title: "Agent",
       footerHints: [["←/Esc", "back"]],
-      body,
+      maxRows: terminalRows,
+      body: [],
     };
+    const fitsWithoutScroll = body.length <= footerPanelBodyBudget(baseSpec, terminalRows, width);
+    const spec: FooterPanelSpec = {
+      ...baseSpec,
+      footerHints: fitsWithoutScroll
+        ? [["←/Esc", "back"]]
+        : [
+            ["↑↓", "scroll"],
+            ["←/Esc", "back"],
+          ],
+    };
+    const budget = footerPanelBodyBudget(spec, terminalRows, width);
+    const scrolled = scrollBodyLines({
+      lines: body,
+      offset: this.detailScrollOffset,
+      budgetRows: budget,
+    });
+    this.detailScrollOffset = scrolled.offset;
+    this.detailMaxScrollOffset = scrolled.maxOffset;
+    this.detailPageRows = scrolled.pageSize;
+    spec.body = scrolled.lines;
     return renderFooterPanel(spec, width);
   }
 

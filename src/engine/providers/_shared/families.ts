@@ -1,15 +1,9 @@
 import type { ProviderId } from "@/kernel/std/types/provider-ids.ts";
 
-const GEMINI_FAMILY: ReadonlySet<ProviderId> = new Set(["antigravity"]);
+/** Routes that serve Claude on the full Messages wire: tool search, mid-conversation system turns, tool references. */
+const CLAUDE_MESSAGES_ROUTES: ReadonlySet<ProviderId> = new Set(["anthropic"]);
 
-const ANTHROPIC_FAMILY: ReadonlySet<ProviderId> = new Set(["anthropic"]);
-
-export function isGeminiFamily(provider: ProviderId | undefined): boolean {
+export function isClaudeMessagesRoute(provider: ProviderId | undefined): boolean {
   if (!provider) return false;
-  return GEMINI_FAMILY.has(provider);
-}
-
-export function isAnthropicFamily(provider: ProviderId | undefined): boolean {
-  if (!provider) return false;
-  return ANTHROPIC_FAMILY.has(provider);
+  return CLAUDE_MESSAGES_ROUTES.has(provider);
 }

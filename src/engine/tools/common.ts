@@ -1,22 +1,34 @@
-import type { ToolCall, ToolResult } from "@/kernel/std/types/message.ts";
+import type { ToolCall, ToolResult, WebSearchSource } from "@/kernel/std/types/message.ts";
+import { isWebSearchMode, type WebSearchMode } from "@/kernel/std/types/web-search-mode.ts";
+
+export type { WebSearchSource } from "@/kernel/std/types/message.ts";
+
 import type { ProviderId } from "@/kernel/std/types/provider-ids.ts";
 
 export interface WebSearchInput {
   query: string;
+  mode?: WebSearchMode;
   allowedDomains: string[];
   blockedDomains: string[];
+  toolUseId?: string;
+  /** The calling provider when a different provider serves this search. */
+  fallbackFor?: ProviderId;
 }
 
-export interface WebSearchHit {
-  title: string;
-  url: string;
+export type WebSearchHit = WebSearchSource;
+
+export interface WebSearchGroup {
+  tool_use_id?: string;
+  content: WebSearchHit[];
 }
 
 export interface WebSearchPayload {
   query: string;
   provider: ProviderId;
-  results: Array<string | WebSearchHit | Record<string, unknown>>;
+  results: Array<string | WebSearchHit | WebSearchGroup | Record<string, unknown>>;
   durationSeconds: number;
+  searchCount?: number;
+  sources?: WebSearchSource[];
 }
 
 export function invalid(toolUseId: string, msg: string): ToolResult {
@@ -34,7 +46,9 @@ export function parseInput(call: ToolCall): WebSearchInput | string {
   if (allowed.length > 0 && blocked.length > 0) {
     return "Cannot specify both allowed_domains and blocked_domains in the same request";
   }
-  return { query, allowedDomains: allowed, blockedDomains: blocked };
+  const mode = args.mode === undefined ? "standard" : args.mode;
+  if (!isWebSearchMode(mode)) return 'mode must be "standard" or "extended"';
+  return { query, mode, allowedDomains: allowed, blockedDomains: blocked, toolUseId: call.id };
 }
 
 function parseDomains(value: unknown, field: string): string[] | string {
@@ -55,17 +69,18 @@ export function filterResults<T extends { url: string }>(
   allowedDomains: readonly string[],
   blockedDomains: readonly string[],
 ): T[] {
+  const allowed = allowedDomains.map(normalizeDomain);
+  const blocked = blockedDomains.map(normalizeDomain);
   return results.filter((result) => {
     const host = hostOf(result.url);
     if (!host) return false;
-    if (allowedDomains.length > 0) {
-      return allowedDomains.some((domain) => host === domain || host.endsWith(`.${domain}`));
-    }
-    if (blockedDomains.length > 0) {
-      return !blockedDomains.some((domain) => host === domain || host.endsWith(`.${domain}`));
-    }
-    return true;
+    const matches = (domain: string) => host === domain || host.endsWith(`.${domain}`);
+    return allowed.length > 0 ? allowed.some(matches) : !blocked.some(matches);
   });
+}
+
+function normalizeDomain(domain: string): string {
+  return domain.toLowerCase().replace(/\.$/, "");
 }
 
 export function dedupeByUrl<T extends { url: string }>(hits: T[]): T[] {
@@ -81,7 +96,7 @@ export function dedupeByUrl<T extends { url: string }>(hits: T[]): T[] {
 
 function hostOf(url: string): string | null {
   try {
-    return new URL(url).hostname.toLowerCase();
+    return normalizeDomain(new URL(url).hostname);
   } catch {
     return null;
   }

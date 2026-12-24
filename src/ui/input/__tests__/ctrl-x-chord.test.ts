@@ -21,6 +21,8 @@ afterEach(() => {
 describe("the Ctrl+X prefix", () => {
   it("reads only Ctrl+X as the prefix", () => {
     expect(isCtrlXPrefix(key("x"))).toBe(true);
+    expect(isCtrlXPrefix(key("X"))).toBe(true);
+    expect(isCtrlXPrefix({ name: "x", ctrl: true, meta: true })).toBe(false);
     expect(isCtrlXPrefix(key("x", false))).toBe(false);
     expect(isCtrlXPrefix(key("k"))).toBe(false);
   });

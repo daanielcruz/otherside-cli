@@ -239,7 +239,7 @@ export function planForkToolCall(args: {
   const nestedRegistration =
     nestedRun === undefined
       ? undefined
-      : createNestedBackgroundController(call.id, nestedRun, args.ctx.abortSignal);
+      : createNestedBackgroundController(call.id, nestedRun, args.ctx.abortSignal, args.forkId);
   const nestedController = nestedRegistration?.controller;
   // Guard against a synchronous throw from dispatchToolWithAgentContext:
   // it must surface as a rejected promise, not escape Phase A directly,

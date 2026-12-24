@@ -130,7 +130,15 @@ const COMPRESS_JPEG_QUALITY = 50;
 const COMPRESS_ULTRA_MAX_DIM = 400;
 const COMPRESS_ULTRA_QUALITY = 20;
 
-export class ImageCompressError extends Error {
+/** An image that cannot be made to fit a request: no retry of the same request sends it. */
+export class ImageUnsendableError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "ImageUnsendableError";
+  }
+}
+
+export class ImageCompressError extends ImageUnsendableError {
   constructor(actualBytes: number, maxBytes: number) {
     super(
       `Unable to compress image (${Math.round(actualBytes / 1024)}KB) to fit within ${Math.round(maxBytes / 1024)}KB. Please use a smaller image.`,
@@ -150,7 +158,7 @@ export function compressImageToBudget(
 ): ResizedImage {
   if (buffer.length <= maxBytes) return { buffer, mediaType };
   const dims = readImageDimensions(buffer, mediaType);
-  const preservePng = mediaType === "image/png" && pngHasTransparency(buffer);
+  const preservePng = mediaType === "image/png" && pngHasTransparency(buffer) !== false;
 
   if (getPlatform() === "macos") {
     const sameFormat: "png" | "jpeg" | null =
@@ -202,7 +210,97 @@ export function compressImageToBudget(
   throw new ImageCompressError(buffer.length, maxBytes);
 }
 
-function pngHasTransparency(buffer: Buffer): boolean {
+/** A byte budget an image is re-encoded into, and how far it may shrink to fit. */
+export interface ReencodeBudget {
+  maxBytes: number;
+  /** The longest side the first attempt keeps; the image is never enlarged to reach it. */
+  maxSide: number;
+  /** The longest side below which the image is not shrunk any further. */
+  minSide: number;
+  /** JPEG qualities tried at each size, best first. */
+  jpegQualities: readonly number[];
+}
+
+/**
+ * Re-encodes an image as PNG or JPEG within a byte budget. At each size the
+ * smaller encoding that fits wins; the longest side then drops by a quarter
+ * until one fits or the floor is passed. Formats this platform cannot decode
+ * fail closed rather than reaching the provider unchanged.
+ */
+export function reencodeWithinBudget(
+  buffer: Buffer,
+  mediaType: ImageMediaType,
+  budget: ReencodeBudget,
+): ResizedImage {
+  const onDarwin = getPlatform() === "macos";
+  if (!onDarwin && mediaType !== "image/png") {
+    throw new ImageUnsendableError(`cannot re-encode ${mediaType} images on this platform`);
+  }
+  const dims = readImageDimensions(buffer, mediaType);
+  if (dims === null) throw new ImageUnsendableError("could not read the image's dimensions");
+  const longest = Math.max(dims.width, dims.height);
+  let side = Math.min(budget.maxSide, longest);
+  while (true) {
+    const scale = side / longest;
+    const width = Math.max(1, Math.round(dims.width * scale));
+    const height = Math.max(1, Math.round(dims.height * scale));
+    const smallest = budgetEncodings(buffer, mediaType, { width, height }, budget)
+      .filter((candidate) => candidate.buffer.length <= budget.maxBytes)
+      .sort((a, b) => a.buffer.length - b.buffer.length)[0];
+    if (smallest) {
+      return {
+        ...smallest,
+        dimensions: { originalWidth: dims.width, originalHeight: dims.height, width, height },
+      };
+    }
+    if (side <= budget.minSide) throw new ImageCompressError(buffer.length, budget.maxBytes);
+    side = Math.floor((side * 3) / 4);
+  }
+}
+
+function budgetEncodings(
+  buffer: Buffer,
+  mediaType: ImageMediaType,
+  size: { width: number; height: number },
+  budget: ReencodeBudget,
+): ResizedImage[] {
+  if (getPlatform() !== "macos") {
+    return [{ buffer: resizePngPureJs(buffer, size.width, size.height), mediaType: "image/png" }];
+  }
+  const candidates: ResizedImage[] = [];
+  const png = runSipsToBuffer(buffer, mediaType, "png", size.width, size.height, 0);
+  if (png !== null) candidates.push({ buffer: png, mediaType: "image/png" });
+  for (const quality of budget.jpegQualities) {
+    const jpeg = runSipsToBuffer(buffer, mediaType, "jpeg", size.width, size.height, quality);
+    if (jpeg === null) break;
+    candidates.push({ buffer: jpeg, mediaType: "image/jpeg" });
+    if (jpeg.length <= budget.maxBytes) break;
+  }
+  return candidates;
+}
+
+const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+
+/** The format the bytes themselves declare, whatever a file name or label claims. */
+export function sniffImageMediaType(buffer: Buffer): ImageMediaType | null {
+  if (buffer.length >= 8 && buffer.subarray(0, 8).equals(PNG_SIGNATURE)) return "image/png";
+  if (buffer.length >= 3 && buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff) {
+    return "image/jpeg";
+  }
+  const gifHeader = buffer.subarray(0, 6).toString("ascii");
+  if (gifHeader === "GIF87a" || gifHeader === "GIF89a") return "image/gif";
+  if (
+    buffer.length >= 12 &&
+    buffer.subarray(0, 4).toString("ascii") === "RIFF" &&
+    buffer.subarray(8, 12).toString("ascii") === "WEBP"
+  ) {
+    return "image/webp";
+  }
+  return null;
+}
+
+/** Whether any pixel is non-opaque, or null if the PNG could not be decoded. */
+export function pngHasTransparency(buffer: Buffer): boolean | null {
   try {
     const png = PNG.sync.read(buffer);
     for (let offset = 3; offset < png.data.length; offset += 4) {
@@ -210,7 +308,7 @@ function pngHasTransparency(buffer: Buffer): boolean {
     }
     return false;
   } catch {
-    return true;
+    return null;
   }
 }
 

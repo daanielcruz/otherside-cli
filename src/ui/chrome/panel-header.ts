@@ -39,13 +39,16 @@ export function panelHasTabs(header: PanelHeader): boolean {
 
 export function panelTitleRowLine(
   header: PanelHeader,
-  headlineColor: TerminalColor,
+  headlineColor: TerminalColor | undefined,
   indent: string,
 ): string {
   const hasTabs = panelHasTabs(header);
   let line = indent;
   if (header.title !== undefined) {
-    line += renderTextWithStyles(header.title, { color: headlineColor, bold: true });
+    line += renderTextWithStyles(header.title, {
+      bold: true,
+      ...(headlineColor === undefined ? {} : { color: headlineColor }),
+    });
     if (hasTabs) {
       const marginRight =
         header.headerFocused !== undefined ? 1 : (header.activeTab ?? 0) === 0 ? 1 : 2;

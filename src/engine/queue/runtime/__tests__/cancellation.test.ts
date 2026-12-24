@@ -1,11 +1,10 @@
 import { describe, expect, it } from "bun:test";
 import {
   computeInterruptionResult,
-  computeRestoreUnansweredResult,
   type InterruptionSnapshot,
-  type RestoreUnansweredSnapshot,
 } from "@/engine/queue/runtime/cancellation.ts";
 import {
+  INTERRUPT_MARKER,
   INTERRUPT_MESSAGE,
   TOOL_INTERRUPT_MESSAGE,
 } from "@/engine/queue/runtime/interruption-text.ts";
@@ -19,27 +18,11 @@ function baseSnapshot(overrides: Partial<InterruptionSnapshot> = {}): Interrupti
     streamingId: null,
     currentTurnUserId: null,
     showFeedback: true,
-    conversationMarker: false,
     partialIdFallback: "p0",
     interruptId: "i0",
     provider: "anthropic",
     model: "claude-opus",
     nowIso: "2026-06-19T00:00:00.000Z",
-    ...overrides,
-  };
-}
-
-function baseRestoreSnapshot(
-  overrides: Partial<RestoreUnansweredSnapshot> = {},
-): RestoreUnansweredSnapshot {
-  return {
-    turnHadVisibleOutput: false,
-    streamingTextLength: 0,
-    entries: [],
-    promptTextLength: 0,
-    queueLength: 0,
-    currentTurnUserId: null,
-    currentTurnPrompt: null,
     ...overrides,
   };
 }
@@ -59,7 +42,6 @@ describe("computeInterruptionResult", () => {
       partialText: "hello world",
       streamingId: "a_0_0",
       currentTurnUserId: "u_0",
-      conversationMarker: true,
     });
     const result = computeInterruptionResult(snapshot);
     expect(result.assistantMessageToPush).toEqual({
@@ -74,8 +56,23 @@ describe("computeInterruptionResult", () => {
     });
     expect(result.userMessageToPush).toEqual({
       role: "user",
-      content: [{ type: "text", text: INTERRUPT_MESSAGE }],
+      content: [{ type: "text", text: INTERRUPT_MARKER }],
     });
+  });
+
+  it("keeps the marker on a line of its own before the next input", () => {
+    const result = computeInterruptionResult(
+      baseSnapshot({ partialText: "partial", streamingId: "a_0_0", currentTurnUserId: "u_0" }),
+    );
+    expect(result.userMessageToPush?.content).toEqual([
+      { type: "text", text: "[Request interrupted by user]\n" },
+    ]);
+    expect(result.userRecordToAppend).toMatchObject({
+      type: "user_message",
+      content: "[Request interrupted by user]\n",
+      isMeta: true,
+    });
+    expect(result.nextEntries.at(-1)).toMatchObject({ kind: "system", text: INTERRUPT_MESSAGE });
   });
 
   it("open tool blocks assistant emission AND user feedback", () => {
@@ -90,7 +87,6 @@ describe("computeInterruptionResult", () => {
       partialText: "partial",
       streamingId: "a_0_0",
       currentTurnUserId: "u_0",
-      conversationMarker: true,
     });
     const result = computeInterruptionResult(snapshot);
     expect(result.assistantMessageToPush).toBeNull();
@@ -134,87 +130,45 @@ describe("computeInterruptionResult", () => {
       streamingId: "a_0_0",
       currentTurnUserId: "u_0",
       showFeedback: false,
-      conversationMarker: true,
     });
     const result = computeInterruptionResult(snapshot);
     expect(result.nextEntries.some((e) => e.kind === "system")).toBe(false);
     expect(result.userMessageToPush).toBeNull();
   });
-});
 
-describe("computeRestoreUnansweredResult", () => {
-  it("turn with visible output cannot be restored", () => {
-    const result = computeRestoreUnansweredResult(
-      baseRestoreSnapshot({ turnHadVisibleOutput: true }),
-    );
-    expect(result.shouldRestore).toBe(false);
-  });
-
-  it("streaming text already received cannot be restored", () => {
-    const result = computeRestoreUnansweredResult(baseRestoreSnapshot({ streamingTextLength: 12 }));
-    expect(result.shouldRestore).toBe(false);
-  });
-
-  it("queue messages present block restore", () => {
-    const result = computeRestoreUnansweredResult(baseRestoreSnapshot({ queueLength: 1 }));
-    expect(result.shouldRestore).toBe(false);
-  });
-
-  it("prompt already populated blocks restore", () => {
-    const result = computeRestoreUnansweredResult(baseRestoreSnapshot({ promptTextLength: 3 }));
-    expect(result.shouldRestore).toBe(false);
-  });
-
-  it("missing userId or prompt blocks restore", () => {
-    const a = computeRestoreUnansweredResult(
-      baseRestoreSnapshot({ currentTurnUserId: null, currentTurnPrompt: "x" }),
-    );
-    const b = computeRestoreUnansweredResult(
-      baseRestoreSnapshot({ currentTurnUserId: "u", currentTurnPrompt: null }),
-    );
-    expect(a.shouldRestore).toBe(false);
-    expect(b.shouldRestore).toBe(false);
-  });
-
-  it("clean snapshot with userId + prompt restores", () => {
-    const result = computeRestoreUnansweredResult(
-      baseRestoreSnapshot({
-        currentTurnUserId: "u_5",
-        currentTurnPrompt: "what is 2+2?",
+  it("preserves partialTextRuns with phase on cancellation and leaves absent phase undefined", () => {
+    const withPhase = computeInterruptionResult(
+      baseSnapshot({
+        partialText: "I will inspect the files",
+        partialTextRuns: [{ text: "I will inspect the files", phase: "commentary" }],
+        streamingId: "a_0_0",
+        currentTurnUserId: "u_0",
       }),
     );
-    expect(result.shouldRestore).toBe(true);
-    if (result.shouldRestore) {
-      expect(result.userIdToRemove).toBe("u_5");
-      expect(result.promptToRestore).toBe("what is 2+2?");
-      expect(result.resetRenderSurface).toBe(true);
-    }
-  });
+    expect(withPhase.assistantMessageToPush).toEqual({
+      role: "assistant",
+      content: [{ type: "text", text: "I will inspect the files", phase: "commentary" }],
+    });
+    expect(withPhase.assistantRecordToAppend).toMatchObject({
+      type: "assistant_message",
+      content: "I will inspect the files",
+      textRuns: [{ text: "I will inspect the files", phase: "commentary" }],
+    });
 
-  it("resetRenderSurface=false when last entry is the in-flight user echo", () => {
-    const inFlightUser: TranscriptEntry = { id: "u_5", kind: "user", text: "hi" };
-    const result = computeRestoreUnansweredResult(
-      baseRestoreSnapshot({
-        currentTurnUserId: "u_5",
-        currentTurnPrompt: "hi",
-        entries: [inFlightUser],
+    const withoutPhase = computeInterruptionResult(
+      baseSnapshot({
+        partialText: "Unphased partial",
+        partialTextRuns: [{ text: "Unphased partial" }],
+        streamingId: "a_0_0",
+        currentTurnUserId: "u_0",
       }),
     );
-    expect(result.shouldRestore).toBe(true);
-    if (result.shouldRestore) {
-      expect(result.resetRenderSurface).toBe(false);
-    }
-  });
-
-  it("open tool entry blocks restore", () => {
-    const openTool: TranscriptEntry = { id: "t_1", kind: "tool", text: "running…" };
-    const result = computeRestoreUnansweredResult(
-      baseRestoreSnapshot({
-        currentTurnUserId: "u",
-        currentTurnPrompt: "go",
-        entries: [openTool],
-      }),
-    );
-    expect(result.shouldRestore).toBe(false);
+    expect(withoutPhase.assistantMessageToPush).toEqual({
+      role: "assistant",
+      content: [{ type: "text", text: "Unphased partial" }],
+    });
+    expect(
+      (withoutPhase.assistantMessageToPush?.content[0] as { phase?: unknown })?.phase,
+    ).toBeUndefined();
   });
 });

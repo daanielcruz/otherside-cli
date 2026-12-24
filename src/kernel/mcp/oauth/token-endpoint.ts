@@ -1,7 +1,7 @@
+import { oauthErrorCode, postOAuthRequest } from "./discovery.ts";
 import type { OAuthClientCredentials, OAuthToken } from "./token-store.ts";
 
 const TOKEN_TIMEOUT_MS = 15_000;
-const ERROR_BODY_CLIP = 200;
 
 export interface TokenExchangeRequest {
   tokenEndpoint: string;
@@ -20,10 +20,38 @@ export interface TokenRefreshRequest {
   scope?: string;
 }
 
-export class InvalidGrantError extends Error {
-  constructor(message: string) {
-    super(message);
+/**
+ * An OAuth endpoint's refusal, reported by its status and error code alone: the body
+ * is the server's text and never becomes part of a message.
+ */
+export class OAuthEndpointError extends Error {
+  readonly status: number;
+  readonly code: string | null;
+
+  constructor(endpoint: string, status: number, code: string | null) {
+    super(`${endpoint} HTTP ${status}${code ? ` (${code})` : ""}`);
+    this.name = "OAuthEndpointError";
+    this.status = status;
+    this.code = code;
+  }
+}
+
+export class InvalidGrantError extends OAuthEndpointError {
+  constructor(status: number) {
+    super("token endpoint", status, "invalid_grant");
     this.name = "InvalidGrantError";
+  }
+}
+
+/** The `error` code of an OAuth error response body, when it carries a well-formed one. */
+export async function readOAuthErrorCode(res: Response): Promise<string | null> {
+  try {
+    const body: unknown = await res.json();
+    return typeof body === "object" && body !== null
+      ? oauthErrorCode(Reflect.get(body, "error"))
+      : null;
+  } catch {
+    return null;
   }
 }
 
@@ -55,18 +83,19 @@ export async function refreshAccessToken(req: TokenRefreshRequest): Promise<OAut
 }
 
 async function postTokenRequest(endpoint: string, body: URLSearchParams): Promise<OAuthToken> {
-  const res = await fetch(endpoint, {
-    method: "POST",
-    headers: { "Content-Type": "application/x-www-form-urlencoded", Accept: "application/json" },
-    body,
-    signal: AbortSignal.timeout(TOKEN_TIMEOUT_MS),
+  const res = await postOAuthRequest({
+    url: endpoint,
+    role: "token endpoint",
+    init: {
+      headers: { "Content-Type": "application/x-www-form-urlencoded", Accept: "application/json" },
+      body,
+      signal: AbortSignal.timeout(TOKEN_TIMEOUT_MS),
+    },
   });
   if (!res.ok) {
-    const text = await safeReadText(res);
-    if (isInvalidGrant(text)) {
-      throw new InvalidGrantError(`token endpoint rejected grant: ${clip(text)}`);
-    }
-    throw new Error(`token endpoint HTTP ${res.status}: ${clip(text)}`);
+    const code = await readOAuthErrorCode(res);
+    if (code === "invalid_grant") throw new InvalidGrantError(res.status);
+    throw new OAuthEndpointError("token endpoint", res.status, code);
   }
   const data = (await res.json()) as Record<string, unknown>;
   return toToken(data);
@@ -89,20 +118,4 @@ function toToken(data: Record<string, unknown>): OAuthToken {
     ...(scope !== undefined ? { scope } : {}),
     ...(expiresAt !== undefined ? { expiresAt } : {}),
   };
-}
-
-function isInvalidGrant(text: string): boolean {
-  return /"error"\s*:\s*"invalid_grant"/.test(text);
-}
-
-async function safeReadText(res: Response): Promise<string> {
-  try {
-    return await res.text();
-  } catch {
-    return "";
-  }
-}
-
-function clip(text: string): string {
-  return text.length <= ERROR_BODY_CLIP ? text : `${text.slice(0, ERROR_BODY_CLIP)}…`;
 }

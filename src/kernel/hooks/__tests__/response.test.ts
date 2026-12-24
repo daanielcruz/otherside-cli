@@ -38,7 +38,10 @@ describe("continue: false", () => {
         matcher: "*",
         command: `printf '%s' '{"continue":false,"systemMessage":"policy says no"}'`,
       },
-      { kind: "stop", ctx: { sessionId: "s" } },
+      {
+        kind: "stop",
+        ctx: { sessionId: "s", transcriptPath: "/fictional/s.jsonl", cwd: "/fictional/project" },
+      },
     );
 
     expect(outcome).toEqual({ kind: "prompt_blocked", reason: "policy says no" });
@@ -69,7 +72,10 @@ describe("continue: false", () => {
   test("continue:true leaves the flow alone", async () => {
     const outcome = await fireEntry(
       { matcher: "*", command: `printf '%s' '{"continue":true}'` },
-      { kind: "stop", ctx: { sessionId: "s" } },
+      {
+        kind: "stop",
+        ctx: { sessionId: "s", transcriptPath: "/fictional/s.jsonl", cwd: "/fictional/project" },
+      },
     );
 
     expect(outcome.kind).toBe("ok");

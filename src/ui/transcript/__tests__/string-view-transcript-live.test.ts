@@ -1,5 +1,11 @@
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "bun:test";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, spyOn } from "bun:test";
 import chalk from "chalk";
+import {
+  appendAssistantText,
+  clear as clearBackgroundTasks,
+  resetEmitThrottleForTests,
+  startTask,
+} from "@/engine/background/tasks/background.ts";
 import { transcriptActions } from "@/store/transcript/index.ts";
 import { transcriptLiveActions } from "@/store/transcript/live.ts";
 import { stripAnsi } from "@/terminal-runtime/text/presentation-sequences.js";
@@ -37,6 +43,8 @@ beforeEach(() => {
 afterEach(() => {
   transcript?.unmount();
   transcript = undefined;
+  clearBackgroundTasks();
+  resetEmitThrottleForTests();
   transcriptActions.clear();
   transcriptLiveActions.reset();
 });
@@ -128,6 +136,57 @@ describe("StringViewTranscript live streaming", () => {
     expect(plain(transcript.renderLive(WIDTH)).join("\n")).toContain("live two");
     expect(transcript.takeScrollbackBatch(WIDTH)).toEqual({ mode: "idle" });
     expect(settledReads).toBe(readsAfterSettle);
+  });
+
+  it("reuses settled tool projections when a background agent reports progress", () => {
+    transcriptActions.replace(
+      Array.from({ length: 500 }, (_, index) => ({
+        id: `r_read-${index}`,
+        kind: "tool" as const,
+        title: "Read",
+        input: JSON.stringify({ file_path: `/workspace/file-${index}.ts` }),
+        text: "file contents",
+        resultMeta: { kind: "read" as const, numLines: 1, startLine: 1, totalLines: 1 },
+      })),
+    );
+    const task = startTask({
+      parentToolCallId: "call-live",
+      agentName: "reviewer",
+      isBackgrounded: true,
+    });
+    transcript = mount();
+    transcript.takeScrollbackBatch(WIDTH);
+    const parse = spyOn(JSON, "parse");
+    const stringify = spyOn(JSON, "stringify");
+    try {
+      for (let index = 0; index < 4; index++) {
+        resetEmitThrottleForTests();
+        appendAssistantText(task.id, "progress");
+        expect(transcript.takeScrollbackBatch(WIDTH)).toEqual({ mode: "idle" });
+      }
+      expect(parse).not.toHaveBeenCalled();
+      expect(stringify).not.toHaveBeenCalled();
+    } finally {
+      parse.mockRestore();
+      stringify.mockRestore();
+    }
+    transcriptActions.replaceMutable("r_read-499", (entry) => ({
+      ...entry,
+      title: "Bash",
+      text: "updated output",
+      resultMeta: {
+        kind: "bash",
+        status: "completed",
+        stdout: "updated output",
+        stderr: "",
+        exit_code: 0,
+      },
+    }));
+    const rewritten = transcript.takeScrollbackBatch(WIDTH);
+    expect(rewritten.mode).toBe("reflow");
+    expect(rewritten.mode === "reflow" ? plain([...rewritten.rows]).join("\n") : "").toContain(
+      "updated output",
+    );
   });
 
   it("emits each newly settled entry once and rebuilds all entries on resize", () => {

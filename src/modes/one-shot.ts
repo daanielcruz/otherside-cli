@@ -1,6 +1,7 @@
 import { OTHERSIDE_VERSION } from "@/boot/version.ts";
 import { runLogout } from "@/engine/contract/login.ts";
-import type { CliMode } from "@/modes/args.ts";
+import { AGENT_STORE_LABEL } from "@/engine/import/source.ts";
+import { type CliMode, terminalCommandHelp } from "@/modes/args.ts";
 
 /**
  * Runs the modes that answer on the terminal and leave (version, help, logout,
@@ -16,7 +17,29 @@ export async function maybeRunTerminalMode(mode: CliMode): Promise<boolean> {
     process.stdout.write(`otherside ${OTHERSIDE_VERSION}\n`);
     return true;
   }
+  if (mode.kind === "mcp" || mode.kind === "plugin") {
+    const code =
+      mode.kind === "mcp"
+        ? await (await import("@/modes/mcp/index.ts")).runMcpCommand(mode.command)
+        : await (await import("@/modes/plugins/index.ts")).runPluginCommand(mode.command);
+    process.exitCode = code;
+    return true;
+  }
+  if (mode.kind === "import") {
+    if (mode.command === null) {
+      const { IMPORT_HELP } = await import("@/modes/import/command.ts");
+      process.stdout.write(IMPORT_HELP);
+      return true;
+    }
+    const { runImportCommand } = await import("@/modes/import/index.ts");
+    process.exitCode = await runImportCommand(mode.command);
+    return true;
+  }
   if (mode.kind === "help") {
+    if (mode.topic) {
+      process.stdout.write(terminalCommandHelp(mode.topic));
+      return true;
+    }
     process.stdout.write(
       [
         `otherside ${OTHERSIDE_VERSION} — multi-provider coding agent`,
@@ -27,10 +50,15 @@ export async function maybeRunTerminalMode(mode: CliMode): Promise<boolean> {
         "  otherside --permission-mode <default|accept-edits|plan|yolo>",
         "  otherside --resume <id> resume a saved session",
         "  otherside -c | --continue resume the most recent session for the current cwd",
-        "  otherside --provider antigravity --model gemini-3.1-pro-high",
+        "  otherside --provider antigravity --model gemini-4-carbon",
         "  otherside -w | --worktree [name]  Create a new git worktree for this session (name, #<pr>, or a PR URL)",
         "  otherside --worktree [name] --tmux  also create a companion tmux session in the worktree",
         "  otherside logout --provider antigravity",
+        "  otherside mcp <command>                 configure and manage MCP servers",
+        "  otherside plugin <command>              manage plugins (alias: plugins)",
+        "  otherside plugin marketplace <command>  manage plugin marketplaces",
+        `  otherside import <command>              bring sessions in from ${AGENT_STORE_LABEL}, project by project`,
+        "  otherside <command> --help               display command-specific help",
         "  otherside -p | --print <prompt>                 run in non-interactive print mode (useful for scripts/pipes)",
         "  otherside -p <prompt> --output-format <format>  output format: text (default), json, or stream-json",
         "  otherside -p <prompt> --include-partial-messages include partial message chunks (requires stream-json format)",

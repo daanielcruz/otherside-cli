@@ -3,7 +3,6 @@ import {
   withEffortOverride,
   withLiveBrokerEffort,
 } from "@/engine/background/subagents/dispatcher.ts";
-import { defaultEffortForModel } from "@/engine/model/catalog.ts";
 import { registerAllProviders } from "@/engine/providers/bootstrap.ts";
 import type { BrokerHandle, RequestContext } from "@/kernel/std/types/request.ts";
 
@@ -57,11 +56,9 @@ describe("withEffortOverride", () => {
     expect(withEffortOverride(ctx, undefined)).toBe(ctx);
   });
 
-  it("settles a level the routed model lacks to that model's default", () => {
+  it("clamps a level the routed model lacks to the nearest lower supported level", () => {
     const grok = ctxWith({ provider: "xai", model: "grok-4.7", effort: "high" });
-    expect(withEffortOverride(grok, "max").effort).toBe(
-      defaultEffortForModel({ provider: "xai", model: "grok-4.7" }),
-    );
+    expect(withEffortOverride(grok, "max").effort).toBe("xhigh");
     expect(withEffortOverride(grok, "xhigh").effort).toBe("xhigh");
   });
 

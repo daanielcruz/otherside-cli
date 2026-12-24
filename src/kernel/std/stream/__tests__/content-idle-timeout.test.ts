@@ -1,11 +1,13 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, jest, test } from "bun:test";
 import type { ProviderEvent } from "@/kernel/std/types/events.ts";
 import {
   getContentIdleTimeoutMs,
   isContentProgressEvent,
+  PARSED_FRAME,
+  type TranslatedEvent,
   wrapProviderEventsWithContentIdleTimeout,
 } from "../content-idle-timeout.ts";
-import { StreamSilenceError } from "../idle-timeout.ts";
+import { firstResponseWindowMs, StreamSilenceError } from "../idle-timeout.ts";
 
 const ENV_KEY = "OTHERSIDE_CONTENT_IDLE_TIMEOUT_MS";
 
@@ -65,7 +67,12 @@ describe("isContentProgressEvent", () => {
     const progressEvents: ProviderEvent[] = [
       { kind: "message_start" },
       { kind: "usage" },
-      { kind: "usage_limits", provider: "codex", usage: {} },
+      {
+        kind: "usage_limits",
+        provider: "codex",
+        usage: {},
+        account: { provider: "codex", id: "fixture", identity: "" },
+      },
       { kind: "text_delta", text: "hi" },
       { kind: "thinking_delta", text: "hmm" },
       { kind: "thinking_signature", signature: "sig" },
@@ -146,6 +153,20 @@ describe("wrapProviderEventsWithContentIdleTimeout", () => {
     // actually took to notice — detection can lag by up to one tick.
     expect((error as StreamSilenceError).silenceMs).toBe(30);
     expect((error as StreamSilenceError).scope).toBe("content");
+    expect((error as StreamSilenceError).keepaliveProven).toBe(false);
+  });
+
+  test("says on the error whether the request's transport proves the connection alive", async () => {
+    async function* stalled(): AsyncIterable<ProviderEvent> {
+      await new Promise(() => {});
+    }
+    const wrapped = wrapProviderEventsWithContentIdleTimeout(stalled(), {
+      timeoutMs: 30,
+      checkIntervalMs: FAST_TICK_MS,
+      keepaliveProven: true,
+    });
+    const { error } = await collectUntilError(wrapped);
+    expect((error as StreamSilenceError).keepaliveProven).toBe(true);
   });
 
   test("content events re-arm the deadline — steady content never throws", async () => {
@@ -170,6 +191,24 @@ describe("wrapProviderEventsWithContentIdleTimeout", () => {
       "text_delta",
       "message_stop",
     ]);
+  });
+
+  test("parsed frames re-arm the deadline and are never forwarded", async () => {
+    async function* framesWithoutEvents(): AsyncIterable<TranslatedEvent> {
+      yield { kind: "text_delta", text: "a" };
+      for (let frame = 0; frame < 6; frame += 1) {
+        await new Promise((resolve) => setTimeout(resolve, 15));
+        yield PARSED_FRAME;
+      }
+      yield { kind: "message_stop", stop_reason: "end_turn" };
+    }
+    const wrapped = wrapProviderEventsWithContentIdleTimeout(framesWithoutEvents(), {
+      timeoutMs: 40,
+      checkIntervalMs: 5,
+    });
+    const { events, error } = await collectUntilError(wrapped);
+    expect(error).toBeNull();
+    expect(events.map((e) => e.kind)).toEqual(["text_delta", "message_stop"]);
   });
 
   test("throws before any event when the stream never produces a first event", async () => {
@@ -269,5 +308,150 @@ describe("wrapProviderEventsWithContentIdleTimeout", () => {
     expect(events.slice(1).every((event) => event.kind === "retry_status")).toBe(true);
     expect(error).toBeInstanceOf(StreamSilenceError);
     expect((error as StreamSilenceError).scope).toBe("content");
+  });
+});
+
+describe("wrapProviderEventsWithContentIdleTimeout upload window", () => {
+  const DEADLINE_MS = 300_000;
+  const ONE_SECOND_TICK_MS = 1_000;
+  // A request carrying ~90 MB of audio: about 400 s to send at 300 KB/s.
+  const AUDIO_REQUEST_BYTES = 119_600_000;
+  const AUDIO_WINDOW_MS = firstResponseWindowMs(DEADLINE_MS, AUDIO_REQUEST_BYTES);
+
+  interface HeldUpstream {
+    events: AsyncIterable<TranslatedEvent>;
+    release: () => void;
+  }
+
+  // Yields `first` once released, then never produces anything again.
+  function heldUpstream(first: TranslatedEvent[]): HeldUpstream {
+    let open: () => void = () => {};
+    const gate = new Promise<void>((resolve) => {
+      open = resolve;
+    });
+    async function* events(): AsyncIterable<TranslatedEvent> {
+      await gate;
+      yield* first;
+      await new Promise(() => {});
+    }
+    return { events: events(), release: () => open() };
+  }
+
+  interface PendingPull {
+    settled: boolean;
+    value?: ProviderEvent;
+    error?: unknown;
+  }
+
+  function pull(iterator: AsyncIterator<ProviderEvent>): PendingPull {
+    const outcome: PendingPull = { settled: false };
+    iterator.next().then(
+      (result) => {
+        outcome.settled = true;
+        outcome.value = result.value;
+      },
+      (error: unknown) => {
+        outcome.settled = true;
+        outcome.error = error;
+      },
+    );
+    return outcome;
+  }
+
+  async function settle(): Promise<void> {
+    for (let turn = 0; turn < 20; turn += 1) await Promise.resolve();
+  }
+
+  async function advanceTo(startMs: number, targetMs: number): Promise<void> {
+    jest.advanceTimersByTime(targetMs - (Date.now() - startMs));
+    await settle();
+  }
+
+  function wrapHeld(upstream: HeldUpstream, uploadBytes: number): AsyncIterator<ProviderEvent> {
+    return wrapProviderEventsWithContentIdleTimeout(upstream.events, {
+      timeoutMs: DEADLINE_MS,
+      uploadBytes,
+      checkIntervalMs: ONE_SECOND_TICK_MS,
+    })[Symbol.asyncIterator]();
+  }
+
+  beforeEach(() => {
+    jest.useFakeTimers();
+  });
+
+  afterEach(() => {
+    jest.useRealTimers();
+  });
+
+  test("a large body's first frame may arrive after the deadline while still inside its upload window", async () => {
+    const startMs = Date.now();
+    const upstream = heldUpstream([PARSED_FRAME, { kind: "message_start" }]);
+    const first = pull(wrapHeld(upstream, AUDIO_REQUEST_BYTES));
+
+    await advanceTo(startMs, 400_000);
+    expect(first.settled).toBe(false);
+
+    upstream.release();
+    await settle();
+    expect(first.error).toBeUndefined();
+    expect(first.value).toEqual({ kind: "message_start" });
+  });
+
+  test("a large body still expires once its upload window passes without a first frame", async () => {
+    const startMs = Date.now();
+    const first = pull(wrapHeld(heldUpstream([]), AUDIO_REQUEST_BYTES));
+
+    await advanceTo(startMs, AUDIO_WINDOW_MS - ONE_SECOND_TICK_MS);
+    expect(first.settled).toBe(false);
+
+    await advanceTo(startMs, AUDIO_WINDOW_MS);
+    expect(first.error).toBeInstanceOf(StreamSilenceError);
+    expect((first.error as StreamSilenceError).silenceMs).toBe(AUDIO_WINDOW_MS);
+  });
+
+  test("a request without upload allowance keeps the plain deadline before the first frame", async () => {
+    const startMs = Date.now();
+    const first = pull(wrapHeld(heldUpstream([]), 0));
+
+    await advanceTo(startMs, DEADLINE_MS - ONE_SECOND_TICK_MS);
+    expect(first.settled).toBe(false);
+
+    await advanceTo(startMs, DEADLINE_MS);
+    expect(first.error).toBeInstanceOf(StreamSilenceError);
+    expect((first.error as StreamSilenceError).silenceMs).toBe(DEADLINE_MS);
+  });
+
+  test("a small body widens the first window by exactly the byte watchdog's upload seconds", async () => {
+    const smallBodyBytes = 64 * 1024;
+    const smallWindowMs = DEADLINE_MS + 2_000;
+    const startMs = Date.now();
+    const first = pull(wrapHeld(heldUpstream([]), smallBodyBytes));
+
+    await advanceTo(startMs, smallWindowMs - ONE_SECOND_TICK_MS);
+    expect(first.settled).toBe(false);
+
+    await advanceTo(startMs, smallWindowMs);
+    expect(first.error).toBeInstanceOf(StreamSilenceError);
+    expect((first.error as StreamSilenceError).silenceMs).toBe(smallWindowMs);
+  });
+
+  test("silence after the first frame expires at the plain deadline, not the upload window", async () => {
+    const startMs = Date.now();
+    const upstream = heldUpstream([PARSED_FRAME, { kind: "message_start" }]);
+    const iterator = wrapHeld(upstream, AUDIO_REQUEST_BYTES);
+    const first = pull(iterator);
+    await advanceTo(startMs, 400_000);
+    upstream.release();
+    await settle();
+    expect(first.value).toEqual({ kind: "message_start" });
+
+    const second = pull(iterator);
+    await advanceTo(startMs, 400_000 + DEADLINE_MS - ONE_SECOND_TICK_MS);
+    expect(second.settled).toBe(false);
+
+    await advanceTo(startMs, 400_000 + DEADLINE_MS);
+    expect(second.error).toBeInstanceOf(StreamSilenceError);
+    expect((second.error as StreamSilenceError).silenceMs).toBe(DEADLINE_MS);
+    expect((second.error as StreamSilenceError).scope).toBe("content");
   });
 });

@@ -1,17 +1,33 @@
-import { describe, expect, it } from "bun:test";
-import { DEFAULT_CONFIG } from "@/kernel/config/config.ts";
+import { beforeAll, describe, expect, it } from "bun:test";
+import { windowPreferences } from "@/engine/computer-use/routes.ts";
+import { registerAllProviders } from "@/engine/providers/bootstrap.ts";
+import {
+  applySettingPatch,
+  settingChange,
+  workflowSizeGuidelineDescription,
+} from "@/engine/settings/index.ts";
+import {
+  DEFAULT_CONFIG,
+  type UserConfig,
+  WORKFLOW_SIZE_CLASSES as WORKFLOW_SIZE_CLASS_OPTIONS,
+} from "@/kernel/config/config.ts";
+import type { CredentialsBundle } from "@/kernel/storage/credentials.ts";
 import type { BrokerState } from "@/store/app-store/broker.ts";
 import { stripAnsi } from "@/terminal-runtime/text/presentation-sequences.ts";
-import { toggledBoolConfig } from "../row-actions.ts";
+import { readStringViewBrokerState } from "@/ui/chrome/status/string-view-state.ts";
+import { Glyph } from "@/ui/theme/theme.ts";
+import { steppedSettingChange, steppedTerminalConfig } from "../row-actions.ts";
 import {
-  configRows,
+  configSettingsContext,
   cycle,
-  cycleOrchestrationMode,
   editorModeDescription,
-  WORKFLOW_SIZE_CLASS_OPTIONS,
-  workflowSizeGuidelineDescription,
+  pageRows,
+  providerCredentialDisplay,
+  rowsFor,
+  terminalRows,
 } from "../rows.ts";
 import { createConfigPanel } from "../string-view.ts";
+import { stepWindowRole, windowRows } from "../window-roles.ts";
 
 const state: BrokerState = {
   provider: "anthropic",
@@ -19,8 +35,41 @@ const state: BrokerState = {
   effort: null,
   fastMode: false,
   permissionMode: "default",
-  orchestrationMode: "disabled",
+  multiProvider: false,
 };
+
+beforeAll(registerAllProviders);
+
+/** One step on a settings row, as the panel takes it. */
+function stepped(
+  id: string,
+  cfg: UserConfig,
+  credentials: CredentialsBundle | null,
+  direction: number,
+): UserConfig {
+  const change = steppedSettingChange(
+    configSettingsContext({ state, cfg, credentials }),
+    id,
+    direction,
+  );
+  const next = { ...cfg };
+  if (change) applySettingPatch(next, change.patch);
+  return next;
+}
+
+/** Every settings row the panel lists, page after page. */
+function settingsRows(
+  current: BrokerState,
+  cfg: UserConfig,
+  credentials: CredentialsBundle | null,
+) {
+  return [
+    ...pageRows("routing", { state: current, cfg, credentials }),
+    ...pageRows("agent", { state: current, cfg, credentials }),
+    ...pageRows("voice", { state: current, cfg, credentials }),
+    ...terminalRows(cfg),
+  ];
+}
 
 describe("workflow size guideline config row", () => {
   it("shows every value in the approved order with advisory descriptions", () => {
@@ -35,10 +84,10 @@ describe("workflow size guideline config row", () => {
       "Default advisory target: keep workflows under 15 agents.",
     );
     expect(
-      configRows(state, DEFAULT_CONFIG, null).find((row) => row.id === "workflowSizeGuideline"),
+      settingsRows(state, DEFAULT_CONFIG, null).find((row) => row.id === "workflowSizeGuideline"),
     ).toMatchObject({
       label: "Dynamic workflow size",
-      value: "default (medium)",
+      value: "Default (medium)",
       kind: "workflowSizeGuideline",
     });
   });
@@ -50,96 +99,38 @@ describe("workflow size guideline config row", () => {
   });
 });
 
-describe("orchestration config rows", () => {
-  it("renders exact mode values and descriptions", () => {
+describe("Multi-provider config row", () => {
+  it("is off by default and names what each state lets agents use", () => {
     const expected = [
-      [
-        "disabled",
-        "Agents use models from the current provider only. Full setup in /orchestration.",
-      ],
-      [
-        "default",
-        "Agents can select any available provider and model. Full setup in /orchestration.",
-      ],
-      [
-        "feudalism",
-        "Routes each delegated task through the emperor, shogun, daimyo, or samurai tier roster. Full setup in /orchestration.",
-      ],
+      [false, "disabled", "Agents use models from the current provider only."],
+      [true, "enabled", "Agents can select any available provider and model."],
     ] as const;
-    for (const [value, description] of expected) {
-      const mode = value === "feudalism" ? "feudalism" : value;
-      const row = configRows({ ...state, orchestrationMode: mode }, DEFAULT_CONFIG, null).find(
-        (candidate) => candidate.id === "multiprovider",
+    for (const [multiProvider, value, description] of expected) {
+      const row = settingsRows({ ...state, multiProvider }, DEFAULT_CONFIG, null).find(
+        (candidate) => candidate.id === "multiProvider",
       );
-      expect(row).toMatchObject({
-        label: "Orchestration",
-        value,
-        description,
+      expect(row).toMatchObject({ label: "Multi-provider", value, kind: "bool", description });
+    }
+  });
+
+  it("toggles in place, either arrow direction", () => {
+    for (const direction of [1, -1]) {
+      const change = steppedSettingChange(
+        configSettingsContext({ state, cfg: DEFAULT_CONFIG, credentials: null }),
+        "multiProvider",
+        direction,
+      );
+      expect(change).toMatchObject({
+        patch: { multiProvider: true },
+        effect: { kind: "multiProvider", enabled: true },
       });
     }
-  });
-
-  it("cycles in both arrow directions through the canonical values", () => {
-    expect(cycleOrchestrationMode("disabled", 1)).toBe("default");
-    expect(cycleOrchestrationMode("default", 1)).toBe("feudalism");
-    expect(cycleOrchestrationMode("feudalism", 1)).toBe("disabled");
-    expect(cycleOrchestrationMode("disabled", -1)).toBe("feudalism");
-    expect(cycleOrchestrationMode("feudalism", -1)).toBe("default");
-  });
-
-  it("shows quota only in feudalism with exact descriptions", () => {
-    for (const mode of ["disabled", "default"] as const) {
-      expect(
-        configRows({ ...state, orchestrationMode: mode }, DEFAULT_CONFIG, null).some(
-          (row) => row.id === "quotaFallback",
-        ),
-      ).toBe(false);
-    }
-    const feudalState = { ...state, orchestrationMode: "feudalism" as const };
-    const enabled = configRows(feudalState, { ...DEFAULT_CONFIG, quotaFallback: true }, null).find(
-      (row) => row.id === "quotaFallback",
-    );
-    expect(enabled?.description).toBe(
-      "Uses another provider when the preferred provider hits its quota.",
-    );
-    const disabled = configRows(
-      feudalState,
-      { ...DEFAULT_CONFIG, quotaFallback: false },
-      null,
-    ).find((row) => row.id === "quotaFallback");
-    expect(disabled?.description).toBe("Stops when the preferred provider hits its quota.");
-  });
-});
-
-describe("multi-model fork config row", () => {
-  it("defaults to disabled with the inherit hint, in every orchestration mode", () => {
-    for (const mode of ["disabled", "default", "feudalism"] as const) {
-      const row = configRows({ ...state, orchestrationMode: mode }, DEFAULT_CONFIG, null).find(
-        (candidate) => candidate.id === "multiModelFork",
-      );
-      expect(row).toMatchObject({
-        label: "Multi-model fork",
-        value: "disabled",
-        kind: "bool",
-        description: "Agents always inherit this session's provider and model.",
-      });
-    }
-  });
-
-  it("names the approval cost once enabled", () => {
-    const row = configRows(state, { ...DEFAULT_CONFIG, multiModelFork: true }, null).find(
-      (candidate) => candidate.id === "multiModelFork",
-    );
-    expect(row).toMatchObject({
-      value: "enabled",
-      description: "Agents may run on another provider/model after you approve the extra cost.",
-    });
   });
 });
 
 describe("language config rows", () => {
   it("uses the general language row without a separate dictation row", () => {
-    const rows = configRows(state, { ...DEFAULT_CONFIG, language: "Japanese" }, null);
+    const rows = settingsRows(state, { ...DEFAULT_CONFIG, language: "Japanese" }, null);
 
     expect(rows.find((row) => row.kind === "language")).toMatchObject({
       label: "Language",
@@ -171,68 +162,154 @@ describe("config panel list window", () => {
     const initial = panel.render(80).map(stripAnsi);
     expect(initial.some((line) => line.includes("more below"))).toBe(true);
 
-    for (let index = 0; index < 5; index++) panel.handleKey(down);
-    const afterMoving = panel.render(80).map(stripAnsi);
+    const rows = pageRows("routing", {
+      state: readStringViewBrokerState(),
+      cfg: DEFAULT_CONFIG,
+      credentials: null,
+    });
+    const target = rows.find((row) => row.settingId === "job.webSearch");
+    if (!target?.value) throw new Error("Expected a web search value");
+    const selected = (line: string) => line.trimStart().startsWith(Glyph.chevron + target.label);
+    let afterMoving = initial;
+    for (let step = 0; step < rows.length; step++) {
+      panel.handleKey(down);
+      afterMoving = panel.render(80).map(stripAnsi);
+      if (afterMoving.some(selected)) break;
+    }
+    expect(afterMoving.find(selected)).toContain(target.value);
     expect(afterMoving.some((line) => line.includes("more above"))).toBe(true);
     expect(afterMoving.some((line) => line.includes("more below"))).toBe(true);
   });
 });
 
-describe("media provider config rows", () => {
-  it("shows off for a provider without native image generation", () => {
-    const rows = configRows(state, DEFAULT_CONFIG, null);
-    expect(rows.find((row) => row.id === "imageGenProvider")).toMatchObject({
-      label: "Image generator",
-      value: "Off",
-      kind: "imageGeneratorProvider",
+describe("job rows", () => {
+  const signedIn = {
+    codex: { accessToken: "fixture", refreshToken: "fixture", expiresAt: 1 },
+  } as unknown as CredentialsBundle;
+
+  it("show the model or provider that runs now and how it was chosen", () => {
+    const rows = settingsRows(state, DEFAULT_CONFIG, signedIn);
+    expect(rows.find((row) => row.settingId === "job.imageParsing")).toMatchObject({
+      label: "Reading images",
+      kind: "readonly",
+      value: "claude-sonnet-4-5 · Anthropic",
+      description: "native",
     });
-    expect(rows.find((row) => row.id === "voiceProvider")).toMatchObject({
-      label: "Voice provider",
-      value: "Anthropic · native default · not configured",
-      kind: "voiceProvider",
+    expect(rows.some((row) => row.label === "Titles and short text")).toBe(false);
+    expect(rows.find((row) => row.settingId === "job.imageGeneration")).toMatchObject({
+      value: "Off",
+      description: "same as the session; Anthropic has no image generation.",
     });
   });
 
-  it("shows native defaults and labels explicit providers", () => {
-    const xaiRows = configRows(
-      { ...state, provider: "xai", model: "grok-4.6" },
-      DEFAULT_CONFIG,
-      null,
-    );
-    expect(xaiRows.find((row) => row.id === "imageGenProvider")).toMatchObject({
-      label: "Image generator",
-      value: "Grok · native default · not configured",
-      kind: "imageGeneratorProvider",
-    });
-    expect(xaiRows.find((row) => row.id === "voiceProvider")).toMatchObject({
-      label: "Voice provider",
-      value: "Grok · native default · not configured",
-      kind: "voiceProvider",
-    });
+  it("step their first choice through what the job can take, keeping the backups behind it", () => {
+    const cfg = { ...DEFAULT_CONFIG, jobs: { dictation: ["session", "codex"] } };
+    const next = stepped("job.dictation", cfg, signedIn, 1);
+    expect(next.jobs?.dictation).toEqual(["codex"]);
+    const back = stepped("job.dictation", next, signedIn, 1);
+    expect(back.jobs?.dictation).toEqual([]);
+  });
 
-    const geminiRows = configRows(
-      state,
-      { ...DEFAULT_CONFIG, imageGenProvider: "antigravity" },
-      null,
+  it("never step voice conversation to off: it always needs a provider", () => {
+    const row = settingsRows(state, DEFAULT_CONFIG, signedIn).find(
+      (candidate) => candidate.settingId === "job.voiceConversation",
     );
-    expect(geminiRows.find((row) => row.id === "imageGenProvider")?.value).toBe(
-      "Gemini · not configured",
-    );
+    expect(row?.label).toBe("Voice conversation");
+    expect(row?.value).toBe("Default");
+    expect(row?.description).toBe("same as the session");
+    expect(row?.choices).not.toContain("Off");
+  });
 
-    const nonNativeRows = configRows(
-      { ...state, provider: "deepseek", model: "deepseek-chat" },
-      { ...DEFAULT_CONFIG, voiceProvider: "anthropic" },
-      null,
+  it("can turn the native generator back on without allowing a different provider", () => {
+    const current = { ...state, provider: "codex" as const, model: "gpt-6.3-astra" };
+    const cfg: UserConfig = {
+      ...DEFAULT_CONFIG,
+      jobs: { imageGeneration: [], webSearch: ["duckduckgo"] },
+    };
+    const ctx = configSettingsContext({ state: current, cfg, credentials: signedIn });
+    const id = "job.imageGeneration";
+    const generator = () => settingsRows(current, cfg, signedIn).find((item) => item.id === id);
+    expect(generator()).toMatchObject({ value: "Off", choices: ["Same as the session", "Off"] });
+    expect(settingChange(ctx, id, ["minimax"])).toBeInstanceOf(Error);
+    const change = steppedSettingChange(ctx, id, 1);
+    if (!change) throw new Error("Expected native generation to be available");
+    applySettingPatch(cfg, change.patch);
+    expect(generator()).toMatchObject({ kind: "readonly", value: "Codex" });
+    expect(cfg.jobs).toEqual({ webSearch: ["duckduckgo"] });
+  });
+
+  it("write the jobs key in place of the key that held the job", () => {
+    const cfg = { ...DEFAULT_CONFIG, imageGenProvider: "off" as const };
+    const next = stepped("job.imageGeneration", cfg, signedIn, 1);
+    expect(next.imageGenProvider).toBeUndefined();
+    expect(next.jobs?.imageGeneration).toEqual(["session"]);
+  });
+});
+
+describe("Computer Use model rows", () => {
+  it("keeps the selected risk checker when changing the executor effort", () => {
+    const executor = { provider: "anthropic", model: "claude-opus-5-5" };
+    const decider = { provider: "codex", model: "gpt-6-luna" };
+    const cfg = { ...DEFAULT_CONFIG, computerUse: { executor, decider } };
+    const [row] = windowRows(cfg);
+    if (!row) throw new Error("Expected a Computer Use executor row");
+
+    const next = stepWindowRole(cfg, row, 1);
+    expect(next.computerUse).toEqual({ executor: { ...executor, effort: "low" }, decider });
+    expect(stepWindowRole(next, row, -1).computerUse).toEqual(cfg.computerUse);
+  });
+});
+
+describe("pages", () => {
+  it("put each group under its heading, models first, then behaviour, then the terminal's own rows", () => {
+    const labels = (rows: { label: string }[]) => rows.map((row) => row.label).filter(Boolean);
+    const models = labels(
+      rowsFor({ tab: "models", state, cfg: DEFAULT_CONFIG, version: "0", credentials: null }),
     );
-    expect(nonNativeRows.find((row) => row.id === "voiceProvider")?.value).toBe(
-      "Anthropic · not configured",
+    expect(models).toEqual([
+      "Overrides",
+      "Reading images",
+      "Generating images",
+      "Web search",
+      "Subagents",
+      "Multi-provider",
+      ...(process.platform === "darwin" ? ["Computer Use executor"] : []),
+    ]);
+    const behaviour = labels(
+      rowsFor({ tab: "behaviour", state, cfg: DEFAULT_CONFIG, version: "0", credentials: null }),
     );
+    expect(behaviour.slice(0, 5)).toEqual([
+      "Permissions",
+      "Default permission mode",
+      "Conversation",
+      "Effort",
+      "Auto-compact",
+    ]);
+    expect(
+      labels(
+        rowsFor({ tab: "voice", state, cfg: DEFAULT_CONFIG, version: "0", credentials: null }),
+      ),
+    ).toEqual([
+      "Voice",
+      "Dictation",
+      "Voice conversation",
+      "Microphone",
+      "Conversation speaker",
+      "Conversation turn-taking",
+      "Speaking speed",
+      "Spoken language",
+    ]);
+    expect(
+      labels(
+        rowsFor({ tab: "terminal", state, cfg: DEFAULT_CONFIG, version: "0", credentials: null }),
+      ),
+    ).toEqual(["Show tips", "Verbose output", "Editor mode", "Local notifications"]);
   });
 });
 
 describe("transcript view config rows", () => {
   it("offers thinking summaries, verbose output, and startup view mode with defaults", () => {
-    const rows = configRows(state, DEFAULT_CONFIG, null);
+    const rows = settingsRows(state, DEFAULT_CONFIG, null);
     expect(rows.find((row) => row.id === "showThinkingSummaries")).toMatchObject({
       label: "Thinking summaries",
       value: "true",
@@ -246,7 +323,7 @@ describe("transcript view config rows", () => {
   });
 
   it("reflects persisted values", () => {
-    const rows = configRows(
+    const rows = settingsRows(
       state,
       { ...DEFAULT_CONFIG, showThinkingSummaries: false, verbose: true },
       null,
@@ -259,7 +336,7 @@ describe("transcript view config rows", () => {
 describe("editor mode config row", () => {
   it("offers the setting with the shipped default in force", () => {
     expect(
-      configRows(state, DEFAULT_CONFIG, null).find((row) => row.id === "editorMode"),
+      settingsRows(state, DEFAULT_CONFIG, null).find((row) => row.id === "editorMode"),
     ).toMatchObject({
       label: "Editor mode",
       value: "normal",
@@ -268,7 +345,7 @@ describe("editor mode config row", () => {
   });
 
   it("names the mode in force once it is chosen", () => {
-    const rows = configRows(state, { ...DEFAULT_CONFIG, editorMode: "vim" }, null);
+    const rows = settingsRows(state, { ...DEFAULT_CONFIG, editorMode: "vim" }, null);
 
     expect(rows.find((row) => row.id === "editorMode")?.value).toBe("vim");
   });
@@ -282,10 +359,73 @@ describe("editor mode config row", () => {
   });
 
   it("flips between the two modes and back", () => {
-    const toVim = toggledBoolConfig(DEFAULT_CONFIG, "editorMode", state, 0);
+    const toVim = steppedTerminalConfig(DEFAULT_CONFIG, "editorMode", 1);
     expect(toVim?.cfg.editorMode).toBe("vim");
 
-    const backToNormal = toggledBoolConfig(toVim?.cfg ?? DEFAULT_CONFIG, "editorMode", state, 0);
+    const backToNormal = steppedTerminalConfig(toVim?.cfg ?? DEFAULT_CONFIG, "editorMode", 1);
     expect(backToNormal?.cfg.editorMode).toBe("normal");
   });
+});
+
+describe("output style config row", () => {
+  it("saves the choice in the session directory's local settings", () => {
+    const styles = [{ value: "Proactive", label: "Proactive", description: "Fixture" }];
+    const change = settingChange(
+      configSettingsContext({ state, cfg: DEFAULT_CONFIG, credentials: null }, styles),
+      "outputStyle",
+      "Proactive",
+    );
+    expect(change).toMatchObject({
+      patch: { outputStyle: "Proactive" },
+      scope: { kind: "local", directory: process.cwd() },
+    });
+  });
+});
+
+describe("Google Cloud provider row", () => {
+  it("names the gcloud project, or the Gemini API key masked", () => {
+    expect(providerCredentialDisplay("google-cloud", {}).value).toBe("not configured");
+    expect(
+      providerCredentialDisplay("google-cloud", {
+        "google-cloud": { project: "sample-project", account: "fixture@example.org" },
+      }).value,
+    ).toBe("project sample-project");
+    const key = providerCredentialDisplay("google-cloud", {
+      "google-cloud": { apiKey: "test-gemini-key" },
+    });
+    expect(key.value).toStartWith("Gemini API key ");
+    expect(key.value).not.toContain("test-gemini-key");
+  });
+});
+
+it("treats a legacy saved gemini engine as the saved session executor", () => {
+  const preferences = {
+    engine: "gemini",
+    executor: { provider: "anthropic", model: "claude-haiku-5-5" },
+  };
+  const cfg = { ...DEFAULT_CONFIG, computerUse: preferences };
+  const rows = windowRows(cfg);
+  expect(rows).toHaveLength(2);
+  expect(rows[0]?.value).toBe("anthropic/claude-haiku-5-5");
+});
+
+it("shows the realtime engine's route and steps back to the saved executor", () => {
+  const preferences = {
+    engine: "realtime",
+    mode: "background",
+    executor: { provider: "anthropic", model: "claude-haiku-5-5" },
+  };
+  const cfg = { ...DEFAULT_CONFIG, computerUse: preferences };
+  const rows = windowRows(cfg);
+  expect(rows).toHaveLength(1);
+  expect(rows[0]?.value).toBe("codex/sd-fast");
+  for (const direction of [-1, 1]) {
+    const restored = stepWindowRole(cfg, rows[0]!, direction);
+    expect(restored.computerUse).toEqual({
+      executor: preferences.executor,
+      engine: "default",
+    });
+    const stepped = stepWindowRole(restored, rows[0]!, direction);
+    expect(windowPreferences.safeParse(stepped.computerUse ?? {}).success).toBeTrue();
+  }
 });

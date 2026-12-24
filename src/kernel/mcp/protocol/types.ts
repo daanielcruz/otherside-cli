@@ -1,5 +1,13 @@
+export interface McpOAuthConfig {
+  clientId?: string;
+  callbackPort?: number;
+  scope?: string;
+  scopes?: string;
+}
+
 export interface StdioServerConfig {
   type: "stdio";
+  timeout?: number;
   command: string;
   args: string[];
   env?: Record<string, string>;
@@ -11,6 +19,8 @@ export interface HttpServerConfig {
   url: string;
   headers?: Record<string, string>;
   oauthScopes?: string;
+  oauth?: McpOAuthConfig;
+  timeout?: number;
 }
 
 export interface SseServerConfig {
@@ -18,9 +28,24 @@ export interface SseServerConfig {
   url: string;
   headers?: Record<string, string>;
   oauthScopes?: string;
+  oauth?: McpOAuthConfig;
+  timeout?: number;
 }
 
-export type McpServerConfig = StdioServerConfig | HttpServerConfig | SseServerConfig;
+export interface WebSocketServerConfig {
+  type: "ws";
+  url: string;
+  headers?: Record<string, string>;
+  oauthScopes?: string;
+  oauth?: McpOAuthConfig;
+  timeout?: number;
+}
+
+export type McpServerConfig =
+  | StdioServerConfig
+  | HttpServerConfig
+  | SseServerConfig
+  | WebSocketServerConfig;
 
 export type McpServerSpec = string | { [name: string]: McpServerConfig };
 
@@ -109,6 +134,12 @@ export type McpServerStatus =
   | "pending"
   | "untrusted";
 
+/** What a server's 401 asked for: where its protected resource metadata lives, and the scope it wants. */
+export interface McpAuthChallenge {
+  resourceMetadataUrl: string | null;
+  scope: string | null;
+}
+
 export interface McpServerInspection {
   status: McpServerStatus;
   statusText: string;
@@ -116,11 +147,24 @@ export interface McpServerInspection {
   /** Connected, but the tools/list call itself failed. */
   toolsError?: boolean;
   error: string | null;
+  /** The challenge behind a needs-auth status, carried into the sign-in it prompts. */
+  authChallenge?: McpAuthChallenge;
+  /** What the connected server tells its clients about itself. */
+  instructions?: string;
+}
+
+/** What a server reports about a tool call still running. */
+export interface McpToolProgress {
+  progress: number;
+  total?: number;
+  message?: string;
 }
 
 export interface McpCallToolOptions {
-  /** Ends the call when the turn that started it ends. Absent = only the transport deadline applies. */
-  signal?: AbortSignal;
+  /** Ends the call when the turn that started it ends. Absent = only the call's own budget applies. */
+  signal?: AbortSignal | undefined;
+  /** Hears each progress report the server sends for this call. */
+  onProgress?: ((progress: McpToolProgress) => void) | undefined;
 }
 
 export interface McpPromptInfo {
@@ -151,6 +195,14 @@ export interface McpClient {
   close(): void;
 }
 
+/** What whoever opens a connection hears from it while it lives. */
+export interface McpConnectionHooks {
+  /** Runs once when the connection ends, whichever side ended it. */
+  onClosed(): void;
+}
+
+export const UNOBSERVED_CONNECTION: McpConnectionHooks = { onClosed: () => {} };
+
 /** JSON-RPC error raised by MCP transports, preserving the numeric code. */
 export class McpRpcError extends Error {
   readonly code: number;
@@ -161,6 +213,33 @@ export class McpRpcError extends Error {
     this.name = "McpRpcError";
     this.method = method;
     this.code = typeof error.code === "number" ? error.code : 0;
+  }
+}
+
+/** A server answered over HTTP with a status other than success; the status says what kind of failure. */
+export class McpHttpError extends Error {
+  readonly status: number;
+
+  constructor(message: string, status: number) {
+    super(message);
+    this.name = "McpHttpError";
+    this.status = status;
+  }
+}
+
+/** A connection that ended while a request on it was still waiting, or before one could be sent. */
+export class McpConnectionClosedError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "McpConnectionClosedError";
+  }
+}
+
+/** A server that did not answer in time. Named like the runtime's own deadline errors. */
+export class McpTimeoutError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "TimeoutError";
   }
 }
 
@@ -185,13 +264,11 @@ export interface JsonRpcResponse {
 }
 
 export class UnauthorizedError extends Error {
-  readonly challenge: string;
-  readonly resourceMetadataUrl: string | null;
+  readonly challenge: McpAuthChallenge;
 
-  constructor(options: { message: string; challenge: string; resourceMetadataUrl: string | null }) {
+  constructor(options: { message: string; challenge: McpAuthChallenge }) {
     super(options.message);
     this.name = "UnauthorizedError";
     this.challenge = options.challenge;
-    this.resourceMetadataUrl = options.resourceMetadataUrl;
   }
 }

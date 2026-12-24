@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { defaultEffortForModel, effortLevelsForModel } from "@/engine/model/catalog.ts";
-import { setCredentialsLoaderForTests } from "@/engine/model/tier/usability.ts";
+import { setCredentialsLoaderForTests } from "@/engine/model/facts/provider-usability.ts";
 import { registerAllProviders } from "@/engine/providers/bootstrap.ts";
 import {
   clearRoutingUsage,
@@ -16,7 +16,6 @@ import {
   subscribe,
 } from "@/kernel/channels/permission.ts";
 import { getRuntimeKind, setRuntimeKind } from "@/kernel/std/proc/runtime-mode.ts";
-import type { OrchestrationMode } from "@/kernel/std/types/orchestration-mode.ts";
 import type { RequestContext } from "@/kernel/std/types/request.ts";
 import type { CredentialsBundle } from "@/kernel/storage/credentials.ts";
 import {
@@ -32,9 +31,9 @@ registerAllProviders();
 const SESSION_PROVIDER = "anthropic";
 const SESSION_MODEL = "claude-opus-5-5";
 const OTHER_PROVIDER = "codex";
-const OTHER_MODEL = "gpt-5.6-terra";
+const OTHER_MODEL = "gpt-6.1-terra";
 // Every Codex model serves `max`; a Gemini route is the one that cannot.
-const NO_MAX_ROUTE = { provider: "antigravity", model: "gemini-3.8-flash" } as const;
+const NO_MAX_ROUTE = { provider: "antigravity", model: "gemini-4-hydrogen" } as const;
 
 // Hermetic bundle: only the two providers the pins under test name are
 // credentialed, so nothing else can be picked up as a usable route.
@@ -44,19 +43,15 @@ const CODEX_AND_ANTHROPIC = (): CredentialsBundle =>
     anthropic: { accessToken: "placeholder" },
   }) as unknown as CredentialsBundle;
 
-function ctxWith(
-  multiModelForkEnabled: boolean | undefined,
-  orchestrationMode: OrchestrationMode = "default",
-): RequestContext {
+function ctxWith(multiProvider: boolean | undefined): RequestContext {
   return {
     provider: SESSION_PROVIDER,
     model: SESSION_MODEL,
     effort: null,
     permissionMode: "default",
-    orchestrationMode,
     sessionId: "route-override-session",
     cwd: "/workspace/placeholder",
-    ...(multiModelForkEnabled !== undefined ? { multiModelForkEnabled } : {}),
+    ...(multiProvider !== undefined ? { multiProvider } : {}),
   } as RequestContext;
 }
 
@@ -121,11 +116,11 @@ describe("fork route pairs on the wire", () => {
       route: { provider: OTHER_PROVIDER, model: OTHER_MODEL },
     });
     expect(forkRouteFromRoutingField({ model: OTHER_MODEL }).ok).toBe(false);
-    expect(forkRouteFromRoutingField("codex/gpt-5.6-terra").ok).toBe(false);
+    expect(forkRouteFromRoutingField("codex/gpt-6.1-terra").ok).toBe(false);
   });
 });
 
-describe("multi-model fork gate on spawn", () => {
+describe("multi-provider gate on spawn", () => {
   it("rejects a differing pair while the setting is off, without prompting", async () => {
     const { prompts, stop } = autoAnswerPermissions("allow");
     try {
@@ -135,8 +130,8 @@ describe("multi-model fork gate on spawn", () => {
       );
       expect(result.ok).toBe(false);
       if (!result.ok) {
-        expect(result.error).toContain("MultiModelForkDisabled");
-        expect(result.error).toContain('"Multi-model fork"');
+        expect(result.error).toContain("MultiProviderDisabled");
+        expect(result.error).toContain('"Multi-provider"');
         expect(result.error).toContain("Do not retry with a route");
       }
       expect(prompts).toHaveLength(0);
@@ -174,15 +169,12 @@ describe("multi-model fork gate on spawn", () => {
 });
 
 describe("permission flow for a differing fork route", () => {
-  it.each([
-    "default",
-    "feudalism",
-  ] as const)("raises the unchanged modal and pins the pair on %s approval", async (orchestrationMode) => {
+  it("raises the unchanged modal and pins the pair on approval", async () => {
     const { prompts, stop } = autoAnswerPermissions("allow");
     try {
       const result = await authorizeForkSpawnRoute(
         { provider: OTHER_PROVIDER, model: OTHER_MODEL },
-        ctxWith(true, orchestrationMode),
+        ctxWith(true),
       );
 
       expect(prompts).toHaveLength(1);
@@ -249,15 +241,12 @@ describe("permission flow for a differing fork route", () => {
     }
   });
 
-  it.each([
-    "default",
-    "feudalism",
-  ] as const)("fails an off-catalog pin with no substitution on %s", async (orchestrationMode) => {
+  it("fails an off-catalog pin with no substitution", async () => {
     const { prompts, stop } = autoAnswerPermissions("allow");
     try {
       const result = await authorizeForkSpawnRoute(
         { provider: OTHER_PROVIDER, model: "model-that-does-not-exist" },
-        ctxWith(true, orchestrationMode),
+        ctxWith(true),
       );
       expect(result.ok).toBe(false);
       if (!result.ok) {
@@ -321,7 +310,7 @@ describe("SendMessage route switch classification", () => {
     );
     expect(decision.kind).toBe("rejected");
     if (decision.kind === "rejected") {
-      expect(decision.error).toContain("MultiModelForkDisabled");
+      expect(decision.error).toContain("MultiProviderDisabled");
     }
   });
 
@@ -345,16 +334,17 @@ describe("SendMessage route switch classification", () => {
 });
 
 describe("pinning a route", () => {
-  it("drops an effort level the pinned model cannot serve", () => {
+  it("clamps an effort level the pinned model cannot serve to the nearest lower level", () => {
     const target = NO_MAX_ROUTE;
-    expect(effortLevelsForModel(target)).not.toContain("max");
+    const supported = effortLevelsForModel(target);
+    expect(supported).not.toContain("max");
     const ctx = { ...ctxWith(true), effort: "max" } as RequestContext;
 
     const pinned = withPinnedForkRoute(ctx, target);
 
     expect(pinned.provider).toBe(target.provider);
     expect(pinned.model).toBe(target.model);
-    expect(pinned.effort).toBe(defaultEffortForModel(target));
+    expect(pinned.effort).toBe(supported.at(-1) ?? defaultEffortForModel(target));
     expect(pinned.sessionId).toBe(ctx.sessionId);
   });
 

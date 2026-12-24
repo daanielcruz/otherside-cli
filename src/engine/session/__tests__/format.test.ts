@@ -103,13 +103,13 @@ describe("formatQuotaWarningMessage (central per-scope template)", () => {
   });
 
   it("normalizes Z.AI and xAI plan labels", () => {
-    expect(formatQuotaWarningMessage("glm", 96, "Weekly quota", null)).toBe(
+    expect(formatQuotaWarningMessage("zai", 96, "Weekly quota", null)).toBe(
       "[Z.AI] 96% Weekly · resets unknown",
     );
-    expect(formatQuotaWarningMessage("glm", 3, "MCP quota", null)).toBe(
+    expect(formatQuotaWarningMessage("zai", 3, "MCP quota", null)).toBe(
       "[Z.AI] 3% MCP · resets unknown",
     );
-    expect(formatQuotaWarningMessage("glm", 0, "5-hour prompt pool", null)).toBe(
+    expect(formatQuotaWarningMessage("zai", 0, "5-hour prompt pool", null)).toBe(
       "[Z.AI] 0% Session · resets unknown",
     );
     expect(formatQuotaWarningMessage("xai", 17, "Monthly credits", null)).toBe(

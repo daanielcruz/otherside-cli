@@ -16,6 +16,8 @@ import type { StringViewContext } from "@/terminal-runtime/string-view/component
 import { stripAnsi } from "@/terminal-runtime/text/presentation-sequences.ts";
 import { armCtrlXChord, releaseCtrlXChord } from "@/ui/input/ctrl-x-chord.ts";
 import { resetKillRing } from "@/ui/input/kill-ring.ts";
+import { isBinaryGarbage } from "@/ui/input/paste/clipboard.ts";
+import { PASTE_EXPAND_HINT_MS, PromptPaste } from "@/ui/input/prompt-paste.ts";
 import { StringViewPrompt } from "@/ui/input/string-view-prompt.ts";
 
 let prompt: StringViewPrompt;
@@ -110,15 +112,10 @@ describe("StringViewPrompt navigation", () => {
 
   it("restores queued messages before navigating history from an empty prompt", () => {
     let restores = 0;
-    const queuedPrompt = new StringViewPrompt(
-      undefined,
-      undefined,
-      () => {
-        restores++;
-        return "queued message";
-      },
-      { allowed: false, markShown() {} },
-    );
+    const queuedPrompt = new StringViewPrompt(undefined, undefined, () => {
+      restores++;
+      return "queued message";
+    });
 
     queuedPrompt.handleKey(keyEvent("up", "\x1b[A"));
 
@@ -126,22 +123,50 @@ describe("StringViewPrompt navigation", () => {
     expect(restores).toBe(1);
   });
 
-  it("shows the queued-edit hint once per prompt session while a turn is active", () => {
+  it("brings queued messages back above a draft, the caret still where it was in the draft", () => {
+    const queuedPrompt = new StringViewPrompt(undefined, undefined, () => "u one\nu two");
+    setPromptText("draft");
+    queuedPrompt.mount({ requestRender() {}, pushFocus() {}, popFocus() {} });
+    queuedPrompt.handleKey(keyEvent("left", "\x1b[D"));
+
+    queuedPrompt.handleKey(keyEvent("up", "\x1b[A"));
+
+    expect(queuedPrompt.getText()).toBe("u one\nu two\ndraft");
+    expect(queuedPrompt.getCaretOffset()).toBe("u one\nu two\ndraf".length);
+    queuedPrompt.unmount();
+  });
+
+  it("moves up inside a draft before it takes the queue back", () => {
+    let restores = 0;
+    const queuedPrompt = new StringViewPrompt(undefined, undefined, () => {
+      restores++;
+      return "queued";
+    });
+    setPromptText("first line\nsecond line");
+    queuedPrompt.mount({ requestRender() {}, pushFocus() {}, popFocus() {} });
+
+    queuedPrompt.handleKey(keyEvent("up", "\x1b[A"));
+
+    expect(restores).toBe(0);
+    expect(queuedPrompt.getText()).toBe("first line\nsecond line");
+    queuedPrompt.unmount();
+  });
+
+  it("keeps the queued-edit hint for as long as anything is queued, a turn running or not", () => {
     queueStore.setState(() => ({
       messages: [{ id: "q1", text: "queued", expanded: "queued" }],
     }));
+    const queuedPrompt = new StringViewPrompt();
+
+    for (let render = 0; render < 5; render++) {
+      expect(stripAnsi(queuedPrompt.render(80)[1] ?? "")).toContain(
+        "Press up to edit queued messages",
+      );
+    }
     runningRef.current = true;
-    let shown = 0;
-    const queuedPrompt = new StringViewPrompt(undefined, undefined, undefined, {
-      allowed: true,
-      markShown: () => shown++,
-    });
-
-    const first = queuedPrompt.render(80).map(stripAnsi);
-    queuedPrompt.render(80);
-
-    expect(first[1]).toContain("Press up to edit queued messages");
-    expect(shown).toBe(1);
+    expect(stripAnsi(queuedPrompt.render(80)[1] ?? "")).toContain(
+      "Press up to edit queued messages",
+    );
   });
 });
 
@@ -339,7 +364,7 @@ describe("StringViewPrompt external editor", () => {
     seen: string[];
   } {
     const seen: string[] = [];
-    const view = new StringViewPrompt(undefined, undefined, undefined, undefined, null, (text) => {
+    const view = new StringViewPrompt(undefined, undefined, undefined, (text) => {
       seen.push(text);
       return edit(text);
     });
@@ -484,6 +509,46 @@ describe("StringViewPrompt history and multiline input", () => {
     expect(prompt.getText()).toBe("[Pasted text #1 +2 lines]");
   });
 
+  it("truncates an expanded paste exceeding 10k chars into a head/tail preview", () => {
+    const giant = Array.from(
+      { length: 120 },
+      (_, i) => `L${String(i + 1).padStart(4, "0")} ${"x".repeat(95)}`,
+    ).join("\n");
+    press("", giant, { isPasted: true });
+    expect(prompt.getText()).toBe("[Pasted text #1 +119 lines]");
+
+    press("", giant, { isPasted: true });
+    expect(prompt.getText()).toContain("[...Truncated text #2 +");
+    expect(prompt.getText().startsWith("L0001 ")).toBe(true);
+    expect(prompt.getText().endsWith("x".repeat(95))).toBe(true);
+  });
+
+  it("holds the paste expand hint for 8 seconds and falls back from image paste to clipboard text", () => {
+    expect(PASTE_EXPAND_HINT_MS).toBe(8_000);
+    let buffer = "";
+    let caret = 0;
+    let clipboardText = "alpha\nbeta\ngamma\ndelta";
+    const paste = new PromptPaste({
+      text: () => buffer,
+      caret: () => caret,
+      terminalRows: () => 24,
+      apply: (next, nextCaret) => {
+        buffer = next;
+        caret = nextCaret;
+      },
+      readClipboardImage: () => null,
+      readClipboardText: () => clipboardText,
+    });
+
+    expect(paste.insertClipboardImage()).toBe(true);
+    expect(buffer).toBe("[Pasted text #1 +3 lines]");
+
+    clipboardText = "bad\x00binary";
+    expect(isBinaryGarbage(clipboardText)).toBe(true);
+    expect(paste.insertClipboardImage()).toBe(false);
+    paste.dispose();
+  });
+
   it("renders the shell-mode glyph instead of the prompt chevron", () => {
     press(undefined, "!");
     const content = stripAnsi(prompt.render(40)[1] ?? "");
@@ -506,50 +571,6 @@ describe("StringViewPrompt slash argument hints", () => {
     typeText("/fork something");
     const rows = prompt.render(80).map(stripAnsi);
     expect(rows[1]).not.toContain("<directive>");
-  });
-});
-
-describe("StringViewPrompt Apple_Terminal Shift+Return", () => {
-  function promptWithReader(reader: (() => boolean) | null): {
-    view: StringViewPrompt;
-    sent: string[];
-  } {
-    const sent: string[] = [];
-    const view = new StringViewPrompt(
-      (text) => sent.push(text),
-      undefined,
-      undefined,
-      undefined,
-      reader,
-    );
-    view.mount({ requestRender() {}, pushFocus() {}, popFocus() {} });
-    return { view, sent };
-  }
-
-  it("inserts a newline when the probe reports Shift held", () => {
-    const { view, sent } = promptWithReader(() => true);
-    for (const character of "abc") view.handleKey(keyEvent(undefined, character));
-    view.handleKey(keyEvent("return", "\r"));
-    view.handleKey(keyEvent(undefined, "d"));
-    view.handleKey(keyEvent("return", "\r", { shift: true }));
-    expect(sent).toEqual([]);
-    view.unmount();
-    setPromptText("");
-  });
-
-  it("submits when the probe reports Shift up, and with no probe at all", () => {
-    const { view, sent } = promptWithReader(() => false);
-    for (const character of "ok") view.handleKey(keyEvent(undefined, character));
-    view.handleKey(keyEvent("return", "\r"));
-    expect(sent).toEqual(["ok"]);
-    view.unmount();
-
-    const bare = promptWithReader(null);
-    for (const character of "go") bare.view.handleKey(keyEvent(undefined, character));
-    bare.view.handleKey(keyEvent("return", "\r"));
-    expect(bare.sent).toEqual(["go"]);
-    bare.view.unmount();
-    setPromptText("");
   });
 });
 

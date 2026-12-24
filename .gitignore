@@ -36,9 +36,9 @@ report.[0-9]_.[0-9]_.[0-9]_.[0-9]_.json
 # otherside
 .otherside
 
-# design web embed (regenerated each build)
-src/design/bridge/web/
-src/design/bridge/web-assets.generated.ts
+# design module, kept out of the published cli
+src/design/
+src/backend/design/
 
 # bun-build temp artifacts
 .*.bun-build
@@ -54,4 +54,6 @@ render-next/
 .otherside/worktrees/
 .otherside/settings.local.json
 scratchpad
-src/platform/apple-terminal/native/*.node
+src/platform/computer-use/native/*.bin
+src/engine/transport/native/tls-relay.bin*
+src/engine/voice/native/*.bin

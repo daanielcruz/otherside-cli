@@ -5,9 +5,6 @@ import { dirname, join } from "node:path";
 import { forkSpecPathForCwd } from "@/engine/session/paths.ts";
 import type { RequestContext } from "@/kernel/std/types/request.ts";
 import {
-  type DurableForkSpecV1,
-  isDurableForkStopped,
-  markDurableForkStopped,
   readDurableForkSpec,
   serializeDurableForkSpec,
   writeDurableForkSpec,
@@ -47,6 +44,7 @@ describe("durable fork spec", () => {
     await writeDurableForkSpec(ref, durable);
 
     expect(await readDurableForkSpec(ref)).toEqual(durable);
+    expect(durable.parentAgentId).toBe(ctx.sessionId);
     expect(durable.permissionMode).toBe("accept-edits");
     expect(durable.permissionModeIsDefinitionPinned).toBe(true);
     expect(durable.effort).toBeNull();
@@ -84,43 +82,6 @@ describe("durable fork spec", () => {
     writeFileSync(path, JSON.stringify(stored), "utf8");
 
     expect((await readDurableForkSpec(ref))?.permissionMode).toBe("default");
-  });
-
-  test("persists a stop marker without altering the durable spec", async () => {
-    const cwd = mkdtempSync(join(tmpdir(), "otherside-fork-stop-"));
-    const ref = {
-      cwd,
-      sessionId: "durable-stop-session",
-      forkId: "durable-stop-fork",
-    };
-    const durable: DurableForkSpecV1 = {
-      version: 1,
-      forkId: ref.forkId,
-      kind: "fork",
-      agentId: "fork",
-      name: "durable-stop-worker",
-      prompt: "Original directive.",
-      permissionMode: "default",
-      effort: null,
-      cwd,
-      originalCwd: cwd,
-      provider: "durable-stop-test",
-      model: "durable-stop-model",
-      sessionId: ref.sessionId,
-      allowSet: null,
-    };
-    await writeDurableForkSpec(ref, durable);
-
-    expect(isDurableForkStopped(ref)).toBe(false);
-    markDurableForkStopped(ref);
-    expect(isDurableForkStopped(ref)).toBe(true);
-    expect(await readDurableForkSpec(ref)).toEqual(durable);
-
-    const pathLikeRef = { ...ref, forkId: "../../outside" };
-    expect(isDurableForkStopped(pathLikeRef)).toBe(false);
-    expect(() => markDurableForkStopped(pathLikeRef)).toThrow(
-      "invalid durable fork id: ../../outside",
-    );
   });
 
   test("rejects a path-like fork id before resolving a sidecar path", async () => {

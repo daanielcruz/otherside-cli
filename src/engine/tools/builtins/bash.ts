@@ -1,71 +1,48 @@
-import { readFileSync } from "node:fs";
-import { isAbsolute, resolve } from "node:path/posix";
+import { buildUserBackgroundedShellReceipt } from "@/engine/background/tasks/notification.ts";
 import { resolveTaskLogPath } from "@/engine/background/tasks/output-files.ts";
 import { shellDeadlineNotice } from "@/engine/background/tasks/shell-deadline.ts";
-import { canSendNatively } from "@/engine/model/facts/capabilities-runtime.ts";
-import { annotateStderrWithSandboxDenials, cleanupAfterCommand } from "@/engine/sandbox/manager.ts";
-import {
-  bashCommentLabel,
-  classifyCommandOutcome,
-  isSilentCommand,
-} from "@/engine/tools/_infra/command-analysis/commands.ts";
+import { bashCommentLabel } from "@/engine/tools/_infra/command-analysis/commands.ts";
 import {
   detectDestructiveCommand,
   isDestructiveWarnEnabled,
 } from "@/engine/tools/_infra/command-analysis/destructive.ts";
-import { buildGhRateLimitReminderIfDue } from "@/engine/tools/_infra/command-analysis/gh-rate-limit.ts";
-import {
-  loadInlineRead,
-  parseEmbeddedReadCommands,
-} from "@/engine/tools/_infra/command-analysis/inline-read-prefetch.ts";
 import { detectInplaceEditTargets } from "@/engine/tools/_infra/command-analysis/inplace-edit.ts";
+import { isReadOnlyBashCommand } from "@/engine/tools/_infra/command-analysis/read-only.ts";
 import {
-  buildSedEditDiff,
   parseSedEditInvocation,
-  type SedEditDiff,
   type SedEditInfo,
 } from "@/engine/tools/_infra/command-analysis/sed-edit.ts";
-import { maybeBuildStaleReadHint } from "@/engine/tools/_infra/command-analysis/stale-read.ts";
 import {
   backgroundTimeoutMs,
   foregroundTimeoutMs,
 } from "@/engine/tools/_infra/command-analysis/timeouts.ts";
-import { parseImageDataUri } from "@/engine/tools/_infra/data-uri.ts";
+import { type AutoBgOutcome, runForegroundWithAutoBg } from "@/engine/tools/builtins/auto-bg.ts";
 import {
-  persistLargeToolResult,
-  shouldPersist,
-} from "@/engine/tools/_infra/tool-results/persist.ts";
-import { runForegroundWithAutoBg } from "@/engine/tools/builtins/auto-bg.ts";
-import { spawnBackground } from "@/engine/tools/builtins/background.ts";
+  backgroundShellsDisabled,
+  runsMainBashInBackground,
+  spawnBackground,
+} from "@/engine/tools/builtins/background.ts";
 import {
-  appendShellResetMessage,
-  cleanupCwdFile,
-  isWithinAllowedWorkingDir,
-  maintainProjectWorkingDir,
-  newCwdFilePath,
-  recoverCwdIfMissing,
-  resolveTrackedCwd,
-} from "@/engine/tools/builtins/cwd.ts";
+  type ParsedBashCall,
+  type ParsedBashInput,
+  runMainBackgroundBash,
+} from "@/engine/tools/builtins/bash-main-background.ts";
+import {
+  finalizeBashExecution,
+  readTextFileOrNull,
+  resolveCommandPath,
+} from "@/engine/tools/builtins/bash-result.ts";
+import { cleanupCwdFile, recoverCwdIfMissing } from "@/engine/tools/builtins/cwd.ts";
 import { prepareExecCommand } from "@/engine/tools/builtins/exec.ts";
 import { makeBashProgressSink } from "@/engine/tools/builtins/foreground.ts";
-import { appendExitCodeNote, mergeStdoutStderr } from "@/engine/tools/builtins/output.ts";
-import {
-  readScopeKey,
-  readSetContains,
-  readSetEntries,
-  readSetInsert,
-} from "@/engine/tools/builtins/read/state.ts";
-import { countNonEmptyLines, isReadOrSearchCommand } from "@/engine/tools/builtins/safety.ts";
 import { filePathSegment, type ToolArgSegment, type ToolHandler } from "@/engine/tools/contract.ts";
 import { BashSchema } from "@/engine/tools/dynamic/Bash.ts";
-import { getTrackedCwd, setTrackedCwd } from "@/kernel/std/state/cwd-state.ts";
+import { getTrackedCwd } from "@/kernel/std/state/cwd-state.ts";
+import type { BackgroundMoveCause } from "@/kernel/std/types/events.ts";
 import type { ToolCall, ToolResult } from "@/kernel/std/types/message.ts";
 import type { RequestContext } from "@/kernel/std/types/request.ts";
 import { isRecord } from "@/kernel/std/value-guards.ts";
-import {
-  recordFileMutationResult,
-  snapshotBeforeFileMutation,
-} from "@/kernel/storage/file-history.ts";
+import { snapshotBeforeFileMutation } from "@/kernel/storage/file-history.ts";
 
 export {
   type AutoBgEligibleSpawn,
@@ -79,6 +56,7 @@ export {
   listBackground,
   pollBackground,
 } from "@/engine/tools/builtins/background.ts";
+export { MAIN_BASH_WAIT_MS } from "@/engine/tools/builtins/bash-main-background.ts";
 export {
   appendShellResetMessage,
   recoverCwdIfMissing,
@@ -91,67 +69,79 @@ export {
   mergeStdoutStderr,
   OUTPUT_CAP,
 } from "@/engine/tools/builtins/output.ts";
-export {
-  countNonEmptyLines,
-  isAutoBackgroundableCommand,
-  isReadOrSearchCommand,
-} from "@/engine/tools/builtins/safety.ts";
+export { countNonEmptyLines, isReadOrSearchCommand } from "@/engine/tools/builtins/safety.ts";
 
-interface BashInput {
-  command?: unknown;
-  timeout?: unknown;
-  run_in_background?: unknown;
+const BACKGROUND_OUTPUT_GUIDANCE =
+  "Do not poll the log. Use Read only if you need the output or the user asks for a progress update.";
+
+// What the model reads when a running foreground command moves to the background.
+// A command the user moved gets no timeout account and no reading hint.
+interface BackgroundHandoff {
+  outcome: AutoBgOutcome;
+  timeoutMs: number;
+  /** What moved the command when its timeout did not; the user's key unless told otherwise. */
+  moveCause: BackgroundMoveCause | undefined;
 }
 
-function resolveCommandPath(filePath: string, cwd: string): string {
-  return isAbsolute(filePath) ? filePath : resolve(cwd, filePath);
+function backgroundHandoffText(handoff: BackgroundHandoff): string {
+  return handoffSentences(handoff)
+    .filter((sentence) => sentence !== undefined)
+    .join(" ");
 }
 
-interface PrimeInlineReadInput {
-  scope: string;
-  command: string;
-  exitCode: number;
-  signal: AbortSignal | undefined;
-  cwd: string;
-}
-
-async function primeInlineReadCache(input: PrimeInlineReadInput): Promise<void> {
-  const { scope, command, exitCode, signal, cwd } = input;
-  for (const plan of parseEmbeddedReadCommands(command)) {
-    if (plan.onlyOnSuccess === true && exitCode !== 0) continue;
-    const absolutePath = resolveCommandPath(plan.filePath, cwd);
-    if (readSetContains(scope, absolutePath)) continue;
-    const loaded = await loadInlineRead(absolutePath, plan, signal);
-    if (loaded) readSetInsert(scope, absolutePath, loaded.content, loaded.offset, loaded.limit);
+function handoffSentences({
+  outcome,
+  timeoutMs,
+  moveCause,
+}: BackgroundHandoff): Array<string | undefined> {
+  const deadline =
+    outcome.deadlineMs !== undefined ? shellDeadlineNotice(outcome.deadlineMs) : undefined;
+  if (outcome.cause === "timeout") {
+    return [
+      timeoutMoveSentence(outcome.shellId, timeoutMs),
+      ...timeoutHandoffSentences(outcome, deadline),
+    ];
   }
+  if (moveCause === "queued_input") return queuedInputHandoffSentences(outcome.shellId, deadline);
+  return [buildUserBackgroundedShellReceipt(outcome.shellId), deadline];
 }
 
-function maybeImageToolResult(
-  callId: string,
-  stdoutRaw: string,
-  ctx: RequestContext,
-): ToolResult | null {
-  const parsed = parseImageDataUri(stdoutRaw);
-  if (parsed === null) return null;
-  if (!canSendNatively(ctx.provider, ctx.model)) return null;
-  return {
-    tool_use_id: callId,
-    content: [
-      { type: "text", text: `[image · ${parsed.mediaType} · ${parsed.data.length} base64 chars]` },
-      {
-        type: "image",
-        source: { type: "base64", media_type: parsed.mediaType, data: parsed.data },
-      },
-    ],
-  };
+const STILL_RUNNING_GUIDANCE = "It is running now: do not start a second copy while it runs.";
+const INTERIM_OUTPUT_GUIDANCE = "To check interim output, use Read on that file path.";
+const NO_OUTPUT_YET_GUIDANCE =
+  "No output had been read from it when it was moved. A program that buffers its output, or a pipe into one such as tail, can keep the output file empty until the command finishes.";
+
+function timeoutMoveSentence(shellId: string, timeoutMs: number): string {
+  const seconds = Math.max(1, Math.round(timeoutMs / 1000));
+  return `Command did not complete within its ${seconds}s timeout and was moved to the background (ID: ${shellId}).`;
 }
 
-function readTextFileOrNull(path: string): string | null {
-  try {
-    return readFileSync(path, "utf8");
-  } catch {
-    return null;
-  }
+function timeoutHandoffSentences(
+  outcome: AutoBgOutcome,
+  deadline: string | undefined,
+): Array<string | undefined> {
+  return [
+    `Output is being written to: ${resolveTaskLogPath(outcome.shellId)}.`,
+    "You will be notified when it completes.",
+    deadline,
+    STILL_RUNNING_GUIDANCE,
+    outcome.hadOutput ? undefined : NO_OUTPUT_YET_GUIDANCE,
+    INTERIM_OUTPUT_GUIDANCE,
+  ];
+}
+
+function queuedInputHandoffSentences(
+  shellId: string,
+  deadline: string | undefined,
+): Array<string | undefined> {
+  return [
+    `Command was moved to the background (ID: ${shellId}) so that a message that arrived while it was running can reach you; it was not interrupted. Output is being written to: ${resolveTaskLogPath(shellId)}.`,
+    "You will be notified when it completes.",
+    "Until then it has not finished, whatever its output shows, so do not start a step that needs its result.",
+    deadline,
+    STILL_RUNNING_GUIDANCE,
+    INTERIM_OUTPUT_GUIDANCE,
+  ];
 }
 
 function commandFromInput(input: unknown): string {
@@ -207,9 +197,212 @@ function bashCommandSegments(input: unknown): ToolArgSegment[] {
   return text.length > 0 ? [{ kind: "text", text }] : [];
 }
 
+function parseBashCall(
+  call: ToolCall,
+  ctx: RequestContext,
+): ParsedBashCall | { errorResult: ToolResult } {
+  const args = (call.input ?? {}) as ParsedBashInput;
+  const command = typeof args.command === "string" ? args.command : null;
+  if (!command) {
+    const obj = (call.input ?? {}) as Record<string, unknown>;
+    const keys = Object.keys(obj);
+    const desc = typeof obj.description === "string" ? (obj.description as string) : null;
+    let hint = "";
+    if (desc !== null && keys.length > 0 && !keys.includes("command")) {
+      hint = ` You passed \`description\` but no \`command\`. Retry with: {"command": "<shell command to run>", "description": "${desc}"}`;
+    } else if (keys.length > 0) {
+      hint = ` Received keys: [${keys.join(", ")}]. Retry with the shell command in the \`command\` field.`;
+    }
+    return {
+      errorResult: {
+        tool_use_id: call.id,
+        content: `\`command\` is required (the shell command to execute).${hint}`,
+        is_error: true,
+      },
+    };
+  }
+
+  const inputDescription =
+    typeof (args as { description?: unknown }).description === "string"
+      ? (args as { description: string }).description.trim() || null
+      : null;
+  const commentLabel = bashCommentLabel(command);
+  const displayCommand = inputDescription ?? commentLabel ?? command;
+
+  const destructiveWarning = isDestructiveWarnEnabled()
+    ? (detectDestructiveCommand(command)?.warning ?? null)
+    : null;
+
+  const dangerouslyDisableSandbox =
+    typeof (args as { dangerouslyDisableSandbox?: unknown }).dangerouslyDisableSandbox === "boolean"
+      ? Boolean((args as { dangerouslyDisableSandbox: boolean }).dangerouslyDisableSandbox)
+      : false;
+
+  const isSidechain = !!ctx.subagentLabel;
+  // The project the session was opened in, before any worktree; never the process directory,
+  // which one agent process shares across sessions in different folders.
+  const projectDir = ctx.originalCwd ?? ctx.cwd;
+
+  return {
+    callId: call.id,
+    args,
+    command,
+    displayCommand,
+    destructiveWarning,
+    dangerouslyDisableSandbox,
+    isSidechain,
+    projectDir,
+  };
+}
+
+async function executeForegroundBash(
+  parsed: ParsedBashCall,
+  ctx: RequestContext,
+): Promise<ToolResult> {
+  const {
+    callId,
+    args,
+    command,
+    displayCommand,
+    destructiveWarning,
+    dangerouslyDisableSandbox,
+    isSidechain,
+    projectDir,
+  } = parsed;
+  const backgroundDisabled = backgroundShellsDisabled();
+  const runInBackground = args.run_in_background === true && !backgroundDisabled;
+
+  if (!isSidechain) recoverCwdIfMissing();
+  const executionCwd = isSidechain ? ctx.cwd : getTrackedCwd();
+  const inplaceTargets = detectInplaceEditTargets(command, executionCwd);
+  for (const target of inplaceTargets) {
+    await snapshotBeforeFileMutation(ctx, target);
+  }
+
+  const sedEdit = parseSedEditInvocation(command);
+  const sedEditPath = sedEdit ? resolveCommandPath(sedEdit.filePath, executionCwd) : null;
+  const sedEditBefore = sedEditPath !== null ? readTextFileOrNull(sedEditPath) : null;
+
+  const {
+    execCommand: wrappedCommand,
+    sandboxed,
+    logTag: sandboxLogTag,
+    login,
+    cwdFilePath,
+  } = await prepareExecCommand({
+    command,
+    dangerouslyDisableSandbox,
+    trackCwd: !runInBackground,
+    projectDir,
+  });
+
+  let requestedTimeoutMs: number | null = null;
+  if (args.timeout !== undefined && args.timeout !== null) {
+    const n = typeof args.timeout === "number" ? args.timeout : Number(args.timeout);
+    if (!Number.isFinite(n)) {
+      cleanupCwdFile(cwdFilePath);
+      return {
+        tool_use_id: callId,
+        content: "`timeout` must be a number",
+        is_error: true,
+      };
+    }
+    const floored = Math.floor(n);
+    if (floored > 0) requestedTimeoutMs = floored;
+  }
+
+  if (runInBackground) {
+    const deadlineMs = backgroundTimeoutMs(requestedTimeoutMs);
+    const r = spawnBackground({
+      execCommand: wrappedCommand,
+      command,
+      displayCommand,
+      parentToolCallId: callId,
+      isSidechain,
+      cwd: executionCwd,
+      login,
+      ...(deadlineMs !== undefined ? { timeoutMs: deadlineMs } : {}),
+      ...(ctx.agentOwnerId !== undefined ? { ownerId: ctx.agentOwnerId } : {}),
+      ...(ctx.sessionId !== undefined ? { sessionId: ctx.sessionId } : {}),
+    });
+    if ("error" in r) {
+      return { tool_use_id: callId, content: r.error, is_error: true };
+    }
+    return {
+      tool_use_id: callId,
+      content: `Command running in background with ID: ${r.id}. Output is being written to: ${resolveTaskLogPath(r.id)}. You will be notified when it completes. ${BACKGROUND_OUTPUT_GUIDANCE}`,
+      meta: { kind: "bash", status: "background", shell_id: r.id },
+    };
+  }
+
+  const movesOnTimeout = !backgroundDisabled;
+  const timeoutMs = foregroundTimeoutMs(requestedTimeoutMs);
+  const commandStartTimeMs = Date.now();
+  const onStdout = makeBashProgressSink(
+    ctx.progressSink,
+    requestedTimeoutMs === null ? undefined : timeoutMs,
+  );
+  const autoBgOutcome = await runForegroundWithAutoBg({
+    command: wrappedCommand,
+    displayCommand,
+    parentToolCallId: callId,
+    timeoutMs,
+    movesOnTimeout,
+    signal: ctx.abortSignal,
+    ...(backgroundDisabled ? {} : { userBgSignaled: ctx.backgroundController?.signaled }),
+    isSidechain,
+    ...(ctx.agentOwnerId !== undefined ? { ownerId: ctx.agentOwnerId } : {}),
+    ...(ctx.sessionId !== undefined ? { sessionId: ctx.sessionId } : {}),
+    ...(onStdout ? { onStdout } : {}),
+    originalCommand: command,
+    cwd: executionCwd,
+    cwdFilePath,
+    login,
+  });
+  if (autoBgOutcome.promoted) {
+    return {
+      tool_use_id: callId,
+      content: backgroundHandoffText({
+        outcome: autoBgOutcome,
+        timeoutMs,
+        moveCause: ctx.backgroundController?.moveCause?.(),
+      }),
+      meta: { kind: "bash", status: "background", shell_id: autoBgOutcome.shellId },
+    };
+  }
+
+  return finalizeBashExecution({
+    callId,
+    command,
+    ctx,
+    isSidechain,
+    projectDir,
+    executionCwd,
+    cwdFilePath,
+    sandboxed,
+    sandboxLogTag,
+    commandStartTimeMs,
+    inplaceTargets,
+    sedEditPath,
+    sedEditBefore,
+    destructiveWarning,
+    out: autoBgOutcome.result,
+    executionSignal: ctx.abortSignal,
+    delivery: "call",
+  });
+}
+
+export async function runForegroundBash(call: ToolCall, ctx: RequestContext): Promise<ToolResult> {
+  const parsed = parseBashCall(call, ctx);
+  if ("errorResult" in parsed) return parsed.errorResult;
+  return executeForegroundBash(parsed, ctx);
+}
+
 export const Bash: ToolHandler = {
   schema: BashSchema,
   coerceInput: coerceBashInput,
+  // A read-only command changes nothing another call could see, so several run together.
+  isConcurrencySafe: (input) => isReadOnlyBashCommand(commandFromInput(coerceBashInput(input))),
   render: {
     userFacingLabel(input) {
       return sedEditFromInput(input) !== null ? "Update" : "Bash";
@@ -226,250 +419,13 @@ export const Bash: ToolHandler = {
     },
   },
   async run(call: ToolCall, ctx: RequestContext): Promise<ToolResult> {
-    const args = (call.input ?? {}) as BashInput;
-    const command = typeof args.command === "string" ? args.command : null;
-    if (!command) {
-      const obj = (call.input ?? {}) as Record<string, unknown>;
-      const keys = Object.keys(obj);
-      const desc = typeof obj.description === "string" ? (obj.description as string) : null;
-      let hint = "";
-      if (desc !== null && keys.length > 0 && !keys.includes("command")) {
-        hint = ` You passed \`description\` but no \`command\`. Retry with: {"command": "<shell command to run>", "description": "${desc}"}`;
-      } else if (keys.length > 0) {
-        hint = ` Received keys: [${keys.join(", ")}]. Retry with the shell command in the \`command\` field.`;
-      }
-      return {
-        tool_use_id: call.id,
-        content: `\`command\` is required (the shell command to execute).${hint}`,
-        is_error: true,
-      };
+    const parsed = parseBashCall(call, ctx);
+    if ("errorResult" in parsed) return parsed.errorResult;
+    const isMainAgent =
+      !parsed.isSidechain && ctx.agentOwnerId === undefined && ctx.isForkChild !== true;
+    if (runsMainBashInBackground(isMainAgent)) {
+      return runMainBackgroundBash(parsed, ctx);
     }
-    const runInBackground =
-      typeof args.run_in_background === "boolean" ? args.run_in_background : false;
-
-    const inputDescription =
-      typeof (args as { description?: unknown }).description === "string"
-        ? (args as { description: string }).description.trim() || null
-        : null;
-    const commentLabel = bashCommentLabel(command);
-    const displayCommand = inputDescription ?? commentLabel ?? command;
-
-    const destructiveWarning = isDestructiveWarnEnabled()
-      ? (detectDestructiveCommand(command)?.warning ?? null)
-      : null;
-
-    const dangerouslyDisableSandbox =
-      typeof (args as { dangerouslyDisableSandbox?: unknown }).dangerouslyDisableSandbox ===
-      "boolean"
-        ? Boolean((args as { dangerouslyDisableSandbox: boolean }).dangerouslyDisableSandbox)
-        : false;
-
-    const isSidechain = !!ctx.subagentLabel;
-    if (!isSidechain) recoverCwdIfMissing();
-    const executionCwd = isSidechain ? ctx.cwd : getTrackedCwd();
-    const inplaceTargets = detectInplaceEditTargets(command, executionCwd);
-    for (const target of inplaceTargets) {
-      await snapshotBeforeFileMutation(ctx, target);
-    }
-
-    const sedEdit = parseSedEditInvocation(command);
-    const sedEditPath = sedEdit
-      ? isAbsolute(sedEdit.filePath)
-        ? sedEdit.filePath
-        : resolve(executionCwd, sedEdit.filePath)
-      : null;
-    const sedEditBefore = sedEditPath !== null ? readTextFileOrNull(sedEditPath) : null;
-
-    const cwdFilePath = runInBackground ? null : newCwdFilePath();
-    const {
-      execCommand: wrappedCommand,
-      sandboxed,
-      logTag: sandboxLogTag,
-      login,
-    } = await prepareExecCommand({ command, dangerouslyDisableSandbox, cwdFilePath });
-
-    let requestedTimeoutMs: number | null = null;
-    if (args.timeout !== undefined && args.timeout !== null) {
-      const n = typeof args.timeout === "number" ? args.timeout : Number(args.timeout);
-      if (!Number.isFinite(n)) {
-        return {
-          tool_use_id: call.id,
-          content: "`timeout` must be a number",
-          is_error: true,
-        };
-      }
-      const floored = Math.floor(n);
-      if (floored > 0) requestedTimeoutMs = floored;
-    }
-
-    if (runInBackground) {
-      const deadlineMs = backgroundTimeoutMs(requestedTimeoutMs);
-      const r = spawnBackground({
-        execCommand: wrappedCommand,
-        command,
-        displayCommand,
-        parentToolCallId: call.id,
-        isSidechain,
-        cwd: executionCwd,
-        login,
-        ...(deadlineMs !== undefined ? { timeoutMs: deadlineMs } : {}),
-        ...(ctx.agentOwnerId !== undefined ? { ownerId: ctx.agentOwnerId } : {}),
-        ...(ctx.sessionId !== undefined ? { sessionId: ctx.sessionId } : {}),
-      });
-      if ("error" in r) {
-        return { tool_use_id: call.id, content: r.error, is_error: true };
-      }
-      return {
-        tool_use_id: call.id,
-        content: `Command running in background with ID: ${r.id}. Output is being written to: ${resolveTaskLogPath(r.id)}. You will be notified when it completes. To check interim output, use Read on that file path.`,
-        meta: { kind: "bash", status: "background", shell_id: r.id },
-      };
-    }
-
-    const timeoutMs = foregroundTimeoutMs(requestedTimeoutMs);
-    const commandStartTimeMs = Date.now();
-    const onStdout = makeBashProgressSink(ctx.progressSink, timeoutMs);
-    const autoBgOutcome = await runForegroundWithAutoBg({
-      command: wrappedCommand,
-      displayCommand,
-      parentToolCallId: call.id,
-      timeoutMs,
-      signal: ctx.abortSignal,
-      userBgSignaled: ctx.backgroundController?.signaled,
-      isSidechain,
-      ...(ctx.agentOwnerId !== undefined ? { ownerId: ctx.agentOwnerId } : {}),
-      ...(ctx.sessionId !== undefined ? { sessionId: ctx.sessionId } : {}),
-      ...(onStdout ? { onStdout } : {}),
-      originalCommand: command,
-      cwd: executionCwd,
-      cwdFilePath,
-      login,
-    });
-    if (autoBgOutcome.promoted) {
-      const deadlineNotice =
-        autoBgOutcome.deadlineMs !== undefined
-          ? ` ${shellDeadlineNotice(autoBgOutcome.deadlineMs)}`
-          : "";
-      return {
-        tool_use_id: call.id,
-        content: `Command moved to the background with ID: ${autoBgOutcome.shellId}. ${autoBgOutcome.reason}. You will be notified when it completes. Output is being written to: ${resolveTaskLogPath(autoBgOutcome.shellId)}.${deadlineNotice}`,
-        meta: { kind: "bash", status: "background", shell_id: autoBgOutcome.shellId },
-      };
-    }
-    let cwdWasReset = false;
-    if (cwdFilePath !== null && !isSidechain) {
-      try {
-        const newCwd = readFileSync(cwdFilePath, "utf8").trim().normalize("NFC");
-        if (newCwd.length > 0) {
-          const resolution = resolveTrackedCwd({
-            newCwd,
-            originalCwd: ctx.cwd,
-            maintain: maintainProjectWorkingDir(),
-            isAllowed: (candidate) =>
-              isWithinAllowedWorkingDir(candidate, ctx.cwd, ctx.additionalWorkingDirectories ?? []),
-          });
-          setTrackedCwd(resolution.cwd);
-          cwdWasReset = resolution.didReset;
-        }
-      } catch {}
-    }
-    cleanupCwdFile(cwdFilePath);
-    const out = autoBgOutcome.result;
-    await new Promise((resolve) => setTimeout(resolve, 50));
-    const scrubbedFiles = cleanupAfterCommand(commandStartTimeMs);
-    let sedEditDiff: SedEditDiff | null = null;
-    if (sedEditPath !== null && sedEditBefore !== null && out.exitCode === 0 && !out.timedOut) {
-      const sedEditAfter = readTextFileOrNull(sedEditPath);
-      if (sedEditAfter !== null) {
-        sedEditDiff = buildSedEditDiff({
-          filePath: sedEditPath,
-          before: sedEditBefore,
-          after: sedEditAfter,
-        });
-      }
-    }
-    if (out.exitCode === 0 && !out.timedOut) {
-      for (const target of inplaceTargets) recordFileMutationResult(ctx, target);
-      const imageResult = maybeImageToolResult(call.id, out.stdoutRaw, ctx);
-      if (imageResult !== null) return imageResult;
-    }
-    const annotatedStderrBase = sandboxed
-      ? annotateStderrWithSandboxDenials(out.stderr, sandboxLogTag)
-      : out.stderr;
-    const annotatedStderrScrubbed =
-      scrubbedFiles.length > 0
-        ? `${annotatedStderrBase}\n[sandbox] scrubbed planted bare-repo files from cwd: ${scrubbedFiles.join(", ")}`
-        : annotatedStderrBase;
-    const annotatedStderr = cwdWasReset
-      ? appendShellResetMessage(annotatedStderrScrubbed, ctx.cwd)
-      : annotatedStderrScrubbed;
-    const interpreted = classifyCommandOutcome(command, out.exitCode);
-    const noOutputExpected = isSilentCommand(command);
-    const searchSummary = isReadOrSearchCommand(command)
-      ? { lines: countNonEmptyLines(out.stdoutRaw) }
-      : null;
-    const fullStderrBase = sandboxed
-      ? annotateStderrWithSandboxDenials(out.stderrRaw, sandboxLogTag)
-      : out.stderrRaw;
-    const fullStderr = cwdWasReset
-      ? appendShellResetMessage(fullStderrBase, ctx.cwd)
-      : fullStderrBase;
-    const exitCodeNote =
-      interpreted.isError && out.exitCode !== 0 ? `Exit code ${out.exitCode}` : "";
-    const stdoutRawWithExit = appendExitCodeNote(out.stdoutRaw, exitCodeNote);
-    const stdoutWithExit = appendExitCodeNote(out.stdout, exitCodeNote);
-    const fullContent = mergeStdoutStderr(stdoutRawWithExit, fullStderr);
-    const persisted = shouldPersist(fullContent.length)
-      ? persistLargeToolResult({
-          toolName: "Bash",
-          callId: call.id,
-          content: fullContent,
-          cwd: ctx.originalCwd ?? ctx.cwd,
-          sessionId: ctx.sessionId,
-        })
-      : null;
-    const contentBase = persisted
-      ? persisted.preview
-      : mergeStdoutStderr(stdoutWithExit, annotatedStderr);
-    const ghReminder = buildGhRateLimitReminderIfDue(command, `${out.stdoutRaw}\n${out.stderrRaw}`);
-    const staleReadHint = await maybeBuildStaleReadHint({
-      command,
-      entries: readSetEntries(readScopeKey(ctx)),
-      startTimeMs: commandStartTimeMs,
-      cwd: ctx.cwd,
-    });
-    await primeInlineReadCache({
-      scope: readScopeKey(ctx),
-      command,
-      exitCode: out.exitCode,
-      signal: ctx.abortSignal,
-      cwd: ctx.cwd,
-    });
-    const reminders = [destructiveWarning, ghReminder, staleReadHint].filter(
-      (reminder): reminder is string => !!reminder,
-    );
-    const content =
-      reminders.length > 0 ? `${reminders.join("\n\n")}\n\n${contentBase}` : contentBase;
-    const failed = out.timedOut || interpreted.isError;
-    const status = out.timedOut ? "timeout" : interpreted.isError ? "failed" : "completed";
-    return {
-      tool_use_id: call.id,
-      content,
-      is_error: failed,
-      meta: {
-        kind: "bash",
-        status,
-        exit_code: out.exitCode,
-        stdout: out.stdout,
-        stderr: annotatedStderr,
-        elapsed_ms: out.elapsedMs,
-        ...(searchSummary ? { search_summary: searchSummary } : {}),
-        ...(noOutputExpected ? { no_output_expected: true } : {}),
-        ...(interpreted.message !== undefined
-          ? { return_code_interpretation: interpreted.message }
-          : {}),
-        ...(sedEditDiff ? { sed_edit: sedEditDiff } : {}),
-      },
-    };
+    return executeForegroundBash(parsed, ctx);
   },
 };

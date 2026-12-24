@@ -2,7 +2,6 @@ import type { SlashCommand } from "@/commands/catalog.ts";
 import type { Agent } from "@/engine/queue/index.ts";
 import type { Session } from "@/engine/session/index.ts";
 import type { ContextUsageData } from "@/engine/session/usage/context.ts";
-import type { ErrorMeta } from "@/engine/transport/error-meta.ts";
 import type { UserConfig } from "@/kernel/config/config.ts";
 import type { PendingChange } from "@/store/app-store/actions.ts";
 import type { Broker } from "@/store/app-store/broker.ts";
@@ -12,6 +11,8 @@ export interface SlashLifecycle {
 }
 
 export interface SlashContext {
+  /** Only set for a command submitted directly at the terminal, never a replay or paired input. */
+  directTerminalInput?: boolean;
   broker: Broker;
   config?: UserConfig | undefined;
   session: Session;
@@ -41,8 +42,8 @@ export interface SlashContext {
     restoredFiles?: { path: string; numLines: number }[];
   }) => void;
   openOverlay: (name: string, initialTab?: string) => void;
-  showErrorPanel?: (meta: ErrorMeta) => void;
   enterBtwMode?: (question: string) => void;
+  reopenBtwMode?: () => boolean;
   getServerInputTokens?: () => number;
 }
 
@@ -58,15 +59,25 @@ export interface SlashResult {
     | "workflow"
     | "auth"
     | "external"
-    | "unknown";
+    | "unknown"
+    | "refused";
   command?: SlashCommand;
   feedback?: string;
+  /** The feedback reports a failure, drawn as an error row. */
+  failed?: boolean;
   shouldQuery?: boolean;
   /**
    * What a submitting command resolved to, sent in place of what was typed.
    * Absent means the typed text is the turn, and it is not echoed a second time.
    */
   queryText?: string;
+  /** What a skill command resolved its arguments to, sent in place of what was typed. */
+  skillArgs?: string;
+  /**
+   * Messages only the model reads. They follow the command's output, or, while a
+   * turn runs, reach that turn at its next request.
+   */
+  metaMessages?: readonly string[];
   goalEvent?:
     | { kind: "goal_set"; condition: string; setAt: number }
     | { kind: "goal_cleared"; condition: string };

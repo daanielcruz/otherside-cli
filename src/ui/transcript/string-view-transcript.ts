@@ -1,5 +1,7 @@
 import { subscribe as subscribeBackgroundTasks } from "@/engine/background/tasks/background.ts";
+import type { TranscriptEntry } from "@/engine/session/record/types.ts";
 import { appStore } from "@/store/app-store/index.ts";
+import { readPermissionQueueSlice } from "@/store/subscribers/permission-queue.ts";
 import {
   getTranscriptEntries,
   transcriptActions,
@@ -8,18 +10,23 @@ import {
 import { transcriptLiveStore } from "@/store/transcript/live.ts";
 import type {
   ScrollbackBatch,
+  ScrollbackResize,
   StringComponent,
   StringViewContext,
 } from "@/terminal-runtime/string-view/component.js";
 import { renderSettledEntries } from "@/ui/transcript/entry-lines.ts";
 import {
-  selectDetailedTranscriptEntries,
   type TranscriptPresentation,
   transcriptPresentationFor,
 } from "@/ui/transcript/presentation.ts";
 import { SettledScrollbackArchive } from "@/ui/transcript/scrollback-archive.ts";
 import { settledEntriesOf } from "@/ui/transcript/settled-boundary.ts";
 import type { SettledEntry } from "@/ui/transcript/settled-entry.ts";
+import {
+  readSpokenTurns,
+  type SpokenTail,
+  spokenLiveEntries,
+} from "@/ui/transcript/spoken-turns.ts";
 import {
   freezeAgentTaskProjection,
   mapTranscriptEntries,
@@ -31,6 +38,7 @@ export type { SettledEntry } from "@/ui/transcript/settled-entry.ts";
 
 export class StringViewTranscript implements StringComponent {
   private entries: readonly SettledEntry[] = [];
+  private readonly entryCache = new WeakMap<TranscriptEntry, readonly SettledEntry[]>();
   /**
    * The prefix of `entries` that has stopped changing, resolved when the entries are
    * set rather than per paint: a render must never walk the settled history it is not
@@ -40,6 +48,8 @@ export class StringViewTranscript implements StringComponent {
   private readonly archive = new SettledScrollbackArchive();
   private readonly unsubs: (() => void)[] = [];
   private presentation: TranscriptPresentation;
+  /** Where a spoken turn stands after the last entry: the text still streaming belongs to it. */
+  private spokenTail: SpokenTail = { open: false, folded: false, helperStarted: false };
   private pulseTimer: ReturnType<typeof setInterval> | undefined;
   private requestRender: (() => void) | undefined;
 
@@ -56,24 +66,32 @@ export class StringViewTranscript implements StringComponent {
       // changes settled history — the non-destructive reflow path repaints
       // the archive once per completion.
       transcriptActions.update(freezeAgentTaskProjection);
-      this.setEntries(mapTranscriptEntries(getTranscriptEntries()));
+      this.setEntries(this.projectEntries());
       ctx.requestRender();
     };
+    let permissions = readPermissionQueueSlice(appStore.getState().engine);
     this.requestRender = ctx.requestRender;
     this.unsubs.push(
       transcriptStore.subscribe(refresh),
       subscribeBackgroundTasks(refresh),
       appStore.subscribe(() => {
+        const queue = readPermissionQueueSlice(appStore.getState().engine);
+        const updateHelpers =
+          queue !== permissions && this.entries.some((entry) => entry.kind === "spoken_task");
+        permissions = queue;
         const next = this.readPresentation();
-        if (next === this.presentation) return;
-        this.presentation = next;
-        this.archive.invalidate();
+        if (!updateHelpers && next === this.presentation) return;
+        if (updateHelpers) this.setEntries(this.projectEntries());
+        if (next !== this.presentation) {
+          this.presentation = next;
+          this.archive.invalidate();
+        }
         ctx.requestRender();
       }),
       transcriptLiveStore.subscribe(() => ctx.requestRender()),
     );
     this.presentation = this.readPresentation();
-    this.setEntries(mapTranscriptEntries(getTranscriptEntries()));
+    this.setEntries(this.projectEntries());
     ctx.requestRender();
   }
 
@@ -101,9 +119,10 @@ export class StringViewTranscript implements StringComponent {
   private syncPulseTimer(): void {
     const wanted = this.entries.some(
       (entry) =>
-        entry.kind === "tool" &&
-        entry.data.status === "running" &&
-        entry.data.isBackgrounded !== true,
+        (entry.kind === "tool" &&
+          entry.data.status === "running" &&
+          entry.data.isBackgrounded !== true) ||
+        (entry.kind === "bash_input" && entry.elapsedMs !== undefined),
     );
     if (wanted === (this.pulseTimer !== undefined)) return;
     if (!wanted) {
@@ -113,7 +132,7 @@ export class StringViewTranscript implements StringComponent {
     const tick = this.requestRender;
     if (tick === undefined) return;
     this.pulseTimer = setInterval(() => {
-      this.setEntries(mapTranscriptEntries(getTranscriptEntries()));
+      this.setEntries(this.projectEntries());
       tick();
     }, TOOL_PULSE_INTERVAL_MS);
     this.pulseTimer.unref?.();
@@ -122,6 +141,13 @@ export class StringViewTranscript implements StringComponent {
   private clearPulseTimer(): void {
     if (this.pulseTimer !== undefined) clearInterval(this.pulseTimer);
     this.pulseTimer = undefined;
+  }
+
+  /** The store's entries as the document shows them, and where a spoken turn stands at their end. */
+  private projectEntries(): SettledEntry[] {
+    const entries = getTranscriptEntries();
+    this.spokenTail = readSpokenTurns(entries).tail;
+    return mapTranscriptEntries(entries, this.entryCache);
   }
 
   append(entry: SettledEntry): void {
@@ -134,6 +160,10 @@ export class StringViewTranscript implements StringComponent {
 
   takeScrollbackBatch(width: number): ScrollbackBatch {
     return this.archive.takeBatch(width, this.presentation);
+  }
+
+  prepareScrollbackResize(width: number, height: number): ScrollbackResize | undefined {
+    return this.archive.prepareScrollbackResize(width, height);
   }
 
   snapshotScrollback(width: number): readonly string[] {
@@ -180,12 +210,17 @@ export class StringViewTranscript implements StringComponent {
         });
       }
     }
-    return entries;
+    return spokenLiveEntries(this.spokenTail, entries);
   }
 
-  renderDetailed(width: number, showAll: boolean): string[] {
-    const entries = selectDetailedTranscriptEntries(this.entries, showAll);
-    return this.renderEntries(width, entries, "detailed");
+  /** Every projected entry, settled and in flight, without the streaming tail. */
+  currentEntries(): readonly SettledEntry[] {
+    return this.entries;
+  }
+
+  /** The main conversation can always take another turn. */
+  isGrowing(): boolean {
+    return true;
   }
 
   private renderEntries(

@@ -68,10 +68,23 @@ export function allowLargeHint(
   return fitsBytes && fitsTokens ? ANYWAY_HINT : NO_ROOM_HINT;
 }
 
+const NARROWER_RANGE =
+  "Use offset and limit parameters to read specific portions of the file, or search for specific content instead of reading the whole file.";
+
 export function fileTooLargeMessage(sizeBytes: number, maxBytes: number, hint: string): string {
-  return `File content (${formatFileSize(sizeBytes)}) exceeds maximum allowed size (${formatFileSize(maxBytes)}). Use offset and limit parameters to read specific portions of the file, or search for specific content instead of reading the whole file.${hint}`;
+  return `File content (${formatFileSize(sizeBytes)}) exceeds maximum allowed size (${formatFileSize(maxBytes)}). ${NARROWER_RANGE}${hint}`;
 }
 
-export function tooManyTokensMessage(tokens: number, maxTokens: number, hint: string): string {
-  return `File content (${tokens} tokens) exceeds maximum allowed tokens (${maxTokens}). Use offset and limit parameters to read specific portions of the file, or search for specific content instead of reading the whole file.${hint}`;
+/** `fittingLimit` is a limit under which the same range would fit, when the read asked for one. */
+export function tooManyTokensMessage(
+  tokens: number,
+  maxTokens: number,
+  hint: string,
+  fittingLimit?: number,
+): string {
+  const advice =
+    fittingLimit === undefined
+      ? NARROWER_RANGE
+      : `That count is for the range asked for. With this offset, set limit to ${fittingLimit} or less, or search for specific content.`;
+  return `File content (${tokens} tokens) exceeds maximum allowed tokens (${maxTokens}). ${advice}${hint}`;
 }

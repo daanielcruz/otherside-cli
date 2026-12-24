@@ -1,18 +1,21 @@
+import { producedAccount } from "@/engine/accounts/session-sign-in.ts";
+import { sameAccountFingerprint } from "@/engine/providers/_shared/account-identity.ts";
 import {
-  accountFingerprint,
-  sameAccountFingerprint,
-} from "@/engine/providers/_shared/account-identity.ts";
-import { isGeminiFamily } from "@/engine/providers/_shared/families.ts";
+  applyPartialArgs,
+  createPartialArgsAssembly,
+  type PartialArgsAssembly,
+} from "@/engine/providers/_shared/gemini-partial-args.ts";
 import { isReasoningReplayRejected } from "@/engine/providers/_shared/reasoning-replay-state.ts";
-import { streamErrorToHttpError } from "@/engine/providers/_shared/retry.ts";
 import { thinkingProvenance } from "@/engine/providers/_shared/thinking-provenance.ts";
 import { readRawToolDecl } from "@/engine/providers/_shared/tool-decl.ts";
 import { usageFromGemini } from "@/engine/providers/_shared/usage.ts";
+import { PARSED_FRAME, type TranslatedEvent } from "@/kernel/std/stream/content-idle-timeout.ts";
 import { parseSse } from "@/kernel/std/stream/sse.ts";
 import type { ProviderEvent } from "@/kernel/std/types/events.ts";
 import type { ContentBlock, Message } from "@/kernel/std/types/message.ts";
 import { toolResultText } from "@/kernel/std/types/message.ts";
 import type { RequestContext } from "@/kernel/std/types/request.ts";
+import { isRecord } from "@/kernel/std/value-guards.ts";
 
 export interface GeminiPart {
   [k: string]: unknown;
@@ -31,31 +34,32 @@ export interface GeminiThinkingConfig {
 
 const SYNTHETIC_THOUGHT_SIGNATURE = "skip_thought_signature_validator";
 
-const SCHEMA_KEYS_DROP = new Set([
-  "additionalProperties",
-  "$schema",
-  "$id",
-  "$ref",
-  "$defs",
-  "definitions",
-  "$comment",
-  "exclusiveMinimum",
-  "exclusiveMaximum",
-  "patternProperties",
-  "const",
-  "examples",
-  "prefixItems",
-  "if",
-  "then",
-  "else",
-  "not",
-  "contains",
-  "propertyNames",
-  "dependentSchemas",
-  "dependentRequired",
-  "unevaluatedProperties",
-  "unevaluatedItems",
-  "additionalItems",
+// The server rejects unknown schema fields instead of ignoring them.
+const SCHEMA_KEYS_ALLOW = new Set([
+  "type",
+  "format",
+  "title",
+  "description",
+  "nullable",
+  "enum",
+  "items",
+  "properties",
+  "required",
+  "minItems",
+  "maxItems",
+  "minProperties",
+  "maxProperties",
+  "minLength",
+  "maxLength",
+  "pattern",
+  "minimum",
+  "maximum",
+  "default",
+  "example",
+  "anyOf",
+  "oneOf",
+  "allOf",
+  "propertyOrdering",
 ]);
 
 export function encodeGeminiToolName(name: string): string {
@@ -69,19 +73,34 @@ export function decodeGeminiToolName(name: string): string {
 }
 
 export function geminiSanitizeSchema(node: unknown): unknown {
-  if (!node || typeof node !== "object" || Array.isArray(node)) return node;
-  const obj = node as Record<string, unknown>;
+  if (!isRecord(node)) return node;
   const out: Record<string, unknown> = {};
-  for (const [k, v] of Object.entries(obj)) {
-    if (SCHEMA_KEYS_DROP.has(k)) continue;
-    if (k === "properties" && v && typeof v === "object" && !Array.isArray(v)) {
-      const inner: Record<string, unknown> = {};
-      for (const [ik, iv] of Object.entries(v as Record<string, unknown>)) {
-        inner[ik] = geminiSanitizeSchema(iv);
-      }
-      out[k] = inner;
+  for (const [k, v] of Object.entries(node)) {
+    if (!SCHEMA_KEYS_ALLOW.has(k)) continue;
+    if (k === "type" && Array.isArray(v)) {
+      const types = v.filter((type) => type !== "null");
+      if (types.length === 1) out.type = types[0];
+      else if (types.length > 1) out.anyOf = types.map((type) => ({ type }));
+    } else if (k === "properties" && isRecord(v)) {
+      out[k] = Object.fromEntries(
+        Object.entries(v).map(([name, schema]) => [name, geminiSanitizeSchema(schema)]),
+      );
     } else if (k === "items") {
-      out[k] = Array.isArray(v) ? v.map(geminiSanitizeSchema) : geminiSanitizeSchema(v);
+      if (Array.isArray(v)) {
+        const items = v.map(geminiSanitizeSchema);
+        if (items.length === 1) out[k] = items[0];
+        else if (items.length > 1) out[k] = { anyOf: items };
+      } else {
+        out[k] = geminiSanitizeSchema(v);
+      }
+    } else if (k === "required") {
+      if (Array.isArray(v) && isRecord(node.properties)) {
+        const properties = node.properties;
+        const required = v.filter(
+          (name) => typeof name === "string" && Object.hasOwn(properties, name),
+        );
+        if (required.length > 0) out[k] = required;
+      }
     } else if (k === "allOf" || k === "anyOf" || k === "oneOf") {
       out[k] = Array.isArray(v) ? v.map(geminiSanitizeSchema) : v;
     } else if (k === "enum" && Array.isArray(v)) {
@@ -90,10 +109,19 @@ export function geminiSanitizeSchema(node: unknown): unknown {
       out[k] = v;
     }
   }
-  if (!("type" in out) && "properties" in out) {
-    out.type = "object";
+  if (Array.isArray(node.type) && node.type.includes("null")) out.nullable = true;
+  if (!("type" in out)) {
+    const type = inferredSchemaType(out);
+    if (type) out.type = type;
   }
   return out;
+}
+
+/** A typeless node's type, read from what it holds: properties, then items. */
+function inferredSchemaType(node: Record<string, unknown>): string | undefined {
+  if ("properties" in node) return "object";
+  if (isRecord(node.items)) return "array";
+  return undefined;
 }
 
 interface GeminiToolDecl {
@@ -148,7 +176,8 @@ function geminiToolResponsePart(
       : toolResultText(r.content);
   let response: unknown;
   if (wrapOutput) {
-    response = { output: text };
+    // A failed call's text goes out as its error, any other as its output.
+    response = r.is_error === true ? { error: text } : { output: text };
   } else {
     try {
       const parsed = JSON.parse(text);
@@ -187,7 +216,8 @@ function toolResultMediaParts(
 /**
  * Adds a tool result to the history. Results of one turn share a content; on a
  * model-authored layout they ride in a `model` content with their media nested
- * inside the response, otherwise in a `user` content with the media beside it.
+ * inside the response, otherwise in a `user` content with the media after every
+ * response of the turn.
  */
 function appendToolResult(
   contents: GeminiContent[],
@@ -211,26 +241,64 @@ function appendToolResult(
   appendToolResponse(contents, response, "user").parts.push(...media);
 }
 
+function isFunctionResponse(part: GeminiPart): boolean {
+  return "functionResponse" in part;
+}
+
+function isInlineData(part: GeminiPart): boolean {
+  return "inlineData" in part;
+}
+
+/**
+ * Responses join the content a turn's results opened, ahead of the media already
+ * in it: a part between two responses splits the batch, and the service then
+ * finds the later calls of that turn without a result right after them.
+ */
 function appendToolResponse(
   contents: GeminiContent[],
   response: GeminiPart,
   role: GeminiContent["role"],
 ): GeminiContent {
   const last = contents[contents.length - 1];
-  if (last && last.role === role) {
-    const containsOnlyToolResponses =
-      last.parts.length > 0 &&
-      last.parts.every(
-        (part) => typeof part === "object" && part !== null && "functionResponse" in part,
-      );
-    if (containsOnlyToolResponses) {
-      last.parts.push(response);
-      return last;
-    }
+  const opensWithToolResponse = last?.parts[0] !== undefined && isFunctionResponse(last.parts[0]);
+  if (
+    last &&
+    last.role === role &&
+    opensWithToolResponse &&
+    last.parts.every((part) => isFunctionResponse(part) || isInlineData(part))
+  ) {
+    const firstMedia = last.parts.findIndex((part) => !isFunctionResponse(part));
+    last.parts.splice(firstMedia === -1 ? last.parts.length : firstMedia, 0, response);
+    return last;
   }
   const content: GeminiContent = { role, parts: [response] };
   contents.push(content);
   return content;
+}
+
+/** Adds a user text block; when joining, it extends the text part right before it. */
+function appendUserText(parts: GeminiPart[], text: string, join: boolean): void {
+  const last = parts.at(-1);
+  if (join && last && typeof last.text === "string") last.text = `${last.text}\n${text}`;
+  else parts.push({ text });
+}
+
+/** Whether this block closes an input the user stopped before any reply, with more input after it. */
+function endsUnansweredInput(
+  msg: Message,
+  block: ContentBlock,
+  framing: GeminiFraming | undefined,
+): boolean {
+  if (block.type !== "text" || framing?.closesInput?.(block.text) !== true) return false;
+  const index = msg.content.indexOf(block);
+  const hasToolResult = msg.content.some((b) => b.type === "tool_result");
+  return index > 0 && index < msg.content.length - 1 && !hasToolResult;
+}
+
+/** Puts a reply's signature on its first part that is not thought text, or on its only part. */
+function signFirstReplyPart(parts: GeminiPart[], signature: string | undefined): void {
+  const signed = parts.find((part) => part.thought !== true) ?? parts[0];
+  if (signed) signed.thoughtSignature = signature;
 }
 
 export interface GeminiContentsResult {
@@ -245,6 +313,7 @@ export function geminiBuildContents(
 ): GeminiContentsResult {
   const contents: GeminiContent[] = [];
   let systemText = "";
+  let conversationStarted = false;
   const toolNames = geminiCollectToolUseNames(messages);
 
   if (sessionContext && sessionContext.length > 0) {
@@ -255,16 +324,21 @@ export function geminiBuildContents(
     if (msg.role === "system") {
       const text = geminiBlockText(msg.content);
       if (text.length > 0) {
-        systemText = systemText.length > 0 ? `${systemText}\n\n${text}` : text;
+        if (conversationStarted) contents.push({ role: "user", parts: [{ text }] });
+        else systemText = systemText.length > 0 ? `${systemText}\n\n${text}` : text;
       }
       continue;
     }
+    conversationStarted = true;
     if (msg.role === "user") {
       const parts: GeminiPart[] = [];
       for (const b of msg.content) {
         if (b.type === "text" && b.text.length > 0) {
-          parts.push({ text: b.text });
-        } else if (b.type === "image") {
+          appendUserText(parts, b.text, framing?.joinUserText ?? false);
+          if (endsUnansweredInput(msg, b, framing)) {
+            contents.push({ role: "user", parts: parts.splice(0) });
+          }
+        } else if (b.type === "image" || b.type === "audio") {
           parts.push({
             inlineData: { mimeType: b.source.media_type, data: b.source.data },
           });
@@ -288,10 +362,11 @@ export function geminiBuildContents(
       // signature attach for tool-only turns keeps working).
       const thinkingBlock = msg.content.find(
         (b): b is Extract<ContentBlock, { type: "thinking" }> =>
-          b.type === "thinking" && isGeminiFamily(thinkingProvenance(b, msg).producedBy),
+          b.type === "thinking" &&
+          thinkingProvenance(b, msg).producedBy === (framing?.currentProvider ?? "antigravity"),
       );
       const produced = thinkingBlock ? thinkingProvenance(thinkingBlock, msg) : msg;
-      const sameFamily = isGeminiFamily(produced.producedBy);
+      const sameFamily = produced.producedBy === (framing?.currentProvider ?? "antigravity");
       const activeModel = framing?.currentModel;
       const sameModel =
         typeof activeModel === "string" &&
@@ -336,14 +411,19 @@ export function geminiBuildContents(
       const toolUses = msg.content.filter(
         (b): b is Extract<ContentBlock, { type: "tool_use" }> => b.type === "tool_use",
       );
-      // A reply with no tool call carries its signature on the final text.
-      const signsText =
+      // A reply with no tool call replays its thought text ahead of its text and
+      // carries its signature on the first part that is not the thought.
+      const signsReply =
         (framing?.signFinalText ?? false) &&
         toolUses.length === 0 &&
         thinkingSignature !== undefined;
-      if (text.length > 0) {
-        parts.push(signsText ? { text, thoughtSignature: thinkingSignature } : { text });
+      const thoughtText = thinkingBlock?.text ?? "";
+      if (signsReply && thoughtText.trim().length > 0) {
+        parts.push({ text: thoughtText, thought: true });
       }
+      // Blank model text is not a part; any other text goes out as written.
+      if (text.trim().length > 0) parts.push({ text });
+      if (signsReply) signFirstReplyPart(parts, thinkingSignature);
       const attachSignature = sameFamily || (framing?.alwaysSignFunctionCall ?? false);
       let attachedThoughtSignature = false;
       for (const tu of toolUses) {
@@ -385,9 +465,17 @@ export interface GeminiFraming {
    */
   signFinalText?: boolean;
   wrapToolOutput?: boolean;
+  /** Adjacent text blocks of a user message go out as one text part. */
+  joinUserText?: boolean;
+  /**
+   * Text that ends one user input inside a message holding several: what
+   * follows it goes out as a user content of its own.
+   */
+  closesInput?: (text: string) => boolean;
   alwaysSignFunctionCall?: boolean;
   /** Set once the API rejected a replayed signature: only the placeholder ships. */
   suppressReasoningReplay?: boolean;
+  currentProvider?: RequestContext["provider"];
   currentModel?: string;
   currentAccount?: string;
   targetUsedClaude?: boolean;
@@ -408,9 +496,10 @@ export function buildGeminiRequest(input: GeminiRequestInput): GeminiContentsRes
 } {
   // Derived fresh at request build so a credential switch (even mid-turn
   // from another client) gates signature replay on the very next request.
-  const currentAccount = accountFingerprint(input.ctx.provider);
+  const currentAccount = producedAccount(input.ctx, input.ctx.provider);
   const framing: GeminiFraming = {
     ...input.framing,
+    currentProvider: input.ctx.provider,
     currentModel: input.ctx.model,
     ...(currentAccount ? { currentAccount } : {}),
     suppressReasoningReplay: isReasoningReplayRejected(input.ctx.sessionId, input.ctx.provider),
@@ -464,9 +553,15 @@ export function mapGeminiFinishReason(reason: string, sawTool: boolean): string 
     case "BLOCKLIST":
     case "PROHIBITED_CONTENT":
     case "SPII":
+    case "MODEL_ARMOR":
+    case "IMAGE_SAFETY":
+    case "IMAGE_PROHIBITED_CONTENT":
+    case "IMAGE_RECITATION":
       return "refusal";
+    // A call the service could not read ends as a tool turn, so the turn's
+    // unreadable-call recovery asks once and then reports it.
     case "MALFORMED_FUNCTION_CALL":
-      return "error";
+      return "tool_calls";
     case "LANGUAGE":
     case "OTHER":
       return "stop";
@@ -475,15 +570,59 @@ export function mapGeminiFinishReason(reason: string, sawTool: boolean): string 
   }
 }
 
-interface GeminiToolBuf {
+/** A function call whose frame said `willContinue`: more argument pieces follow. */
+interface GeminiOpenCall {
   id: string;
   name: string;
-  buffer: string;
+  assembly: PartialArgsAssembly;
+}
+
+function completeCall(call: GeminiOpenCall): ProviderEvent {
+  return { kind: "tool_call_complete", id: call.id, name: call.name, input: call.assembly.args };
+}
+
+interface GeminiPromptBlock {
+  reason: string;
+  explanation: unknown;
+}
+
+// The service also blocks a prompt under an unnamed reason: it is a block only
+// when no finished reply comes with it.
+const UNNAMED_BLOCK_REASONS: ReadonlySet<string> = new Set([
+  "BLOCK_REASON_UNSPECIFIED",
+  "BLOCKED_REASON_UNSPECIFIED",
+]);
+
+function blockedReply(reason: string, explanation: unknown): ProviderEvent {
+  const refusal =
+    typeof explanation === "string" && explanation.trim().length > 0
+      ? explanation
+      : `The service blocked this request (${reason}).`;
+  return { kind: "message_stop", stop_reason: "refusal", refusal };
+}
+
+/** The service's own text, in place of model output, for a prompt it refused to submit. */
+const PROMPT_REFUSED_NOTICE =
+  "The prompt could not be submitted. The prompt contains sensitive words that violate Google's [Generative AI Prohibited Use policy](https://policies.google.com/terms/generative-ai/use-policy). Try rephrasing the prompt. If you think this was an error, [send feedback](https://ai.google.dev/gemini-api/docs/troubleshooting).";
+
+function submissionRefusal(candidate: Record<string, unknown>): string | undefined {
+  if (candidate.finishReason) return undefined;
+  const content = candidate.content;
+  if (!isRecord(content) || content.role || !Array.isArray(content.parts)) return undefined;
+  if (content.parts.length !== 1) return undefined;
+  const part = content.parts[0];
+  if (!isRecord(part) || typeof part.text !== "string" || part.thought) return undefined;
+  return part.text === PROMPT_REFUSED_NOTICE ? part.text : undefined;
+}
+
+/** Only a `STOP` proves a normal end; a stop read leniently from any other reason says so. */
+function finishedReply(finishReason: string, stopReason: string): ProviderEvent {
+  return stopReason === "stop" && finishReason !== "STOP"
+    ? { kind: "message_stop", stop_reason: stopReason, unconfirmedEnd: { finishReason } }
+    : { kind: "message_stop", stop_reason: stopReason };
 }
 
 export interface GeminiResponseErrorHandlers {
-  /** The provider the stream belongs to, named in errors the stream itself raises. */
-  provider: string;
   onRateLimit(body: string): never;
   onHttpError(code: number, body: string): never;
 }
@@ -491,25 +630,30 @@ export interface GeminiResponseErrorHandlers {
 export function translateGeminiResponse(
   raw: AsyncIterable<Uint8Array>,
   handlers: GeminiResponseErrorHandlers,
-): AsyncIterable<ProviderEvent> {
+): AsyncIterable<TranslatedEvent> {
   return geminiResponseGenerator(raw, handlers);
 }
 
 async function* geminiResponseGenerator(
   raw: AsyncIterable<Uint8Array>,
   handlers: GeminiResponseErrorHandlers,
-): AsyncIterable<ProviderEvent> {
+): AsyncIterable<TranslatedEvent> {
   let started = false;
   let finished = false;
   let sawTool = false;
   let sawContent = false;
+  let candidateCount = 0;
+  let submissionNotice: string | undefined;
   let toolCounter = 0;
   let lastUsageMetadata: Record<string, unknown> | undefined;
-  const tools = new Map<string, GeminiToolBuf>();
+  let openCall: GeminiOpenCall | null = null;
+  // A reply that finished before any usage arrived: its counters come in a later frame.
+  let heldStop: ProviderEvent | null = null;
+  let unnamedBlock: GeminiPromptBlock | undefined;
 
   for await (const ev of parseSse(raw)) {
     if (!ev.data) continue;
-    if (finished) continue;
+    if (finished && !heldStop) continue;
     let payload: Record<string, unknown>;
     try {
       payload = JSON.parse(ev.data) as Record<string, unknown>;
@@ -517,6 +661,17 @@ async function* geminiResponseGenerator(
       continue;
     }
     const response = (payload.response ?? payload) as Record<string, unknown>;
+    if (heldStop) {
+      const usage = usageFromGemini(response.usageMetadata);
+      if (!usage) continue;
+      yield usage;
+      yield heldStop;
+      heldStop = null;
+      continue;
+    }
+    // Usage-only frames and empty candidates yield no event of their own, yet
+    // each one is the model still generating.
+    yield PARSED_FRAME;
 
     if (!started) {
       started = true;
@@ -541,11 +696,29 @@ async function* geminiResponseGenerator(
       handlers.onHttpError(code || 500, body);
     }
 
+    const feedback = isRecord(response.promptFeedback) ? response.promptFeedback : undefined;
+    const blockReason = feedback?.blockReason;
+    if (typeof blockReason === "string" && blockReason) {
+      const block: GeminiPromptBlock = {
+        reason: blockReason,
+        explanation: feedback?.blockReasonMessage,
+      };
+      if (!UNNAMED_BLOCK_REASONS.has(blockReason)) {
+        const usage = usageFromGemini(lastUsageMetadata);
+        if (usage) yield usage;
+        yield blockedReply(block.reason, block.explanation);
+        return;
+      }
+      unnamedBlock ??= block;
+    }
+
     const candidates = Array.isArray(response.candidates)
       ? (response.candidates as Array<Record<string, unknown>>)
       : [];
 
     for (const cand of candidates) {
+      candidateCount++;
+      if (candidateCount === 1) submissionNotice = submissionRefusal(cand);
       const content = (cand.content ?? {}) as Record<string, unknown>;
       const parts = Array.isArray(content.parts)
         ? (content.parts as Array<Record<string, unknown>>)
@@ -564,47 +737,90 @@ async function* geminiResponseGenerator(
           continue;
         }
         const fc = part.functionCall as Record<string, unknown> | undefined;
-        if (fc && typeof fc === "object") {
-          const name = typeof fc.name === "string" ? fc.name : "";
-          if (!name) continue;
-          const args =
-            fc.args !== undefined && fc.args !== null
-              ? fc.args
-              : (Object.create(null) as Record<string, unknown>);
-          const fcId = typeof fc.id === "string" && fc.id.length > 0 ? fc.id : null;
-          const id = fcId ?? `${name}_${Date.now()}_${toolCounter++}`;
-          tools.set(id, { id, name, buffer: "" });
-          sawTool = true;
-          sawContent = true;
-          const decodedName = decodeGeminiToolName(name);
-          yield { kind: "tool_call_start", id, name: decodedName };
-          yield { kind: "tool_call_complete", id, name: decodedName, input: args };
+        if (!fc || typeof fc !== "object") continue;
+        const name = typeof fc.name === "string" ? fc.name : "";
+        // A frame without a name carries more argument pieces for the open call.
+        if (!name) {
+          if (!openCall) continue;
+          applyPartialArgs(openCall.assembly, fc.partialArgs);
+          if (fc.willContinue !== true) {
+            yield completeCall(openCall);
+            openCall = null;
+          }
+          continue;
         }
+        if (openCall) {
+          yield completeCall(openCall);
+          openCall = null;
+        }
+        const args = isRecord(fc.args) ? fc.args : (Object.create(null) as Record<string, unknown>);
+        const fcId = typeof fc.id === "string" && fc.id.length > 0 ? fc.id : null;
+        const id = fcId ?? `${name}_${Date.now()}_${toolCounter++}`;
+        sawTool = true;
+        sawContent = true;
+        const call: GeminiOpenCall = {
+          id,
+          name: decodeGeminiToolName(name),
+          assembly: createPartialArgsAssembly(args),
+        };
+        applyPartialArgs(call.assembly, fc.partialArgs);
+        yield { kind: "tool_call_start", id, name: call.name };
+        if (fc.willContinue === true) openCall = call;
+        else yield completeCall(call);
       }
 
       const fr = typeof cand.finishReason === "string" ? cand.finishReason : "";
       if (fr && fr !== "FINISH_REASON_UNSPECIFIED") {
         finished = true;
+        if (openCall) {
+          yield completeCall(openCall);
+          openCall = null;
+        }
         const usage = usageFromGemini(lastUsageMetadata);
         if (usage) yield usage;
-        yield { kind: "message_stop", stop_reason: mapGeminiFinishReason(fr, sawTool) };
+        const stopReason = mapGeminiFinishReason(fr, sawTool);
+        if (stopReason === "refusal") {
+          yield blockedReply(fr, cand.finishMessage);
+          return;
+        }
+        if (unnamedBlock && !sawContent) {
+          yield blockedReply(unnamedBlock.reason, unnamedBlock.explanation);
+          return;
+        }
+        if (usage) yield finishedReply(fr, stopReason);
+        else heldStop = finishedReply(fr, stopReason);
         break;
       }
     }
   }
 
+  if (heldStop) yield heldStop;
+
   if (!finished) {
+    if (candidateCount === 1 && submissionNotice && !lastUsageMetadata) {
+      yield blockedReply("PROHIBITED_CONTENT", submissionNotice);
+      return;
+    }
+    // A reply the service flagged and then never finished was withheld, not dropped.
+    if (unnamedBlock) {
+      const usage = usageFromGemini(lastUsageMetadata);
+      if (usage) yield usage;
+      yield blockedReply(unnamedBlock.reason, unnamedBlock.explanation);
+      return;
+    }
     if (sawContent) {
-      throw streamErrorToHttpError({
-        provider: handlers.provider,
-        rawBody: JSON.stringify({
+      handlers.onHttpError(
+        500,
+        JSON.stringify({
           error: { type: "api_error", message: "stream closed before finishReason" },
         }),
-        fallbackStatus: 500,
-      });
+      );
     }
+    // Content without a finish reason, every tool call included, failed above:
+    // what ends here carried at most thought signatures or usage, so it is an
+    // empty stop that never claims to be complete.
     const usage = usageFromGemini(lastUsageMetadata);
     if (usage) yield usage;
-    yield { kind: "message_stop", stop_reason: sawTool ? "tool_calls" : "stop" };
+    yield { kind: "message_stop", stop_reason: "stop", unconfirmedEnd: {} };
   }
 }

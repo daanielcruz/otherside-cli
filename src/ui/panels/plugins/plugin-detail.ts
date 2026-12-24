@@ -1,14 +1,15 @@
 import { resolve } from "node:path";
 import { findPluginInstallation, type PluginInstallation } from "@/engine/plugins/installations.ts";
 import { type LoadedPlugin, resolvePluginComponents } from "@/engine/plugins/loader.ts";
-import { gatherPluginMcpServers } from "@/engine/plugins/mcp.ts";
+import { listMarketplacePlugins } from "@/engine/plugins/marketplace.ts";
+import { listPluginMcpServers } from "@/engine/plugins/mcp.ts";
+import { pluginOverriddenBy, pluginPartName } from "@/engine/plugins/part-names.ts";
 import * as plugins from "@/engine/plugins/registry.ts";
 import { pluginDaysSinceUse } from "@/engine/plugins/usage.ts";
 import type { TerminalColor } from "@/terminal-runtime";
 import { renderTextWithStyles } from "@/terminal-runtime/text/color-codes.js";
 import { renderPanelRowLine } from "@/ui/chrome/string-view-panel.ts";
 import {
-  DETAIL_ROW_WIDTH,
   FAILED_DETAILS_HINTS,
   INSTALLED_DETAILS_HINTS,
   MENU_ROW_WIDTH,
@@ -46,10 +47,23 @@ export function installedDetailActions(
     actions.push({ id: "update", label: "Update now" });
     actions.push({ id: "uninstall", label: "Uninstall" });
   }
-  if (plugin.manifest.homepage) actions.push({ id: "homepage", label: "Open homepage" });
+  if (pluginHomepage(plugin)) actions.push({ id: "homepage", label: "Open homepage" });
   if (plugin.manifest.repository) actions.push({ id: "repository", label: "View repository" });
   actions.push({ id: "back", label: "Back to plugin list" });
   return actions;
+}
+
+/**
+ * Where a plugin's homepage is: its own manifest, else the marketplace entry it was
+ * installed from, which is where a catalogue usually records it.
+ */
+export function pluginHomepage(plugin: LoadedPlugin): string | undefined {
+  if (plugin.manifest.homepage) return plugin.manifest.homepage;
+  const installation = findPluginInstallation(plugins.pluginIdForPlugin(plugin));
+  if (!installation) return undefined;
+  return listMarketplacePlugins(installation.marketplace).find(
+    (entry) => entry.name === plugin.manifest.name,
+  )?.homepage;
 }
 
 /**
@@ -77,43 +91,24 @@ export function pluginDetailView(input: {
   const enabled = plugins.isEnabledSetting(identity);
   const marketplace = installation?.marketplace ?? plugin.source;
   const components = resolvePluginComponents(plugin);
-  const prefix = `plugin:${identity}:`;
-  const mcpServerNames = Object.keys(gatherPluginMcpServers())
-    .filter((name) => name.startsWith(prefix))
-    .map((name) => name.slice(prefix.length));
+  const partNames = (parts: readonly string[]): string[] =>
+    parts.map((part) => pluginPartName(identity, part).name);
+  const mcpServerNames = listPluginMcpServers()
+    .filter((server) => server.pluginId === identity)
+    .map((server) => server.name);
+  const overriddenBy = pluginOverriddenBy(identity);
   const lastUsed = pluginDaysSinceUse(identity);
 
   const body: string[] = [];
   body.push(renderTextWithStyles(`${plugin.manifest.name} @ ${marketplace}`, { bold: true }));
-  body.push(
-    renderPanelRowLine(
-      { label: "Scope", value: installation?.scope ?? "user", muted: true },
-      contentWidth,
-      DETAIL_ROW_WIDTH,
-    ),
-  );
+  body.push(factLine("Scope", installation?.scope ?? "user"));
   const version = versionValue(plugin, installation);
-  if (version) {
-    body.push(
-      renderPanelRowLine(
-        { label: "Version", value: version, muted: true },
-        contentWidth,
-        DETAIL_ROW_WIDTH,
-      ),
-    );
-  }
+  if (version) body.push(factLine("Version", version));
   if (plugin.manifest.description) {
     body.push(renderTextWithStyles(plugin.manifest.description, { color: Color.text }));
   }
-  if (plugin.manifest.author?.name) {
-    body.push(
-      renderPanelRowLine(
-        { label: "Author", value: plugin.manifest.author.name, muted: true },
-        contentWidth,
-        DETAIL_ROW_WIDTH,
-      ),
-    );
-  }
+  body.push("");
+  if (plugin.manifest.author?.name) body.push(factLine("Author", plugin.manifest.author.name));
   let status = enabled ? "Enabled" : "Disabled";
   if (lastUsed !== undefined) {
     status +=
@@ -121,19 +116,18 @@ export function pluginDetailView(input: {
         ? " · Last used: today"
         : ` · Last used: ${lastUsed} ${lastUsed === 1 ? "day" : "days"} ago`;
   }
-  body.push(
-    renderPanelRowLine(
-      { label: "Status", value: status, valueColor: enabled ? Color.success : Color.warning },
-      contentWidth,
-      DETAIL_ROW_WIDTH,
-    ),
-  );
+  body.push(factLine("Status", status, enabled ? Color.success : Color.warning));
+  if (overriddenBy) {
+    body.push(
+      factLine("Names", `Overridden by ${overriddenBy.plugin} from ${overriddenBy.marketplace}`),
+    );
+  }
   body.push("");
 
   const componentGroups = [
-    { label: "Commands", names: components.commands.map((command) => command.name) },
-    { label: "Agents", names: components.agents.map((agent) => agent.id) },
-    { label: "Skills", names: components.skills.map((skill) => skill.name) },
+    { label: "Commands", names: partNames(components.commands.map((command) => command.name)) },
+    { label: "Agents", names: partNames(components.agents.map((agent) => agent.id)) },
+    { label: "Skills", names: partNames(components.skills.map((skill) => skill.name)) },
     { label: "Hooks", names: Object.keys(components.hooks ?? {}) },
     { label: "MCP Servers", names: mcpServerNames },
   ].filter((group) => group.names.length > 0);
@@ -141,12 +135,11 @@ export function pluginDetailView(input: {
     body.push(renderTextWithStyles("Installed components:", { bold: true }));
     for (const group of componentGroups) {
       body.push(
-        renderTextWithStyles(`${Glyph.bulletFilled} ${group.label}: ${group.names.join(", ")}`, {
-          color: Color.muted,
-        }),
+        `${Glyph.bulletFilled} ` +
+          renderTextWithStyles(`${group.label}: ${group.names.join(", ")}`, { color: Color.muted }),
       );
     }
-    body.push("");
+    body.push("", "");
   }
 
   for (let i = 0; i < actions.length; i++) {
@@ -187,6 +180,14 @@ function versionValue(
   if (!installation || resolve(installation.installPath) === resolve(plugin.path)) return loaded;
   const pending = `${installation.version}${Glyph.divider}Run /reload to activate`;
   return loaded ? `${loaded} ${Glyph.arrowRight} ${pending}` : pending;
+}
+
+/** `Label: value` with the label muted, so the value is what the eye lands on. */
+function factLine(label: string, value: string, color: TerminalColor = Color.text): string {
+  return (
+    renderTextWithStyles(`${label}: `, { color: Color.muted }) +
+    renderTextWithStyles(value, { color })
+  );
 }
 
 /** A failed action reads as an error; anything else is guidance under the menu. */

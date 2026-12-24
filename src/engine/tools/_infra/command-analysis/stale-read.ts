@@ -1,5 +1,5 @@
 import { stat } from "node:fs/promises";
-import { relative } from "node:path/posix";
+import { relative } from "node:path";
 
 const WRITE_COMMAND_MARKERS = new RegExp(
   [

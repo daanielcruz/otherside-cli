@@ -1,6 +1,10 @@
 import { mkdirSync, realpathSync } from "node:fs";
-import type { CategorizedLayer, LayerContext } from "@/harness/composer/types.ts";
+import type { LayerContext } from "@/harness/composer/types.ts";
 import { projectSlug } from "@/kernel/std/fs/paths.ts";
+import type { RequestContext } from "@/kernel/std/types/request.ts";
+
+/** Whose folder it is: a session, seen from the directory it was started in. */
+type ScratchpadOwner = Pick<RequestContext, "cwd" | "originalCwd" | "sessionId">;
 
 function getTmpBase(): string {
   try {
@@ -18,7 +22,7 @@ export function ensureScratchpadDir(dir: string): void {
     mkdirSync(dir, { recursive: true, mode: 0o700 });
     createdDirs.add(dir);
   } catch {
-    // Errors creating -> still render the section (do not throw).
+    // Errors creating -> still name the directory (do not throw).
   }
 }
 
@@ -38,35 +42,38 @@ export function scratchpadDirFor(cwd: string, sessionId: string): string {
   return `${tmpBase}/otherside-${uid}/${sanitizedCwd}/${sessionId}/scratchpad`;
 }
 
-export function scratchpadDir(ctx: LayerContext): string {
+export function scratchpadDir(owner: ScratchpadOwner): string {
   // Keyed to the pre-isolation cwd: worktree forks rewrite ctx.cwd but must
   // share the spawning project's scratchpad.
-  return scratchpadDirFor(ctx.originalCwd ?? ctx.cwd, ctx.sessionId);
+  return scratchpadDirFor(owner.originalCwd ?? owner.cwd, owner.sessionId);
 }
 
-export const scratchpadLayer: CategorizedLayer = {
-  name: "scratchpad",
-  kind: "system",
-  cache: "1h",
-  phase: "dynamic",
-  render(ctx: LayerContext) {
-    const dir = scratchpadDir(ctx);
-    ensureScratchpadDir(dir);
+/** The session's own scratchpad, there to be written to. */
+export function openScratchpad(owner: ScratchpadOwner): string {
+  const dir = scratchpadDir(owner);
+  ensureScratchpadDir(dir);
+  return dir;
+}
 
-    return `# Scratchpad Directory
+/** A fork's own scratchpad, beside the one of the session it runs in. */
+export function openForkScratchpad(owner: ScratchpadOwner, forkId: string): string {
+  return openScratchpad({ ...owner, sessionId: `${owner.sessionId}/${forkId}` });
+}
 
-IMPORTANT: Always use this scratchpad directory for temporary files instead of \`/tmp\` or other system temp directories:
-\`${dir}\`
+/**
+ * The Environment entry that names a scratchpad: the one the conversation opened
+ * with, which in a copied conversation is the original's, or the session's own.
+ */
+export function scratchpadEnvironmentEntry(ctx: LayerContext): string {
+  return scratchpadSection(ctx.scratchpad ?? openScratchpad(ctx));
+}
 
-Use this directory for ALL temporary file needs:
-- Storing intermediate results or data during multi-step tasks
-- Writing temporary scripts or configuration files
-- Saving outputs that don't belong in the user's project
-- Creating working files during analysis or processing
-- Any file that would otherwise go to \`/tmp\`
+export function scratchpadSection(dir: string): string {
+  return `Scratchpad directory: ${dir}
 
-Only use \`/tmp\` if the user explicitly requests it.
+Always write temporary files, intermediate results, and disposable outputs to this session's scratchpad instead of \`/tmp\` or other system temp directories.
 
-The scratchpad directory is session-specific, isolated from the user's project, and can generally be used without permission prompts.`;
-  },
-};
+**The scratchpad can be cleared at any time.** Always save scripts and permanent work in the project root.
+
+When referencing a scratchpad file, provide its complete absolute path. Use \`/tmp\` only if explicitly requested by the user.`;
+}

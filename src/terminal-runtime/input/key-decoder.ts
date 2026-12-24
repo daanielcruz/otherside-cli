@@ -96,8 +96,9 @@ const IGNORED_TERMINAL_REPLIES = [
   /^\x1b\[\?\d+u$/,
   /^\x1b\[\?\d+;\d+(?:;\d+)?R$/,
   /^\x1b\]\d+;.*?(?:\x07|\x1b\\)$/s,
-  /^\x1bP>\|.*?(?:\x07|\x1b\\)$/s,
 ];
+
+const VERSION_REPLY = /^\x1bP>\|(.*?)(\x07|\x1b\\)$/s;
 
 function isIgnoredTerminalReply(sequence: string): boolean {
   return IGNORED_TERMINAL_REPLIES.some((pattern) => pattern.test(sequence));
@@ -344,7 +345,10 @@ function partitionText(value: string): string[] {
   return partitions;
 }
 
+type VersionListener = (version: string) => void;
+
 type Demux = {
+  onVersion: VersionListener | undefined;
   events: InputEvent[];
   inPaste: boolean;
   paste: string;
@@ -367,6 +371,12 @@ function acceptSequence(token: string, demux: Demux): void {
     return;
   }
 
+  const version = VERSION_REPLY.exec(token);
+  if (version) {
+    // BEL-terminated strings are discarded as before, not valid XTVERSION replies.
+    if (version[2] === "\x1b\\") demux.onVersion?.(version[1]!);
+    return;
+  }
   if (isIgnoredTerminalReply(token)) return;
   const focus = decodeFocus(token);
   if (focus) {
@@ -391,8 +401,13 @@ function acceptText(token: string, demux: Demux): void {
   }
 }
 
-function collectDecodedInput(fragments: InputFragment[], state: InputDecodeState): Demux {
+function collectDecodedInput(
+  fragments: InputFragment[],
+  state: InputDecodeState,
+  onVersion?: VersionListener,
+): Demux {
   const batch: Demux = {
+    onVersion,
     events: [],
     inPaste: state.phase === "paste",
     paste: state.accumulatedPaste,
@@ -407,11 +422,12 @@ function collectDecodedInput(fragments: InputFragment[], state: InputDecodeState
 export function decodeTerminalInput(
   previous: InputDecodeState,
   input: Buffer | string | null = "",
+  onVersion?: VersionListener,
 ): [InputEvent[], InputDecodeState] {
   const segmenter = previous.segmenter ?? openBoundaryScanner({ legacyMousePayload: true });
   const shouldDrain = input === null;
   const fragments = shouldDrain ? segmenter.drain() : segmenter.accept(stringifyInput(input));
-  const batch = collectDecodedInput(fragments, previous);
+  const batch = collectDecodedInput(fragments, previous, onVersion);
 
   if (shouldDrain && batch.inPaste) {
     if (batch.paste) batch.events.push(pastedKey(batch.paste));

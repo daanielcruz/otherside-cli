@@ -9,6 +9,10 @@ export function register(provider: Provider): void {
   fakes.set(provider.id, provider);
 }
 
+export function removeOverride(id: ProviderId): void {
+  fakes.delete(id);
+}
+
 export function get(id: ProviderId): Provider {
   const fake = fakes.get(id);
   if (fake) return fake;

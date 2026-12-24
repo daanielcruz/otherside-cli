@@ -15,7 +15,7 @@
         "type": "number"
       }
     },
-    "required": ["query", "max_results"],
+    "required": ["query"],
     "additionalProperties": false
   }
 }

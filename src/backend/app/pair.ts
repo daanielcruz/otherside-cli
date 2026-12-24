@@ -1,33 +1,40 @@
-import { listPeers, removeLocalPeerFile, savePeer } from "@/backend/app/peers.ts";
+import {
+  type AccessRequestProgress,
+  beginAccessRequest,
+  type PublishedAccountKey,
+} from "@/backend/app/account-access.ts";
+import { bindingOf, readPublishedAccountKey } from "@/backend/app/account-admission.ts";
 import { renderQr } from "@/backend/app/qr.ts";
 import {
+  type AccountKey,
+  type DeviceSeal,
+  openAccountKeySealedToDevice,
+} from "@/backend/shared/account-key.ts";
+import type { CortexCall } from "@/backend/shared/account-key-api.ts";
+import { saveBoundAccountKey } from "@/backend/shared/account-key-store.ts";
+import { assertAccountSignIn, saveAccountSignIn } from "@/backend/shared/account-sign-in.ts";
+import {
+  clearRevokedAuth,
   currentUserId,
   decodeTokenResponse,
   decodeUserId,
-  saveAuth,
   type TokenResponse,
 } from "@/backend/shared/auth.ts";
+import { ensureDeviceCertified } from "@/backend/shared/certified-devices.ts";
 import { CortexApiError, cortexFetch } from "@/backend/shared/cortex.ts";
+import { type Device, deviceFingerprint, storeApprovedDevice } from "@/backend/shared/device.ts";
 import {
-  adoptDeviceId,
-  type Device,
-  deviceFingerprint,
-  ensureDevice,
-} from "@/backend/shared/device.ts";
-import {
-  b64uDecode,
-  b64uEncode,
+  type Bytes,
+  b64uDecodeStrict,
   generatePairNonce,
-  hexToBytes,
-  verifyPairConfirmToken,
+  KEY_LEN,
+  randomBytes,
+  uuidBytes,
 } from "@/backend/shared/e2ee.ts";
-import { type BroadcastFrame, subscribeChannel } from "@/backend/shared/realtime.ts";
-import { encodeQrV3 } from "./qr-payload.ts";
+import { encodeQrV4 } from "./qr-payload.ts";
 
 const DEFAULT_PAIR_TTL_SECONDS = 15 * 60;
 const DEFAULT_POLL_INTERVAL_SECONDS = 5;
-const MAX_POLL_INTERVAL_MS = 30_000;
-const POLL_BACKOFF_MULTIPLIER = 1.5;
 
 interface PairingCodeResponse {
   device_code: string;
@@ -39,31 +46,29 @@ interface PairingCodeResponse {
 export interface PairingCredential extends TokenResponse {
   auth_session_id: string;
   environment_id: string;
-}
-
-interface ConfirmBroadcast {
-  app_device_id: string;
-  app_pub: string;
-  confirm_token: string;
-}
-
-export interface VerifiedPairConfirm {
-  appDeviceId: string;
-  appPub: Uint8Array;
+  account_key_seal?: unknown;
+  account_key_id?: unknown;
+  account_public_key?: unknown;
 }
 
 export interface PairHandle {
   qr: string;
-  nonceB64: string;
   payload: string;
   userCode: string;
   expiresInSeconds: number;
+  /**
+   * True once the approval arrived without the account key — the code was typed
+   * in, or the account key changed after approval — and this CLI asked the
+   * account's linked devices for it instead.
+   */
+  accessRequested: Promise<boolean>;
+  /** Six-digit comparison code once a linked device answers that request. */
+  matchCode: Promise<string | null>;
   awaiting: Promise<PairResult>;
   cancel: () => void;
 }
 
 export interface PairResult {
-  peerDeviceId: string;
   userId: string;
   environmentId: string;
 }
@@ -71,14 +76,12 @@ export interface PairResult {
 interface PairDependencies {
   now: () => number;
   request: typeof cortexFetch;
-  subscribe: typeof subscribeChannel;
   wait: (milliseconds: number, signal: AbortSignal) => Promise<void>;
 }
 
 const DEFAULT_DEPENDENCIES: PairDependencies = {
   now: Date.now,
   request: cortexFetch,
-  subscribe: subscribeChannel,
   wait: waitForRetry,
 };
 
@@ -90,82 +93,7 @@ export async function beginPair(
   const code = await requestPairingCode(dependencies.request);
   const expiresInSeconds = Math.max(1, code.expires_in ?? DEFAULT_PAIR_TTL_SECONDS);
   const expiresAt = dependencies.now() + expiresInSeconds * 1000;
-  const nonce = generatePairNonce();
-  const nonceB64 = b64uEncode(nonce);
-  const qrData = encodeQrV3({
-    deviceId: device.id,
-    pub: device.pub,
-    nonce,
-    fingerprintHex: deviceFingerprint(),
-    userCode: code.user_code,
-  });
-
-  let resolveConfirm!: (confirm: VerifiedPairConfirm) => void;
-  let rejectConfirm!: (error: Error) => void;
-  const confirmed = new Promise<VerifiedPairConfirm>((resolve, reject) => {
-    resolveConfirm = resolve;
-    rejectConfirm = reject;
-  });
-  const channel = await dependencies.subscribe({
-    topic: `pair:${nonceB64}`,
-    onError: rejectConfirm,
-  });
-  channel.onBroadcast = settlePair({
-    device,
-    nonce,
-    resolve: resolveConfirm,
-    reject: rejectConfirm,
-  });
-
-  let channelClosed = false;
-  const closeChannel = () => {
-    if (channelClosed) return;
-    channelClosed = true;
-    channel.close();
-  };
-  const abort = new AbortController();
-  const expiredError = pairingExpiredError();
-  const timeout = setTimeout(() => {
-    abort.abort(expiredError);
-    rejectConfirm(expiredError);
-  }, expiresInSeconds * 1000);
-  const credential = pollPairingToken({
-    deviceCode: code.device_code,
-    expiresAt,
-    intervalMs: Math.max(1, code.interval ?? DEFAULT_POLL_INTERVAL_SECONDS) * 1000,
-    signal: abort.signal,
-    now: dependencies.now,
-    request: dependencies.request,
-    wait: dependencies.wait,
-  });
-  const awaiting = Promise.all([confirmed, credential]).then(([confirm, pairedCredential]) =>
-    persistPair({ confirm, credential: pairedCredential, request: dependencies.request }),
-  );
-  awaiting
-    .finally(() => {
-      clearTimeout(timeout);
-      closeChannel();
-      abort.abort();
-    })
-    .catch(() => {});
-
-  const cancel = () => {
-    const error = new Error("pairing cancelled");
-    clearTimeout(timeout);
-    closeChannel();
-    abort.abort(error);
-    rejectConfirm(error);
-  };
-
-  return {
-    qr: renderQr(qrData),
-    nonceB64,
-    payload: qrData,
-    userCode: code.user_code,
-    expiresInSeconds,
-    awaiting,
-    cancel,
-  };
+  return beginAccountLink({ device, code, expiresAt, expiresInSeconds, dependencies });
 }
 
 async function requestPairingCode(request: typeof cortexFetch): Promise<PairingCodeResponse> {
@@ -187,7 +115,6 @@ export async function pollPairingToken(args: {
   const now = args.now ?? Date.now;
   const request = args.request ?? cortexFetch;
   const wait = args.wait ?? waitForRetry;
-  let intervalMs = args.intervalMs;
 
   for (;;) {
     if (args.signal.aborted) throw abortError(args.signal);
@@ -203,11 +130,7 @@ export async function pollPairingToken(args: {
       if (isAuthorizationPending(error)) {
         const remainingMs = args.expiresAt - now();
         if (remainingMs <= 0) throw pairingExpiredError();
-        await wait(Math.min(intervalMs, remainingMs), args.signal);
-        intervalMs = Math.min(
-          MAX_POLL_INTERVAL_MS,
-          Math.ceil(intervalMs * POLL_BACKOFF_MULTIPLIER),
-        );
+        await wait(Math.min(args.intervalMs, remainingMs), args.signal);
         continue;
       }
       throw pairingPollError(error);
@@ -215,101 +138,235 @@ export async function pollPairingToken(args: {
   }
 }
 
-export function settlePair(args: {
+/**
+ * The account link: the QR carries a secret the scanning device never sends, and
+ * the approval answers with the account key sealed under it. The CLI trusts the
+ * key only when that seal opens, so the broker can neither read nor replace it.
+ * No pair room is joined: a confirm frame is broker-relayed and proves nothing
+ * this link needs.
+ */
+function beginAccountLink(args: {
   device: Device;
-  nonce: Uint8Array;
-  resolve: (confirm: VerifiedPairConfirm) => void;
-  reject: (error: Error) => void;
-}): (frame: BroadcastFrame) => void {
-  let settling = false;
-  return (frame) => {
-    if (frame.event !== "confirm" || settling) return;
-    try {
-      const confirm = decodeConfirm(frame.payload);
-      if (!confirm) return;
-      settling = true;
-      args.resolve({
-        appDeviceId: confirm.app_device_id,
-        appPub: verifyConfirm(args.device, args.nonce, confirm),
-      });
-    } catch (error) {
-      args.reject(error instanceof Error ? error : new Error(String(error)));
-    }
+  code: PairingCodeResponse;
+  expiresAt: number;
+  expiresInSeconds: number;
+  dependencies: PairDependencies;
+}): PairHandle {
+  const linkSecret = randomBytes(KEY_LEN);
+  const qrData = encodeQrV4({
+    deviceId: args.device.id,
+    pub: args.device.pub,
+    nonce: generatePairNonce(),
+    fingerprintHex: deviceFingerprint(),
+    userCode: args.code.user_code,
+    linkSecret,
+  });
+  const abort = new AbortController();
+  const expiredError = pairingExpiredError();
+  const timeout = setTimeout(() => abort.abort(expiredError), args.expiresInSeconds * 1000);
+  let resolveAccessRequested!: (requested: boolean) => void;
+  const accessRequested = new Promise<boolean>((resolve) => {
+    resolveAccessRequested = resolve;
+  });
+  let resolveMatchCode!: (code: string | null) => void;
+  const matchCode = new Promise<string | null>((resolve) => {
+    resolveMatchCode = resolve;
+  });
+  const onAccessProgress = (progress: AccessRequestProgress): void => {
+    if (progress.stage === "waiting") resolveAccessRequested(true);
+    else resolveMatchCode(progress.code);
+  };
+  const settleProgress = (): void => {
+    resolveAccessRequested(false);
+    resolveMatchCode(null);
+  };
+  const awaiting = pollPairingToken({
+    deviceCode: args.code.device_code,
+    expiresAt: args.expiresAt,
+    intervalMs: Math.max(1, args.code.interval ?? DEFAULT_POLL_INTERVAL_SECONDS) * 1000,
+    signal: abort.signal,
+    now: args.dependencies.now,
+    request: args.dependencies.request,
+    wait: args.dependencies.wait,
+  }).then((credential) =>
+    persistAccountLink({
+      credential,
+      linkSecret,
+      linkedDevice: args.device,
+      request: args.dependencies.request,
+      signal: abort.signal,
+      onAccessProgress,
+    }),
+  );
+  awaiting
+    .then(settleProgress)
+    .finally(() => clearTimeout(timeout))
+    .catch(settleProgress);
+  return {
+    qr: renderQr(qrData),
+    payload: qrData,
+    userCode: args.code.user_code,
+    expiresInSeconds: args.expiresInSeconds,
+    accessRequested,
+    matchCode,
+    awaiting,
+    cancel: () => {
+      clearTimeout(timeout);
+      abort.abort(new Error("Linking cancelled"));
+    },
   };
 }
 
-async function persistPair(args: {
-  confirm: VerifiedPairConfirm;
+interface SealedAccountKey {
+  keyId: string;
+  accountPub: Bytes;
+  sealed: DeviceSeal;
+}
+
+function sealedAccountKeyOf(credential: PairingCredential): SealedAccountKey | null {
+  const { account_key_seal: seal, account_key_id: keyId, account_public_key: pub } = credential;
+  if (typeof keyId !== "string" || typeof pub !== "string") return null;
+  if (typeof seal !== "object" || seal === null) return null;
+  const { v, e, n, ct } = seal as Record<string, unknown>;
+  if (v !== 1 || typeof e !== "string" || typeof n !== "string" || typeof ct !== "string") {
+    return null;
+  }
+  try {
+    uuidBytes(keyId);
+    return { keyId, accountPub: b64uDecodeStrict(pub, KEY_LEN), sealed: { v: 1, e, n, ct } };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The seal is addressed to the id this CLI put in the QR — the only id the
+ * approving device knew — even when the broker then resolves the install to its
+ * durable environment id.
+ */
+function openLinkSeal(args: {
   credential: PairingCredential;
+  linkSecret: Bytes;
+  linkedDevice: Device;
+}): AccountKey {
+  const sealed = sealedAccountKeyOf(args.credential);
+  if (!sealed) {
+    throw new Error(
+      "the approving device sent no account key — update the otherside app and link again",
+    );
+  }
+  try {
+    return openAccountKeySealedToDevice({
+      keyId: sealed.keyId,
+      accountPub: sealed.accountPub,
+      recipientDeviceId: args.linkedDevice.id,
+      recipientPriv: args.linkedDevice.priv,
+      salt: args.linkSecret,
+      sealed: sealed.sealed,
+    });
+  } catch {
+    throw new Error("account key did not open — aborting (possible MITM)");
+  }
+}
+
+async function persistAccountLink(args: {
+  credential: PairingCredential;
+  linkSecret: Bytes;
+  linkedDevice: Device;
   request: typeof cortexFetch;
+  signal: AbortSignal;
+  onAccessProgress: (progress: AccessRequestProgress) => void;
 }): Promise<PairResult> {
   const userId = decodeUserId(args.credential.access_token);
-  if (!userId) throw new Error("pairing credential did not identify an account");
+  if (!userId) {
+    await discardCredential(args.credential, args.request);
+    throw new Error("Link credential did not identify an account");
+  }
 
   const auth = decodeTokenResponse(args.credential);
-  saveAuth(auth);
-  let pairedDevice = ensureDevice();
-  if (args.credential.environment_id !== pairedDevice.id) {
-    pairedDevice = adoptDeviceId(args.credential.environment_id) ?? pairedDevice;
+  const call: CortexCall = (method, path, body) =>
+    args.request(path, {
+      method,
+      token: auth.accessToken,
+      ...(body !== undefined ? { body } : {}),
+    });
+
+  // The account and its published key are bound before anything is stored, so a
+  // sign-in that changes while the key is on its way stores nothing.
+  let published: PublishedAccountKey;
+  let accountKey: AccountKey | null = null;
+  try {
+    assertAccountSignIn(userId);
+    const row = await readPublishedAccountKey(call);
+    if (!row) throw new Error("this account has no account key to link");
+    published = row;
+    if (sealedAccountKeyOf(args.credential)) accountKey = openLinkSeal(args);
+  } catch (error) {
+    await discardCredential(args.credential, args.request);
+    throw error;
   }
 
-  const label = await loadPeerLabel(args.confirm.appDeviceId, auth.accessToken, args.request);
-  savePeer({
-    deviceId: args.confirm.appDeviceId,
-    userId,
-    label,
-    kind: "app",
-    pub: args.confirm.appPub,
-    verifiedAt: new Date().toISOString(),
-  });
-
-  for (const old of listPeers()) {
-    if (old.deviceId !== args.confirm.appDeviceId) removeLocalPeerFile(old.deviceId);
+  await saveAccountSignIn(auth, () => discardCredential(args.credential, args.request));
+  const linkedDevice = storeApprovedDevice(args.linkedDevice, args.credential.environment_id);
+  try {
+    accountKey ??= await requestAccountKeyAfterCode({
+      device: linkedDevice,
+      call,
+      published,
+      signal: args.signal,
+      onAccessProgress: args.onAccessProgress,
+    });
+    saveBoundAccountKey(accountKey, bindingOf(userId, published));
+  } catch (error) {
+    await discardCredential(args.credential, args.request);
+    // Another sign-in may have replaced this credential meanwhile; leave it alone.
+    if (currentUserId() === userId) clearRevokedAuth();
+    throw error;
   }
+  // The next sync start certifies again, so a broker hiccup here costs nothing.
+  await ensureDeviceCertified(linkedDevice, accountKey, call).catch(() => {});
 
   return {
-    peerDeviceId: args.confirm.appDeviceId,
     userId: currentUserId() ?? userId,
-    environmentId: pairedDevice.id,
+    environmentId: linkedDevice.id,
   };
 }
 
-async function loadPeerLabel(
-  appDeviceId: string,
-  accessToken: string,
-  request: typeof cortexFetch,
-): Promise<string> {
+async function requestAccountKeyAfterCode(args: {
+  device: Device;
+  call: CortexCall;
+  published: PublishedAccountKey;
+  signal: AbortSignal;
+  onAccessProgress: (progress: AccessRequestProgress) => void;
+}): Promise<AccountKey> {
+  const access = beginAccessRequest({
+    device: args.device,
+    published: args.published,
+    call: args.call,
+    onProgress: args.onAccessProgress,
+  });
+  const cancel = () => access.cancel();
+  args.signal.addEventListener("abort", cancel, { once: true });
   try {
-    const rows = await request<Array<{ id: string; device_label: string }>>("/v1/environments", {
-      method: "GET",
-      token: accessToken,
-    });
-    return rows.find((row) => row.id === appDeviceId)?.device_label || "paired app";
-  } catch {
-    return "paired app";
+    if (args.signal.aborted) access.cancel();
+    return await access.result;
+  } finally {
+    args.signal.removeEventListener("abort", cancel);
   }
 }
 
-function decodeConfirm(payload: Record<string, unknown>): ConfirmBroadcast | null {
-  const { app_device_id, app_pub, confirm_token } = payload;
-  if (typeof app_device_id !== "string") return null;
-  if (typeof app_pub !== "string") return null;
-  if (typeof confirm_token !== "string") return null;
-  return { app_device_id, app_pub, confirm_token };
-}
-
-function verifyConfirm(device: Device, nonce: Uint8Array, confirm: ConfirmBroadcast): Uint8Array {
-  const appPub = b64uDecode(confirm.app_pub);
-  const expected = b64uDecode(confirm.confirm_token);
-  const ok = verifyPairConfirmToken({
-    myPriv: device.priv,
-    theirPub: appPub,
-    nonce,
-    cliFingerprint: hexToBytes(deviceFingerprint()),
-    expected,
-  });
-  if (!ok) throw new Error("pair confirm token mismatch — aborting (possible MITM)");
-  return appPub;
+/** A credential issued for a link this CLI refused is revoked rather than left live. */
+async function discardCredential(
+  credential: PairingCredential,
+  request: typeof cortexFetch,
+): Promise<void> {
+  try {
+    await request("/v1/auth/device/revoke", {
+      method: "POST",
+      token: credential.access_token,
+      body: {},
+    });
+  } catch {}
 }
 
 function isAuthorizationPending(error: unknown): boolean {
@@ -325,17 +382,17 @@ function pairingPollError(error: unknown): Error {
     return pairingExpiredError();
   }
   if (error instanceof CortexApiError && error.code === "conflict") {
-    return new Error("pairing code was already used — generate a new code");
+    return new Error("Link code was already used — generate a new code");
   }
   return error instanceof Error ? error : new Error(String(error));
 }
 
 function pairingExpiredError(): Error {
-  return new Error("pairing code expired — generate a new code");
+  return new Error("Link code expired — generate a new code");
 }
 
 function abortError(signal: AbortSignal): Error {
-  return signal.reason instanceof Error ? signal.reason : new Error("pairing cancelled");
+  return signal.reason instanceof Error ? signal.reason : new Error("Linking cancelled");
 }
 
 function waitForRetry(milliseconds: number, signal: AbortSignal): Promise<void> {

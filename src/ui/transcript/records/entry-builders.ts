@@ -1,3 +1,7 @@
+import { agentMessageFromUserRecord } from "@/engine/agents/agent-message.ts";
+import { computerUseOutcome } from "@/engine/background/tasks/notification.ts";
+import { isInterruptionMessage } from "@/engine/queue/runtime/interruption-text.ts";
+import { type BashTurnParts, parseBashTurnText } from "@/engine/queue/turn/bash-input.ts";
 import { stripCommandMarkup } from "@/engine/session/index.ts";
 import type { SessionRecord } from "@/engine/session/record/index.ts";
 import {
@@ -5,10 +9,10 @@ import {
   isUnownedNotification,
   taskNoticeTextFromNotification,
 } from "@/engine/session/transcript/record-format.ts";
+import { spokenRowText } from "@/engine/voice/voice-chat.ts";
 import { stringifyForDisplay } from "@/kernel/std/text/json-display.ts";
-import { pluralize } from "@/kernel/std/text/pluralize.ts";
+import type { AgentMessage } from "@/kernel/std/types/agent-message.ts";
 import type { ToolResultMeta } from "@/kernel/std/types/message.ts";
-import { Glyph } from "@/ui/theme/theme.ts";
 import type { TranscriptEntry, TranscriptImage } from "@/ui/transcript/types.ts";
 
 export {
@@ -16,30 +20,6 @@ export {
   taskNoticeTextFromNotification,
   taskNotificationFromAttachment,
 } from "@/engine/session/transcript/record-format.ts";
-
-export function formatHookEventForReplay(record: {
-  kind: string;
-  payload: unknown;
-}): string | null {
-  const payload =
-    record.payload && typeof record.payload === "object"
-      ? (record.payload as Record<string, unknown>)
-      : {};
-  if (record.kind === "goal_met") {
-    const condition = typeof payload.condition === "string" ? payload.condition : "";
-    return `${Glyph.check} Goal achieved${condition ? ` — ${condition}` : ""}`;
-  }
-  if (record.kind === "goal_not_met") {
-    const reason = typeof payload.reason === "string" ? payload.reason : "";
-    return `${Glyph.bulletHollow} Goal not yet met${reason ? ` — ${reason}` : ""}`;
-  }
-  if (record.kind === "goal_paused_bg") {
-    const n =
-      typeof payload.runningBackgroundTasks === "number" ? payload.runningBackgroundTasks : 0;
-    return `${Glyph.bullseye} Goal paused — waiting on ${n} background ${pluralize(n, "task")}`;
-  }
-  return null;
-}
 
 export function transcriptImagesFromRecord(
   record: Extract<SessionRecord, { type: "user_message" }>,
@@ -76,7 +56,17 @@ function taskNoticeKind(label: string | undefined): TaskNoticeKind {
   return "agent";
 }
 
-export function taskNoticeReplayTextFromNotification(content: string): string {
+/**
+ * The completion row a replayed notification shows. `commandName` names the
+ * slash command whose fork sent it: that row also carries the fork's answer,
+ * as it did live.
+ */
+export function taskNoticeReplayTextFromNotification(
+  content: string,
+  commandName?: string,
+): string {
+  const outcome = computerUseOutcome(content);
+  if (outcome) return JSON.stringify({ taskKind: "computer-use", ...outcome });
   const summary = taskNoticeTextFromNotification(content);
   // Summary shapes: `Agent "X" finished`, `… failed: <error>`,
   // `… was stopped[ by user| by parent agent]`, `Background command "X" completed
@@ -97,6 +87,7 @@ export function taskNoticeReplayTextFromNotification(content: string): string {
     ? durationTag
     : parseNoticeDuration(durationSuffix);
   const taskId = content.match(/<task-id>([^<]+)<\/task-id>/)?.[1]?.trim();
+  const toolUseId = content.match(/<tool-use-id>([^<]+)<\/tool-use-id>/)?.[1]?.trim();
   const taskKind = taskNoticeKind(match?.[1]);
   const exitCodeText = exitMatch?.[1] ?? exitMatch?.[2];
   const exitCode = exitCodeText === undefined ? undefined : Number(exitCodeText);
@@ -108,14 +99,21 @@ export function taskNoticeReplayTextFromNotification(content: string): string {
       ? decodeTaskNoticeXml(summary.match(/ failed: ([\s\S]+?)(?: · [\d\shms]+)?$/)?.[1]?.trim())
       : undefined;
   const error = structuredError || legacyError;
+  const result =
+    commandName !== undefined && status === "completed"
+      ? decodeTaskNoticeXml(content.match(/<result>([\s\S]*?)<\/result>/)?.[1])
+      : undefined;
   return JSON.stringify({
     taskKind,
     status,
     description: match?.[2] ?? summary,
     durationMs,
     ...(taskId ? { taskId } : {}),
+    ...(toolUseId ? { toolUseId } : {}),
     ...(exitCode !== undefined ? { exitCode } : {}),
     ...(error !== undefined ? { error } : {}),
+    ...(commandName !== undefined ? { commandName } : {}),
+    ...(result !== undefined && result.length > 0 ? { result } : {}),
   });
 }
 
@@ -137,8 +135,15 @@ const CONTROL_PLANE_BLOCKS = [
   /<task-notification>[\s\S]*?<\/task-notification>/gi,
 ];
 
-export function stripControlPlaneMarkup(text: string): string {
-  let out = stripCommandMarkup(text) ?? "";
+export const COMPACT_LOCAL_COMMANDS = ["goal", "model", "effort", "fast"] as const;
+const COMPACT_LOCAL_COMMAND_SET: ReadonlySet<string> = new Set(COMPACT_LOCAL_COMMANDS);
+
+export function isCompactLocalCommand(commandName: string): boolean {
+  return COMPACT_LOCAL_COMMAND_SET.has(commandName);
+}
+
+export function stripControlPlaneMarkup(text: string, isMeta = false): string {
+  let out = isMeta ? (stripCommandMarkup(text) ?? "") : text;
   for (const re of CONTROL_PLANE_BLOCKS) out = out.replace(re, "");
   return out.replace(/\n{3,}/g, "\n\n").trim();
 }
@@ -230,11 +235,41 @@ export function augmentAgentResult(resultText: string, args: unknown): string {
   return JSON.stringify(obj);
 }
 
+/** How a user message record shows on screen. */
+export type UserRecordRow =
+  | { kind: "interruption" }
+  | { kind: "task_notice" }
+  | { kind: "agent_message"; message: AgentMessage }
+  | { kind: "bash_input"; turn: BashTurnParts }
+  | { kind: "user"; text: string; images: TranscriptImage[] };
+
+/**
+ * The replayed transcript and the rewind cut both read this, so a cut that
+ * counts back over user rows counts exactly the rows the screen showed. Null
+ * when the record shows no row at all.
+ */
+export function userRecordRow(
+  record: Extract<SessionRecord, { type: "user_message" }>,
+): UserRecordRow | null {
+  if (record.modelOnly === true) return null;
+  const agentMessage = agentMessageFromUserRecord(record);
+  if (agentMessage !== null) return { kind: "agent_message", message: agentMessage };
+  if (isInterruptionMessage(record.content)) return { kind: "interruption" };
+  if (record.content.trimStart().startsWith("<task-notification>")) return { kind: "task_notice" };
+  const bashTurn = parseBashTurnText(record.content);
+  if (bashTurn !== null) return { kind: "bash_input", turn: bashTurn };
+  const text = record.fromVoice
+    ? spokenRowText(record.content)
+    : stripControlPlaneMarkup(record.content, record.isMeta === true);
+  const images = transcriptImagesFromRecord(record);
+  if (text.length === 0 && images.length === 0) return null;
+  return { kind: "user", text, images };
+}
+
 export function producesUserTranscriptEntry(record: SessionRecord): boolean {
   if (record.type !== "user_message") return false;
   if ("isSidechain" in record && record.isSidechain) return false;
-  if (record.content.trim().length > 0) return true;
-  return transcriptImagesFromRecord(record).length > 0;
+  return userRecordRow(record)?.kind === "user";
 }
 
 export function findRewindCutIndex(

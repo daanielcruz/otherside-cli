@@ -1,8 +1,8 @@
-import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import * as config from "@/kernel/config/config.ts";
+import { removeScratch } from "@/kernel/std/testing/remove-scratch.ts";
 import { appStore, dispatch } from "@/store/app-store/index.ts";
 import type { KeyEventData } from "@/terminal-runtime/input/key-decoder.js";
 import { StringContainer } from "@/terminal-runtime/string-view/component.js";
@@ -55,7 +55,7 @@ function focusStrip(): void {
 
 const CTRL_X = { name: "x", ctrl: true } as KeyEventData;
 const CTRL_E = { name: "e", ctrl: true } as KeyEventData;
-const CTRL_T = { name: "t", ctrl: true } as KeyEventData;
+const CTRL_O = { name: "o", ctrl: true } as KeyEventData;
 const PLAIN_E = { name: "e", sequence: "e" } as KeyEventData;
 
 afterEach(() => {
@@ -65,15 +65,16 @@ afterEach(() => {
   appStore.setState(() => initialAppState);
   if (savedConfigDir === undefined) delete process.env.OTHERSIDE_CONFIG_DIR;
   else process.env.OTHERSIDE_CONFIG_DIR = savedConfigDir;
-  rmSync(configDir, { recursive: true, force: true });
+  removeScratch(configDir);
 });
 
-describe("a focused strip holds back typing, not gestures", () => {
-  test("bare typing stays out of the prompt", () => {
+describe("typing releases the strip but modified keys keep their actions", () => {
+  test("bare typing reaches the prompt and clears selection", () => {
     const root = mountedRoot();
     focusStrip();
 
-    expect(root.handleKey(PLAIN_E)).toBe(true);
+    expect(root.handleKey(PLAIN_E)).toBe(false);
+    expect(appStore.getState().view.panelFocused).toBe(false);
   });
 
   test("Ctrl+E passes through so it can finish the Ctrl+X prefix", () => {
@@ -87,21 +88,12 @@ describe("a focused strip holds back typing, not gestures", () => {
     expect(ctrlXChordArmed()).toBe(true);
   });
 
-  test("a modified key still reaches the handlers below the strip", async () => {
+  test("a modified key still reaches the handlers below the strip", () => {
     const root = mountedRoot();
-    const expanded = appStore.getState().view.tasksExpanded;
     focusStrip();
-    const configWrite = spyOn(config, "updateConfig");
 
-    try {
-      expect(root.handleKey(CTRL_T)).toBe(true);
-      expect(appStore.getState().view.tasksExpanded).toBe(!expanded);
-      expect(configWrite).toHaveBeenCalledTimes(1);
-    } finally {
-      const pendingWrite = configWrite.mock.results[0]?.value;
-      configWrite.mockRestore();
-      await pendingWrite;
-    }
-    expect(config.loadConfigSync().global?.taskListExpanded).toBe(!expanded);
+    expect(appStore.getState().view.transcriptScreen).toBe("prompt");
+    expect(root.handleKey(CTRL_O)).toBe(true);
+    expect(appStore.getState().view.transcriptScreen).toBe("detailed");
   });
 });

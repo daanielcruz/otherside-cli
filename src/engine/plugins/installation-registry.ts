@@ -153,6 +153,7 @@ export function recordPluginInstallation(entry: PluginInstallationInput): Plugin
     }
     const previous = file.plugins[pluginId]?.find((item) => item.installationId === installationId);
     const now = new Date().toISOString();
+    const autoInstalled = entry.autoInstalled ?? previous?.autoInstalled;
     saved = {
       identity: pluginId,
       pluginId,
@@ -166,6 +167,7 @@ export function recordPluginInstallation(entry: PluginInstallationInput): Plugin
       cachePath: resolve(cachePath),
       installedAt: previous?.installedAt ?? entry.installedAt ?? now,
       lastUpdated: entry.lastUpdated ?? now,
+      ...(autoInstalled === undefined ? {} : { autoInstalled }),
     };
     const others = (file.plugins[pluginId] ?? []).filter(
       (item) => item.installationId !== installationId,

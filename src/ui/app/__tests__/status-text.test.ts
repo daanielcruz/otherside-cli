@@ -1,7 +1,46 @@
 import { afterEach, beforeAll, describe, expect, it } from "bun:test";
+import type { BackgroundTask } from "@/engine/background/tasks/background.ts";
 import { registerRuntimeModel, resetRuntimeModelsForTests } from "@/engine/model/catalog.ts";
 import { registerAllProviders } from "@/engine/providers/bootstrap.ts";
-import { compactDoneText, computeAutoCompactRemainingPct } from "@/ui/app/status-text.ts";
+import {
+  bgPillLabelFor,
+  compactDoneText,
+  computeAutoCompactRemainingPct,
+  countsInStatusPill,
+} from "@/ui/app/status-text.ts";
+
+function runningTask(kind: BackgroundTask["kind"]): BackgroundTask {
+  return { kind, status: "running", isBackgrounded: true } as BackgroundTask;
+}
+
+function pillLabel(kinds: BackgroundTask["kind"][]): string | undefined {
+  return bgPillLabelFor(kinds.map(runningTask).filter(countsInStatusPill));
+}
+
+describe("background pill label", () => {
+  it("names a lone MCP call as an MCP task, not as background work in general", () => {
+    expect(pillLabel(["mcp"])).toBe("1 MCP task");
+    expect(pillLabel(["mcp", "mcp"])).toBe("2 MCP tasks");
+  });
+
+  it("leaves agents to their own strip", () => {
+    expect(pillLabel(["agent", "agent", "agent", "shell"])).toBe("1 shell");
+    expect(pillLabel(["agent", "agent", "mcp"])).toBe("1 MCP task");
+    expect(pillLabel(["agent"])).toBeUndefined();
+  });
+
+  it("counts shells and MCP calls together as background tasks", () => {
+    expect(pillLabel(["shell", "mcp"])).toBe("2 background tasks");
+    expect(pillLabel(["shell", "shell"])).toBe("2 shells");
+  });
+
+  it("names monitors as monitors, and with plain shells as background tasks", () => {
+    const monitor = { ...runningTask("shell"), monitor: {} } as BackgroundTask;
+    expect(bgPillLabelFor([monitor])).toBe("1 monitor");
+    expect(bgPillLabelFor([monitor, monitor])).toBe("2 monitors");
+    expect(bgPillLabelFor([monitor, runningTask("shell")])).toBe("2 background tasks");
+  });
+});
 
 describe("computeAutoCompactRemainingPct", () => {
   const ENV_KEY = "OTHERSIDE_AUTO_COMPACT_WINDOW";
@@ -16,9 +55,9 @@ describe("computeAutoCompactRemainingPct", () => {
   });
 
   it("shows 0% only at the model compact threshold", () => {
-    expect(computeAutoCompactRemainingPct(334_799, "gpt-5.6-luna", "codex")).toBe(1);
-    expect(computeAutoCompactRemainingPct(334_800, "gpt-5.6-luna", "codex")).toBe(0);
-    expect(computeAutoCompactRemainingPct(334_801, "gpt-5.6-luna", "codex")).toBe(0);
+    expect(computeAutoCompactRemainingPct(334_799, "gpt-6-luna", "codex")).toBe(1);
+    expect(computeAutoCompactRemainingPct(334_800, "gpt-6-luna", "codex")).toBe(0);
+    expect(computeAutoCompactRemainingPct(334_801, "gpt-6-luna", "codex")).toBe(0);
   });
 
   it("uses provider-scoped compact limits when model ids collide", () => {

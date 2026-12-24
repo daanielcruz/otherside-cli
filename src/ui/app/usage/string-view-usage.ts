@@ -1,5 +1,4 @@
-import { subscribeWorkflowCompletion } from "@/engine/background/workflows/runtime/store/store.ts";
-import { restoreGoalFromRecords } from "@/engine/queue/state.ts";
+import { subscribeWorkflowUsage } from "@/engine/background/workflows/runtime/store/store.ts";
 import { estimateHarnessTokens } from "@/engine/session/compact/harness-baseline.ts";
 import {
   getLastUsage,
@@ -13,12 +12,12 @@ import {
 } from "@/engine/session/index.ts";
 import { deriveChipUsage } from "@/engine/session/usage/chip-derive.ts";
 import { createRecordProviderUsage } from "@/engine/session/usage/record-provider-usage.ts";
+import { mainContextSnapshot } from "@/engine/session/usage/snapshot.ts";
 import {
   allTimeUsageByProviderAsync,
   mainTokenTotalsFromRecords,
   usageByProviderFromRecords,
 } from "@/engine/session/usage/store.ts";
-import type { UserConfig } from "@/kernel/config/config.ts";
 import type { Broker } from "@/store/app-store/broker.ts";
 import {
   RightNoticeKey,
@@ -36,7 +35,6 @@ export interface StringViewUsageDeps {
   session: Session;
   broker: Broker;
   initialTranscript?: readonly TranscriptEntry[] | undefined;
-  runtimeConfig: UserConfig;
 }
 
 /**
@@ -68,7 +66,6 @@ export function activateStringViewUsage(deps: StringViewUsageDeps): () => void {
   const sessionUsageRecords = [...session.records, ...session.usageRecords];
   setUsageByProvider(usageByProviderFromRecords(sessionUsageRecords));
   setMainTokenTotals(mainTokenTotalsFromRecords(sessionUsageRecords));
-  restoreGoalFromRecords(session.id, session.records, session.hookEvents);
 
   const brokerNow = broker.read();
   const latestContextUsage = latestContextUsageSnapshotFromSessionRecords(
@@ -77,15 +74,7 @@ export function activateStringViewUsage(deps: StringViewUsageDeps): () => void {
     session.usageRecords,
   );
   if (latestContextUsage) {
-    setMainLastContext({
-      inputTokens: latestContextUsage.inputTokens,
-      outputTokens: latestContextUsage.outputTokens,
-      cacheReadInputTokens: latestContextUsage.cacheReadInputTokens,
-      cacheCreationInputTokens: latestContextUsage.cacheCreationInputTokens,
-      ...(latestContextUsage.contextTokens !== undefined
-        ? { contextTokens: latestContextUsage.contextTokens }
-        : {}),
-    });
+    setMainLastContext(mainContextSnapshot(latestContextUsage, brokerNow));
     setLastUsage(latestContextUsage);
   } else {
     const existing = getLastUsage();
@@ -139,12 +128,11 @@ export function activateStringViewUsage(deps: StringViewUsageDeps): () => void {
     setOfflineUsageByProvider,
   });
 
-  const unsubWorkflow = subscribeWorkflowCompletion((task) => {
-    if (!task.provider || !task.model || task.totalTokens <= 0) return;
-    // Completion-time rollup for out-of-process work. Output-only, attributed
-    // to the parent model; isFork keeps it out of main context totals while
-    // still crediting the provider/cost ledger.
-    recordProviderUsage(task.provider, task.model, 0, task.totalTokens, 0, 0, 0, {
+  const accountedWorkflowUsage = new Set<string>();
+  const unsubWorkflow = subscribeWorkflowUsage((usage) => {
+    if (accountedWorkflowUsage.has(usage.eventId)) return;
+    accountedWorkflowUsage.add(usage.eventId);
+    recordProviderUsage(usage.provider, usage.model, 0, usage.outputTokens, 0, 0, 0, {
       isFork: true,
     });
   });

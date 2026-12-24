@@ -4,6 +4,7 @@ import {
   hasCompactionSummary,
   isChainParticipantLine,
   nativeRecordType,
+  objectRecord,
 } from "./record-envelope.ts";
 import { parseLineEnvelope } from "./transcript/truncate.ts";
 
@@ -89,13 +90,75 @@ function isForeignConversationLine(raw: Record<string, unknown>): boolean {
   return type === "system" && raw.subtype === "compact_boundary";
 }
 
-function recordsFromForeignChain(chain: Record<string, unknown>[]): SessionRecord[] {
+/**
+ * Decodes a reconstructed foreign chain. A response written one block per line
+ * repeats its usage on every line, so only its first line keeps it; a compaction
+ * summary written on the line after its boundary becomes that boundary's summary.
+ */
+export function recordsFromForeignChain(chain: Record<string, unknown>[]): SessionRecord[] {
   const out: SessionRecord[] = [];
+  const countedResponses = new Set<string>();
+  const summaries = compactSummariesByBoundary(chain);
   for (const raw of chain) {
     if (!isForeignConversationLine(raw)) continue;
-    for (const rec of recordsFromParsedLine(raw)) out.push(rec);
+    if (raw.isCompactSummary === true) continue;
+    const responseId = foreignResponseId(raw);
+    const repeated = responseId !== null && countedResponses.has(responseId);
+    if (responseId !== null) countedResponses.add(responseId);
+    for (const rec of recordsFromParsedLine(raw)) {
+      const kept = foreignChainRecord(rec, { repeated, summary: summaries.get(String(raw.uuid)) });
+      if (kept !== null) out.push(kept);
+    }
   }
   return out;
+}
+
+interface ForeignChainContext {
+  repeated: boolean;
+  summary: string | undefined;
+}
+
+/** A later line of a response keeps its text and reasoning; an empty one would split the response. */
+function foreignChainRecord(
+  record: SessionRecord,
+  context: ForeignChainContext,
+): SessionRecord | null {
+  if (record.type === "assistant_message" && context.repeated) {
+    const { usage: _usage, ...rest } = record;
+    const empty = rest.content.length === 0 && (rest.thinking ?? "").length === 0;
+    return empty ? null : rest;
+  }
+  if (record.type === "compaction_mark" && context.summary !== undefined) {
+    return { ...record, summary_ref: context.summary };
+  }
+  return record;
+}
+
+function foreignResponseId(raw: Record<string, unknown>): string | null {
+  if (raw.type !== "assistant") return null;
+  const message = objectRecord(raw.message);
+  return typeof message?.id === "string" ? message.id : null;
+}
+
+function compactSummariesByBoundary(chain: Record<string, unknown>[]): Map<string, string> {
+  const out = new Map<string, string>();
+  for (const raw of chain) {
+    if (raw.isCompactSummary !== true || typeof raw.parentUuid !== "string") continue;
+    const content = objectRecord(raw.message)?.content;
+    const text = typeof content === "string" ? content : textOfBlocks(content);
+    if (text.trim().length > 0) out.set(raw.parentUuid, text);
+  }
+  return out;
+}
+
+function textOfBlocks(content: unknown): string {
+  if (!Array.isArray(content)) return "";
+  return content
+    .flatMap((block) => {
+      const record = objectRecord(block);
+      return record?.type === "text" && typeof record.text === "string" ? [record.text] : [];
+    })
+    .join("\n");
 }
 
 export function chainHeadFromLines(lines: string[]): string | null {

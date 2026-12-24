@@ -88,8 +88,8 @@ function workflowListSpec(input: WorkflowListInput): ListPanelSpec {
 }
 
 /** Rows the list shows at once, so the panel's page keys step by what it draws. */
-export function workflowListPageSize(input: WorkflowListInput): number {
-  return listPanelPageSize(workflowListSpec(input));
+export function workflowListPageSize(input: WorkflowListInput & { width: number }): number {
+  return listPanelPageSize(workflowListSpec(input), input.width);
 }
 
 export function renderWorkflowList(input: WorkflowListInput & { width: number }): string[] {

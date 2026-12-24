@@ -8,7 +8,7 @@ import {
 import { enqueueWrite, invalidateOffsetIndex } from "./infra.ts";
 import { sessionPathForCwd } from "./paths.ts";
 import { type Session, SessionChain, serializeRecord } from "./record/index.ts";
-import { parseLineEnvelope, titleLineType } from "./transcript/truncate.ts";
+import { metadataLineType, parseLineEnvelope } from "./transcript/truncate.ts";
 
 interface SidechainLine {
   line: string;
@@ -17,7 +17,7 @@ interface SidechainLine {
 
 interface PreservedLines {
   sidechains: SidechainLine[];
-  titleLines: string[];
+  metadataLines: string[];
 }
 
 /**
@@ -28,13 +28,20 @@ interface PreservedLines {
  * as it is costs at most an unpersisted edit — far less than the rewrite would.
  */
 export function rewriteSession(s: Session): Promise<void> {
-  if (s.recordsArePartial) return Promise.resolve();
   const path = sessionPathForCwd(s.storageCwd, s.id);
-  const dir = dirname(path);
-  mkdirSync(dir, { recursive: true });
-  const records = s.pendingMeta ? [s.pendingMeta, ...s.records] : s.records;
+  return enqueueWrite(path, () => rewriteSessionInQueue(s));
+}
+
+// The caller owns the transcript's write slot, including when repairing a committed cut.
+export async function rewriteSessionInQueue(
+  s: Session,
+  recoveredMetadata: readonly string[] = [],
+): Promise<void> {
+  if (s.recordsArePartial) return;
+  const path = sessionPathForCwd(s.storageCwd, s.id);
+  mkdirSync(dirname(path), { recursive: true });
+  const records = s.pendingMeta ? [s.pendingMeta, ...s.records] : [...s.records];
   const chain = new SessionChain();
-  s.chain.headUuid = null;
   const stamp = s.stamp();
   // A full rewrite re-establishes which mark stores each image, so the pass
   // starts from an empty ledger: first occurrence in walk order stays full and
@@ -45,8 +52,6 @@ export function rewriteSession(s: Session): Promise<void> {
     ledger = wire.ledger;
     return serializeRecord(wire.record, chain, stamp);
   });
-  s.chain.headUuid = chain.headUuid;
-  s.preservedImageLedger = ledger;
   const callIdToLineIndex = new Map<string, number>();
   const survivingCallIds = new Set<string>();
   records.forEach((r, index) => {
@@ -55,18 +60,26 @@ export function rewriteSession(s: Session): Promise<void> {
       callIdToLineIndex.set(r.call_id, index);
     }
   });
-  return enqueueWrite(path, async () => {
-    const preserved = await readPreservedLines(path, survivingCallIds);
-    const payload =
-      interleaveSidechains(mainLines, preserved.sidechains, callIdToLineIndex) +
-      preserved.titleLines.map((l) => `${l}\n`).join("");
-    atomicWriteFileSync(path, payload);
-    invalidateOffsetIndex(path);
-  });
+  const preserved = await readPreservedLines(path, survivingCallIds);
+  // Held records are already in `records`; only the metadata lines held beside them are not.
+  const heldMetadata = (s.heldLines ?? []).map((line) => line.text.trimEnd());
+  const metadata = new Map<string, string>();
+  for (const line of [...heldMetadata, ...recoveredMetadata, ...preserved.metadataLines]) {
+    const type = metadataLineType(line);
+    if (type) metadata.set(type, line);
+  }
+  const payload =
+    interleaveSidechains(mainLines, preserved.sidechains, callIdToLineIndex) +
+    [...metadata.values()].map((line) => `${line}\n`).join("");
+  atomicWriteFileSync(path, payload);
+  s.heldLines = null;
+  s.chain.headUuid = chain.headUuid;
+  s.preservedImageLedger = ledger;
+  invalidateOffsetIndex(path);
 }
 
 function isPreservedCandidateLine(line: string): boolean {
-  return titleLineType(line) !== null || line.includes('"isSidechain":true');
+  return metadataLineType(line) !== null || line.includes('"isSidechain":true');
 }
 
 async function readPreservedLines(
@@ -76,17 +89,17 @@ async function readPreservedLines(
   const file = Bun.file(path);
   let candidates: string[];
   try {
-    if (!(await file.exists())) return { sidechains: [], titleLines: [] };
+    if (!(await file.exists())) return { sidechains: [], metadataLines: [] };
     candidates = await streamPreservedLines(file, isPreservedCandidateLine);
   } catch {
-    return { sidechains: [], titleLines: [] };
+    return { sidechains: [], metadataLines: [] };
   }
   const sidechains: SidechainLine[] = [];
-  const lastTitleByType = new Map<string, string>();
+  const lastByType = new Map<string, string>();
   for (const line of candidates) {
-    const titleType = titleLineType(line);
-    if (titleType !== null) {
-      lastTitleByType.set(titleType, line);
+    const metadataType = metadataLineType(line);
+    if (metadataType !== null) {
+      lastByType.set(metadataType, line);
       continue;
     }
     const env = parseLineEnvelope(line);
@@ -100,7 +113,7 @@ async function readPreservedLines(
     if (parent !== undefined && !survivingCallIds.has(parent)) continue;
     sidechains.push({ line, parentToolCallId: parent });
   }
-  return { sidechains, titleLines: [...lastTitleByType.values()] };
+  return { sidechains, metadataLines: [...lastByType.values()] };
 }
 
 async function streamPreservedLines(

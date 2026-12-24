@@ -1,4 +1,7 @@
 import { providerEndpoint } from "@/devtools/config.ts";
+import type { QuotaSubject } from "@/engine/accounts/quota-account.ts";
+import { type SessionSignIn, STANDARD_SIGN_IN } from "@/engine/accounts/session-sign-in.ts";
+import { signInConnectionInit } from "@/engine/providers/_shared/connection.ts";
 import { usageFetchSignal } from "@/engine/providers/_shared/usage-fetch.ts";
 import type { AnthropicRateLimitUsage } from "@/engine/providers/anthropic/usage.ts";
 import {
@@ -6,7 +9,8 @@ import {
   type ScopedQuotaCandidate,
 } from "@/engine/session/usage/quota-warning.ts";
 import { truncateEllipsis } from "@/kernel/std/text/text.ts";
-import { currentTokens } from "./auth.ts";
+import type { CodexTokens } from "@/kernel/storage/credentials.ts";
+import { chatgptTokens, forceRefreshTokens } from "./auth.ts";
 import { userAgent } from "./fingerprint.ts";
 
 export interface CodexRateLimitUsage extends AnthropicRateLimitUsage {
@@ -49,6 +53,7 @@ export interface CodexUsage {
 const HEADER_PREFIX = "x-codex";
 const RATE_LIMIT_EVENT = "codex.rate_limits";
 const USAGE_URL = providerEndpoint("codex", "usage", "https://chatgpt.com/backend-api/wham/usage");
+const USAGE_FEATURE = "Codex plan usage";
 const REACHED_TYPES = new Set([
   "rate_limit_reached",
   "workspace_owner_credits_depleted",
@@ -56,21 +61,55 @@ const REACHED_TYPES = new Set([
   "workspace_owner_usage_limit_reached",
   "workspace_member_usage_limit_reached",
 ]);
+const WORKSPACE_EXHAUSTED_TYPES = new Set([
+  "workspace_owner_credits_depleted",
+  "workspace_member_credits_depleted",
+  "workspace_owner_usage_limit_reached",
+  "workspace_member_usage_limit_reached",
+]);
 
-export async function fetchCodexUsage(): Promise<CodexUsage | null> {
-  const tokens = await currentTokens();
+export async function fetchCodexUsage(
+  signIn: SessionSignIn = STANDARD_SIGN_IN,
+): Promise<CodexUsage | null> {
+  const tokens = await chatgptTokens(USAGE_FEATURE, signIn);
+  const connection = signInConnectionInit("codex", signIn);
+  let resp = await fetchUsage(tokens, connection);
+  if (resp.status === 401) {
+    const renewed = await renewedTokens(tokens, signIn);
+    if (renewed !== null) resp = await fetchUsage(renewed, connection);
+  }
+  if (!resp.ok) {
+    const text = await resp.text().catch(() => "");
+    throw new Error(`HTTP ${resp.status}: ${truncateEllipsis(text, 240)}`);
+  }
+  return parseCodexUsagePayload((await resp.json()) as Record<string, unknown>);
+}
+
+function fetchUsage(tokens: CodexTokens, connection: RequestInit): Promise<Response> {
   const headers: Record<string, string> = {
     Authorization: `Bearer ${tokens.accessToken}`,
     Accept: "application/json",
     "User-Agent": userAgent(),
   };
   if (tokens.accountId) headers["ChatGPT-Account-Id"] = tokens.accountId;
-  const resp = await fetch(USAGE_URL, { method: "GET", headers, signal: usageFetchSignal() });
-  if (!resp.ok) {
-    const text = await resp.text().catch(() => "");
-    throw new Error(`HTTP ${resp.status}: ${truncateEllipsis(text, 240)}`);
+  return fetch(USAGE_URL, { ...connection, method: "GET", headers, signal: usageFetchSignal() });
+}
+
+/**
+ * The tokens to retry a refused read with, renewed the way a refused model
+ * request renews them: reload first, since another flow may have renewed
+ * already, and spend the refresh token only when the stored token is the one
+ * the server refused. Null when no different token can be had.
+ */
+async function renewedTokens(
+  refused: CodexTokens,
+  signIn: SessionSignIn,
+): Promise<CodexTokens | null> {
+  let next = await chatgptTokens(USAGE_FEATURE, signIn).catch(() => null);
+  if (next === null || next.accessToken === refused.accessToken) {
+    next = await forceRefreshTokens(refused, signIn).catch(() => null);
   }
-  return parseCodexUsagePayload((await resp.json()) as Record<string, unknown>);
+  return next !== null && next.accessToken !== refused.accessToken ? next : null;
 }
 
 export function parseCodexUsage(value: unknown): CodexUsage | null {
@@ -481,16 +520,33 @@ function displayLimitName(value: string): string {
  * reached spend control adds one account-global exhaustion scope; it never
  * selects or overrides an individual rolling window.
  */
-export function applyCodexQuotaWarning(usage: CodexUsage | null): void {
+export function applyCodexQuotaWarning(
+  usage: CodexUsage | null,
+  subject: QuotaSubject = "codex",
+): void {
   if (!usage) {
-    applyScopedQuotaWarnings("codex", []);
+    applyScopedQuotaWarnings(subject, []);
     return;
   }
 
+  const creditsAvailable = hasAvailableCodexCredits(usage);
   const scopes: ScopedQuotaCandidate[] = [];
-  pushGlobalScope(scopes, "primary", usage.primary);
-  pushGlobalScope(scopes, "secondary", usage.secondary);
-  if (codexAccountExhausted(usage)) {
+  pushGlobalScope(scopes, "primary", usage.primary, creditsAvailable);
+  pushGlobalScope(scopes, "secondary", usage.secondary, creditsAvailable);
+  if (scopes.length === 0 && creditsAvailable) {
+    scopes.push({
+      scopeKey: "credits",
+      displayLabel: "Credits",
+      applicability: { type: "global" },
+      label: "Credits",
+      utilizationPct: 0,
+      utilization: 0,
+      resetsAt: null,
+      trackingStatus: "untracked",
+      balanceStatus: "available",
+    });
+  }
+  if (codexAccountExhausted(usage, creditsAvailable)) {
     scopes.push({
       scopeKey: "account",
       displayLabel: "Codex account limit",
@@ -507,20 +563,40 @@ export function applyCodexQuotaWarning(usage: CodexUsage | null): void {
     pushAdditionalScope(scopes, additional, additional.secondary, index, "secondary");
   }
 
-  applyScopedQuotaWarnings("codex", scopes);
+  applyScopedQuotaWarnings(subject, scopes);
 }
 
-function codexAccountExhausted(usage: CodexUsage): boolean {
-  return (
-    usage.spendControl?.reached === true ||
-    (usage.rateLimitReachedType !== null && usage.rateLimitReachedType !== undefined)
-  );
+export function hasAvailableCodexCredits(usage: CodexUsage): boolean {
+  if (usage.spendControl?.reached === true) return false;
+  if (
+    usage.rateLimitReachedType !== null &&
+    usage.rateLimitReachedType !== undefined &&
+    WORKSPACE_EXHAUSTED_TYPES.has(usage.rateLimitReachedType)
+  ) {
+    return false;
+  }
+  const credits = usage.credits;
+  if (!credits) return false;
+  if (credits.unlimited) return true;
+  if (!credits.hasCredits) return false;
+  if (credits.balance === null) return true;
+  const parsed = Number(credits.balance);
+  return Number.isFinite(parsed) && parsed > 0;
+}
+
+function codexAccountExhausted(usage: CodexUsage, creditsAvailable: boolean): boolean {
+  if (usage.spendControl?.reached === true) return true;
+  const reached = usage.rateLimitReachedType;
+  if (reached === null || reached === undefined) return false;
+  if (WORKSPACE_EXHAUSTED_TYPES.has(reached)) return true;
+  return !creditsAvailable;
 }
 
 function pushGlobalScope(
   out: ScopedQuotaCandidate[],
   kind: "primary" | "secondary",
   limit: CodexRateLimitUsage | null | undefined,
+  creditsAvailable: boolean,
 ): void {
   if (!limit || limit.utilization === null || limit.utilization === undefined) return;
   const label = codexWindowLabel(limit, kind);
@@ -533,6 +609,7 @@ function pushGlobalScope(
     utilization: limit.utilization,
     resetsAt: limit.resetsAt,
     trackingStatus: "tracked",
+    ...(creditsAvailable ? { balanceStatus: "available" as const } : {}),
   });
 }
 

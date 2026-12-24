@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, setSystemTime } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import * as cron from "@/engine/background/cron/index.ts";
@@ -12,6 +12,7 @@ import {
   scheduleLoopWakeup,
   settleLoopTick,
 } from "@/engine/background/loop/dynamic.ts";
+import { removeScratch } from "@/kernel/std/testing/remove-scratch.ts";
 
 const PROMPT = "/loop check the deploy";
 const at = (time: string): number => new Date(`2026-01-15T${time}`).getTime();
@@ -41,7 +42,7 @@ afterEach(() => {
   setSystemTime();
   resetLoopRuntimeForTests();
   cron.useProjectRootForTests(null);
-  rmSync(project, { recursive: true, force: true });
+  removeScratch(project);
 });
 
 describe("scheduleLoopWakeup", () => {

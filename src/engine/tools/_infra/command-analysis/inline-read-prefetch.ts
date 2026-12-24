@@ -60,17 +60,69 @@ export interface InlineReadPlan {
   filePath: string;
   selection?: InlineReadSelection;
   onlyOnSuccess?: boolean;
+  /** The command prints its lines behind line numbers. */
+  numbered?: boolean;
+  /** The command prints matches, not the file, so the file's text never reaches the model. */
+  notInContext?: boolean;
 }
 
+/** A command's view of a file, in the Read tool's terms: from startLine (counted from 1), at most limit lines. */
 export interface LoadedInlineRead {
   content: string;
-  offset?: number;
+  startLine?: number;
   limit?: number;
+}
+
+const WORD_START = /(^|[\s;&|(])$/;
+
+// Where the shell starts a new command but the operator splitter does not cut:
+// an unquoted newline or a lone `&`. An unquoted word opening with `#` comments
+// out the rest of its line.
+function shellStatements(command: string): string[] {
+  const statements: string[] = [];
+  let current = "";
+  let quote: "'" | '"' | "`" | null = null;
+  let comment = false;
+  for (let index = 0; index < command.length; index++) {
+    const ch = command[index] ?? "";
+    if (comment) {
+      if (ch !== "\n") continue;
+      comment = false;
+    }
+    if (quote !== null) {
+      current += ch;
+      if (ch === "\\" && quote !== "'") current += command[++index] ?? "";
+      else if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === "\\") {
+      current += ch + (command[++index] ?? "");
+      continue;
+    }
+    if (ch === "'" || ch === '"' || ch === "`") {
+      quote = ch;
+      current += ch;
+      continue;
+    }
+    if (ch === "#" && WORD_START.test(current)) {
+      comment = true;
+      continue;
+    }
+    const loneAmpersand = ch === "&" && command[index + 1] !== "&" && command[index - 1] !== "&";
+    if (ch === "\n" || loneAmpersand) {
+      statements.push(current);
+      current = "";
+      continue;
+    }
+    current += ch;
+  }
+  statements.push(current);
+  return statements;
 }
 
 export function parseEmbeddedReadCommands(command: string): InlineReadPlan[] {
   if (/[|<>]/.test(command)) return [];
-  const segments = splitCommandParts(command);
+  const segments = shellStatements(command).flatMap((statement) => splitCommandParts(statement));
   if (segments.length === 0) return [];
   const prefetchPlans: InlineReadPlan[] = [];
   for (const segment of segments) {
@@ -136,7 +188,8 @@ function parseCat(tokens: string[]): InlineReadPlan | null {
     filePath = unquote(argument);
   }
   if (filePath === null || filePath === "-") return null;
-  return { filePath };
+  const numbered = tokens[0] === "nl" || tokens.includes("-n") || tokens.includes("--number");
+  return numbered ? { filePath, numbered } : { filePath };
 }
 
 function parseGrep(tokens: string[]): InlineReadPlan | null {
@@ -167,7 +220,7 @@ function parseGrep(tokens: string[]): InlineReadPlan | null {
   }
   if (pattern === null || filePath === null || filePath === "-") return null;
   if (GLOB_SYNTAX_REGEX.test(filePath)) return null;
-  return { filePath, onlyOnSuccess: true };
+  return { filePath, onlyOnSuccess: true, notInContext: true };
 }
 
 function parseRipgrep(tokens: string[]): InlineReadPlan | null {
@@ -207,7 +260,7 @@ function parseRipgrep(tokens: string[]): InlineReadPlan | null {
   }
   if (pattern === null || filePath === null || filePath === "-") return null;
   if (GLOB_SYNTAX_REGEX.test(filePath)) return null;
-  return { filePath, onlyOnSuccess: true };
+  return { filePath, onlyOnSuccess: true, notInContext: true };
 }
 
 function parseLineLimitFlag(
@@ -272,18 +325,27 @@ export async function loadInlineRead(
 ): Promise<LoadedInlineRead | null> {
   try {
     const fileInfo = await stat(path);
-    if (fileInfo.size > INLINE_READ_SIZE_CEILING || signal?.aborted === true) return null;
+    if (!fileInfo.isFile() || fileInfo.size > INLINE_READ_SIZE_CEILING) return null;
+    if (signal?.aborted === true) return null;
     const content = await readFile(path, { encoding: "utf8" });
-    if (plan.selection?.kind === "tail") {
-      return selectTrailingLines(content, plan.selection.count);
-    }
-    if (plan.selection?.kind === "range") {
-      return selectLineRange(content, plan.selection.firstLine, plan.selection.lastLine);
-    }
-    return { content };
+    const loaded = selectView(content, plan.selection);
+    // A blank stretch of a file with text in it shows nothing worth counting as read.
+    if (loaded === null || (loaded.content.trim() === "" && content.trim() !== "")) return null;
+    return loaded;
   } catch {
     return null;
   }
+}
+
+function selectView(
+  content: string,
+  selection: InlineReadSelection | undefined,
+): LoadedInlineRead | null {
+  if (selection?.kind === "tail") return selectTrailingLines(content, selection.count);
+  if (selection?.kind === "range") {
+    return selectLineRange(content, selection.firstLine, selection.lastLine);
+  }
+  return { content };
 }
 
 function selectTrailingLines(content: string, requestedLines: number): LoadedInlineRead | null {
@@ -291,12 +353,8 @@ function selectTrailingLines(content: string, requestedLines: number): LoadedInl
   if (rows.at(-1) === "") rows.pop();
   if (rows.length === 0) return null;
   const limit = Math.min(requestedLines, rows.length);
-  const firstIndex = rows.length - limit;
-  return {
-    content: rows.slice(firstIndex).join("\n"),
-    offset: firstIndex + 1,
-    limit,
-  };
+  const startLine = rows.length - limit + 1;
+  return { content: rows.slice(startLine - 1).join("\n"), startLine, limit };
 }
 
 function selectLineRange(
@@ -305,9 +363,30 @@ function selectLineRange(
   requestedEnd: number | undefined,
 ): LoadedInlineRead | null {
   const rows = content.split("\n");
-  const offset = Math.max(1, requestedStart);
-  if (offset > rows.length) return null;
-  const endIndex = Math.max(offset, requestedEnd ?? offset);
-  const selectedContent = rows.slice(offset - 1, endIndex).join("\n");
-  return { content: selectedContent, offset, limit: endIndex - offset + 1 };
+  const firstLine = Math.max(1, requestedStart);
+  if (firstLine > rows.length) return null;
+  const lastLine = Math.max(firstLine, requestedEnd ?? firstLine);
+  return {
+    content: rows.slice(firstLine - 1, lastLine).join("\n"),
+    startLine: firstLine,
+    limit: lastLine - firstLine + 1,
+  };
+}
+
+const LEADING_BLANK_LINES = /^(\s*\n)+/;
+const LINE_NUMBER_PREFIX = /^[ \t]*\d+[ \t]/;
+const BLANK_LINE = /^[ \t]*$/;
+
+function withoutLineNumber(line: string): string {
+  const prefix = LINE_NUMBER_PREFIX.exec(line);
+  if (prefix !== null) return line.slice(prefix[0].length);
+  return BLANK_LINE.test(line) ? "" : line;
+}
+
+/** Whether the command's printed output carries the text of the view it is credited with. */
+export function outputShowsRead(output: string, viewContent: string, numbered: boolean): boolean {
+  const expected = viewContent.replaceAll("\r\n", "\n").replace(LEADING_BLANK_LINES, "").trimEnd();
+  const printed = output.replaceAll("\r\n", "\n");
+  if (printed.includes(expected)) return true;
+  return numbered && printed.split("\n").map(withoutLineNumber).join("\n").includes(expected);
 }

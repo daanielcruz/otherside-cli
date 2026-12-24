@@ -5,6 +5,7 @@ import { registerAllProviders } from "@/engine/providers/bootstrap.ts";
 import { applyCodexQuotaWarning } from "@/engine/providers/codex/usage.ts";
 import { applyKimiQuotaWarning } from "@/engine/providers/kimi/usage.ts";
 import { applyPlanQuotaWarning } from "@/engine/session/usage/plan-quota.ts";
+import { PROVIDER_LABELS } from "@/kernel/std/types/provider-ids.ts";
 import {
   clearRoutingUsage,
   clearUsageLimits,
@@ -42,7 +43,7 @@ describe("applyQuotaWarning routing wiring", () => {
     applyQuotaWarning("codex", [{ label: "Anonymous limit", utilization: 99, resetsAt: null }]);
     // No candidate provider id => nothing to wire; routing usage stays empty for every provider.
     expect(getRoutingUsage("codex")).toBeNull();
-    expect(getRoutingUsage("glm")).toBeNull();
+    expect(getRoutingUsage("zai")).toBeNull();
   });
 
   it("clears stale routing usage when refreshed provider data is unavailable", () => {
@@ -210,41 +211,55 @@ describe("provider usage helpers tag the producing provider", () => {
   });
 
   it("applyAntigravityQuotaWarning wires antigravity routing usage", () => {
-    applyAntigravityQuotaWarning(
-      {
-        groups: [
-          {
-            displayName: "Gemini Quota",
-            description: "",
-            buckets: [
-              {
-                bucketId: "weekly",
-                displayName: "Weekly",
-                remainingFraction: 0.02,
-                utilization: 98,
-                resetsAt: null,
-              },
-            ],
-          },
-        ],
-      },
-      "gemini-3.8-flash-low",
-    );
+    applyAntigravityQuotaWarning({
+      groups: [
+        {
+          displayName: "Gemini Quota",
+          description: "",
+          buckets: [
+            {
+              bucketId: "weekly",
+              displayName: "Weekly",
+              remainingFraction: 0.02,
+              utilization: 98,
+              resetsAt: null,
+            },
+          ],
+        },
+      ],
+    });
     expect(getRoutingUsage("antigravity")?.trackingStatus).toBe("tracked");
     expect(getRoutingUsage("antigravity")?.utilizationPct).toBe(98);
   });
 
   it("applyPlanQuotaWarning wires generic plan quota routing usage", () => {
     applyPlanQuotaWarning(
-      "glm",
+      "zai",
       {
         level: null,
         windows: [{ label: "Tokens", limit: { utilization: 99, resetsAt: null } }],
       },
-      "GLM",
+      PROVIDER_LABELS.zai,
     );
-    expect(getRoutingUsage("glm")?.trackingStatus).toBe("tracked");
-    expect(getRoutingUsage("glm")?.utilizationPct).toBe(99);
+    expect(getRoutingUsage("zai")?.trackingStatus).toBe("tracked");
+    expect(getRoutingUsage("zai")?.utilizationPct).toBe(99);
+  });
+
+  it.each([
+    0, 0.1, 0.7583333333333333, 1,
+  ])("applyPlanQuotaWarning preserves an explicit percentage of %d", (utilization) => {
+    applyPlanQuotaWarning(
+      "zai",
+      {
+        level: null,
+        windows: [{ label: "5-hour quota", limit: { utilization, resetsAt: null } }],
+      },
+      PROVIDER_LABELS.zai,
+    );
+
+    expect(getRoutingUsage("zai")?.utilizationPct).toBe(utilization);
+    expect(warningForProvider("zai")).toBeNull();
+    expect(getRoutingUsage("zai")?.balanceStatus).not.toBe("exhausted");
   });
 
   it("applyPlanQuotaWarning does not duplicate a trailing limit in labels", () => {
@@ -261,13 +276,13 @@ describe("provider usage helpers tag the producing provider", () => {
 
   it("applyPlanQuotaWarning appends limit to bare window labels", () => {
     applyPlanQuotaWarning(
-      "glm",
+      "zai",
       {
         level: null,
         windows: [{ label: "Weekly quota", limit: { utilization: 71, resetsAt: null } }],
       },
-      "GLM",
+      PROVIDER_LABELS.zai,
     );
-    expect(warningForProvider("glm")?.message).toBe("[Z.AI] 71% Weekly · resets unknown");
+    expect(warningForProvider("zai")?.message).toBe("[Z.AI] 71% Weekly · resets unknown");
   });
 });

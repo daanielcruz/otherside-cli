@@ -6,8 +6,10 @@ import {
   subscribe as subscribeBackgroundTasks,
 } from "@/engine/background/tasks/background.ts";
 import type { SessionRecord } from "@/engine/session/record/index.ts";
+import type { TranscriptEntry } from "@/engine/session/record/types.ts";
 import {
-  loadSubagentTranscript,
+  SubagentTranscriptFollower,
+  type SubagentTranscriptRef,
   subagentTranscriptSize,
 } from "@/engine/session/transcript/subagent-transcript.ts";
 import { appStore, dispatch } from "@/store/app-store/index.ts";
@@ -19,7 +21,7 @@ import type {
 import { renderSettledEntries } from "@/ui/transcript/entry-lines.ts";
 import type { TranscriptPresentation } from "@/ui/transcript/presentation.ts";
 import { SettledScrollbackArchive } from "@/ui/transcript/scrollback-archive.ts";
-import { settledEntriesOf } from "@/ui/transcript/settled-boundary.ts";
+import { settledEntriesOf, settledEntriesOfEnded } from "@/ui/transcript/settled-boundary.ts";
 import type { SettledEntry } from "@/ui/transcript/settled-entry.ts";
 import {
   type AgentTranscriptView,
@@ -44,6 +46,12 @@ export class StringViewAgentDocument implements StringComponent {
   private taskId: string | null = null;
   private view: AgentTranscriptView = EMPTY_AGENT_TRANSCRIPT;
   private records: SessionRecord[] = [];
+  private follower: { key: string; reader: SubagentTranscriptFollower } | undefined;
+  private readonly entryCache = new WeakMap<TranscriptEntry, readonly SettledEntry[]>();
+  // Safe to keep across refreshes: the follower hands back the same record objects
+  // and nothing changes them after they are read.
+  private readonly resultTexts = new WeakMap<object, string>();
+  private projectedRunning: boolean | undefined;
   private loadedSize = -1;
   private childCallIdsKey = "";
   private refreshing = false;
@@ -80,6 +88,16 @@ export class StringViewAgentDocument implements StringComponent {
     return this.taskId !== null;
   }
 
+  /** The agent's projected entries, settled and in flight. */
+  currentEntries(): readonly SettledEntry[] {
+    return this.entries;
+  }
+
+  /** Whether the agent was still running when its entries were projected, so more can follow. */
+  isGrowing(): boolean {
+    return this.projectedRunning !== false;
+  }
+
   /**
    * The live frame carries only what has not settled: the archived history lives
    * in native scrollback, so a keystroke's repaint costs the in-flight tail, not
@@ -88,7 +106,12 @@ export class StringViewAgentDocument implements StringComponent {
   render(width: number): string[] {
     if (this.taskId === null) return [];
     const settledCount = this.archive.settledEntries().length;
-    return renderSettledEntries(width, this.entries.slice(settledCount), this.presentation());
+    const live = this.entries
+      .slice(settledCount)
+      .map((entry) =>
+        entry.kind === "tool" ? { ...entry, data: { ...entry.data, readOnly: true } } : entry,
+      );
+    return renderSettledEntries(width, live, this.presentation());
   }
 
   takeScrollbackBatch(width: number): ScrollbackBatch {
@@ -104,8 +127,13 @@ export class StringViewAgentDocument implements StringComponent {
   }
 
   private setEntries(entries: readonly SettledEntry[]): void {
-    this.entries = entries;
-    this.archive.setSettled(settledEntriesOf(entries));
+    const conversation = this.task()?.forkId ?? "main";
+    this.entries = entries.map((entry) =>
+      entry.kind === "agent_message" ? { ...entry, conversation } : entry,
+    );
+    this.archive.setSettled(
+      this.isGrowing() ? settledEntriesOf(this.entries) : settledEntriesOfEnded(this.entries),
+    );
   }
 
   private syncFromStore(): void {
@@ -136,6 +164,8 @@ export class StringViewAgentDocument implements StringComponent {
     this.taskId = null;
     this.view = EMPTY_AGENT_TRANSCRIPT;
     this.records = [];
+    this.follower = undefined;
+    this.projectedRunning = undefined;
     this.loadedSize = -1;
     this.childCallIdsKey = "";
     this.entries = [];
@@ -191,22 +221,37 @@ export class StringViewAgentDocument implements StringComponent {
     const childCallIds = this.runningChildCallIds();
     const childrenKey = [...childCallIds].sort().join(",");
     const childrenChanged = childrenKey !== this.childCallIdsKey;
-    const awaitingTool = isRunning && this.view.llmActive === false;
-    if (size === this.loadedSize && !childrenChanged && !awaitingTool) return;
+    const recordsChanged = size !== this.loadedSize;
+    const projectionChanged =
+      recordsChanged || childrenChanged || this.projectedRunning !== isRunning;
+    const awaitingTool = isRunning && this.entries.length > this.archive.settledEntries().length;
+    if (!projectionChanged && !awaitingTool) return;
     this.childCallIdsKey = childrenKey;
 
-    if (size !== this.loadedSize) {
-      const records = await loadSubagentTranscript(ref);
+    if (recordsChanged) {
+      const records = await this.followerFor(ref).read();
       if (this.taskId === null) return;
       this.records = records;
       // Counted as read only after the load lands, so a load that raced or threw
       // leaves the size unseen and the next tick retries it.
       this.loadedSize = size;
     }
-    this.view = projectAgentTranscript(this.records, isRunning, childCallIds);
-    this.setEntries(mapTranscriptEntries(this.view.entries));
+    if (projectionChanged) {
+      this.view = projectAgentTranscript(this.records, isRunning, childCallIds, this.resultTexts);
+      this.projectedRunning = isRunning;
+    }
+    this.setEntries(mapTranscriptEntries(this.view.entries, this.entryCache));
     this.syncPollTimer();
     this.context?.requestRender();
+  }
+
+  /** The reader that follows this agent's transcript, kept across refreshes so each parses only what was appended. */
+  private followerFor(ref: SubagentTranscriptRef): SubagentTranscriptFollower {
+    const key = `${ref.cwd}\0${ref.sessionId}\0${ref.forkId}`;
+    if (this.follower?.key !== key) {
+      this.follower = { key, reader: new SubagentTranscriptFollower(ref) };
+    }
+    return this.follower.reader;
   }
 
   private syncPollTimer(): void {

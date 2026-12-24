@@ -5,11 +5,7 @@ import type {
   SubagentInvocation,
 } from "@/engine/background/subagents/dispatcher.ts";
 import * as realDispatcher from "@/engine/background/subagents/dispatcher.ts";
-import { buildAgentInputSchema } from "@/engine/tools/dynamic/Agent.ts";
-import {
-  AGENT_OPTIONS,
-  orchestrationModeForAgentFields,
-} from "@/engine/tools/dynamic/agent-options.ts";
+import { AGENT_OPTIONS, agentFieldsWithheld } from "@/engine/tools/dynamic/agent-options.ts";
 import agentTool from "@/harness/tools/Agent/tool.json" with { type: "json" };
 import type { ToolCall } from "@/kernel/std/types/message.ts";
 import type { RequestContext } from "@/kernel/std/types/request.ts";
@@ -33,7 +29,7 @@ mock.module("@/engine/background/subagents/dispatcher.ts", () => ({
 const { Agent } = await import("../agent.ts");
 
 const baseCtx = {
-  orchestrationMode: "feudalism",
+  multiProvider: true,
   provider: "anthropic",
   model: "claude-sonnet-4-6",
 } as unknown as RequestContext;
@@ -84,13 +80,14 @@ describe("Agent tool fork vs named subagent", () => {
     expect(args.runInBackground).toBe(true);
   });
 
-  test("dispatches a named subagent and forwards the tier", async () => {
+  test("dispatches a named subagent and forwards its route", async () => {
     await Agent.run(
       makeCall({
         description: "test",
         prompt: "do it",
         subagent_type: " explore ",
-        tier: "daimyo",
+        provider: "codex",
+        model: "gpt-6-luna",
       }),
       baseCtx,
     );
@@ -99,7 +96,8 @@ describe("Agent tool fork vs named subagent", () => {
     const args = dispatchSubagent.mock.calls[0]?.[0];
     if (!args) throw new Error("expected dispatchSubagent call");
     expect(args.subagentType).toBe("explore");
-    expect(args.tierOverride).toBe("daimyo");
+    expect(args.providerOverride).toBe("codex");
+    expect(args.modelOverride).toBe("gpt-6-luna");
   });
 
   test("forwards a named effort to the subagent and drops an unknown one", async () => {
@@ -130,17 +128,6 @@ describe("Agent tool fork vs named subagent", () => {
     expect(dispatchSubagent).toHaveBeenCalledTimes(1);
     expect(dispatchFork).toHaveBeenCalledTimes(0);
     expect(dispatchSubagent.mock.calls[0]?.[0]?.subagentType).toBe("explore");
-  });
-
-  test("allows tier on an omitted (general-purpose) subagent", async () => {
-    await Agent.run(makeCall({ description: "test", prompt: "do it", tier: "daimyo" }), baseCtx);
-
-    expect(dispatchFork).toHaveBeenCalledTimes(0);
-    expect(dispatchSubagent).toHaveBeenCalledTimes(1);
-    const args = dispatchSubagent.mock.calls[0]?.[0];
-    if (!args) throw new Error("expected dispatchSubagent call");
-    expect(args.subagentType).toBe("general-purpose");
-    expect(args.tierOverride).toBe("daimyo");
   });
 
   test("routes subagent_type 'fork' to the inheriting fork, not a clean subagent", async () => {
@@ -200,36 +187,22 @@ describe("Agent tool fork vs named subagent", () => {
     expect(dispatchFork).toHaveBeenCalledTimes(0);
   });
 
-  test("rejects tier on a named fork", async () => {
-    const result = await Agent.run(
-      makeCall({ description: "test", prompt: "do it", subagent_type: "fork", tier: "daimyo" }),
-      baseCtx,
-    );
-
-    expect(dispatchFork).toHaveBeenCalledTimes(0);
-    expect(dispatchSubagent).toHaveBeenCalledTimes(0);
-    expect(result.is_error).toBe(true);
-  });
-
-  test.each([
-    "default",
-    "feudalism",
-  ] as const)("forwards a concrete pair on a %s fork", async (orchestrationMode) => {
+  test("forwards a concrete pair on a fork when multi-provider routing is on", async () => {
     await Agent.run(
       makeCall({
         description: "test",
         prompt: "do it",
         subagent_type: "fork",
         provider: "codex",
-        model: "gpt-5.6-terra",
+        model: "gpt-6.1-terra",
       }),
-      { ...baseCtx, orchestrationMode },
+      baseCtx,
     );
 
     expect(dispatchFork).toHaveBeenCalledTimes(1);
     const args = dispatchFork.mock.calls[0]?.[0];
     if (!args) throw new Error("expected dispatchFork call");
-    expect(args.route).toEqual({ provider: "codex", model: "gpt-5.6-terra" });
+    expect(args.route).toEqual({ provider: "codex", model: "gpt-6.1-terra" });
     expect(dispatchSubagent).toHaveBeenCalledTimes(0);
   });
 
@@ -240,13 +213,15 @@ describe("Agent tool fork vs named subagent", () => {
         prompt: "do it",
         subagent_type: "fork",
         provider: "codex",
-        model: "gpt-5.6-terra",
+        model: "gpt-6.1-terra",
       }),
-      { ...baseCtx, orchestrationMode: "disabled" },
+      { ...baseCtx, multiProvider: false },
     );
 
     expect(result.is_error).toBe(true);
-    expect(result.content).toContain("`provider` and `tier` are unavailable");
+    expect(result.content).toBe(
+      "InputValidationError: `provider` is unavailable when orchestration is disabled. Use `model` with the active provider.",
+    );
     expect(dispatchFork).toHaveBeenCalledTimes(0);
     expect(dispatchSubagent).toHaveBeenCalledTimes(0);
   });
@@ -350,20 +325,9 @@ describe("Agent option descriptor SoT", () => {
     expect(descriptorNames).toEqual(schemaProps);
   });
 
-  test("mode-specific fields expose the canonical Agent boundary", () => {
-    expect([...orchestrationModeForAgentFields("disabled")]).toEqual(["tier", "provider"]);
-    expect([...orchestrationModeForAgentFields("default")]).toEqual(["tier"]);
-    expect([...orchestrationModeForAgentFields("feudalism")]).toEqual([]);
-  });
-
-  test("exposes literal fork pins without a roster in feudalism", () => {
-    const schema = buildAgentInputSchema("anthropic", "feudalism");
-    const properties = schema.properties as Record<string, { description?: string }>;
-
-    expect(properties.model?.description).toContain("subagent_type");
-    expect(properties.provider?.description).toContain("subagent_type");
-    expect(properties.model?.description).not.toContain("gpt-5.6-terra");
-    expect(properties.provider?.description).not.toContain("codex");
+  test("Multi-provider-only fields expose the canonical Agent boundary", () => {
+    expect([...agentFieldsWithheld(false)]).toEqual(["provider"]);
+    expect([...agentFieldsWithheld(true)]).toEqual([]);
   });
 
   test("does not expose a mode property", () => {

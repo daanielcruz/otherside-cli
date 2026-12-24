@@ -10,11 +10,11 @@ import {
 
 const BROKER_STATE: Parameters<typeof sessionMetaFromBrokerState>[1] = {
   provider: "anthropic",
-  model: "claude-fable-5-1",
+  model: "claude-fable-5-2",
   effort: null,
   fastMode: false,
   ultracode: false,
-  orchestrationMode: "default",
+  multiProvider: true,
 };
 
 const SESSION = { cwd: "/tmp/project", storageCwd: "/tmp/project" };

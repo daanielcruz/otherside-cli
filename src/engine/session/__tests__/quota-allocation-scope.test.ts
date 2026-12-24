@@ -70,13 +70,13 @@ describe("bug-report scenario end to end", () => {
     // Panel (explicit surface) still sees it:
     expect(warningForProvider("codex")?.message).toContain("84%");
 
-    // 2. session allocation = glm only (main provider), no codex agents.
-    setProviderAllocationsSource(() => [{ provider: "glm" }]);
+    // 2. session allocation = zai only (main provider), no codex agents.
+    setProviderAllocationsSource(() => [{ provider: "zai" }]);
     // Any later quota mutation recomputes the worst warning — codex must NOT surface.
     expect(worstProviderWarning()).toBeNull();
 
     // 3. a codex-pinned delegated agent starts running → codex is allocated.
-    setProviderAllocationsSource(() => [{ provider: "glm" }, { provider: "codex" }]);
+    setProviderAllocationsSource(() => [{ provider: "zai" }, { provider: "codex" }]);
     expect(worstProviderWarning()?.message).toContain("84%");
 
     // 4. codex reports real exhaustion → routing blocks + error warning, same SoT.
@@ -113,7 +113,7 @@ describe("workflow stage allocation", () => {
     enrollWorkflowTask(makeAllocationWorkflowTask("wf-alloc-1", "codex", "start"));
     // The subscriber composes: active provider + background tasks + workflow stages.
     setProviderAllocationsSource(() => [
-      { provider: "glm" },
+      { provider: "zai" },
       ...listActiveWorkflowAgentAllocations(),
     ]);
 
@@ -173,7 +173,7 @@ describe("model-scope allocation matching", () => {
     // A running Fable subagent joins → the family scope becomes viable NOW.
     setProviderAllocationsSource(() => [
       { provider: "anthropic", model: "claude-opus-5-5" },
-      { provider: "anthropic", model: "claude-fable-5-1" },
+      { provider: "anthropic", model: "claude-fable-5-2" },
     ]);
     expect(worstProviderWarning()?.severity).toBe("error");
 

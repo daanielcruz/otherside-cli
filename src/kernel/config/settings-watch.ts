@@ -23,6 +23,8 @@ export interface SettingsChange {
   scope: WatchedSettingScope;
   /** The settings file itself, never the temp a writer renamed over it. */
   path: string;
+  /** A direct save knows which setting changed; a filesystem event does not. */
+  key?: string;
 }
 
 /**
@@ -145,11 +147,39 @@ async function announce(change: SettingsChange): Promise<void> {
     // A ruling that could not be made is not a refusal.
   }
   if (!accepted) return;
+  notifySubscribers(change);
+}
+
+/** The session's own completed write need not wait for a filesystem event to settle. */
+export function announceUserSettingSaved(key: string): void {
+  notifySubscribers({ scope: "user", path: userSettingsPath(), key });
+}
+
+/**
+ * A setting the session saved in its folder's local file. The folder may have had no
+ * settings directory when the watch began, so no filesystem event would report it.
+ */
+export function announceLocalSettingSaved(directory: string, key: string): void {
+  notifySubscribers({ scope: "local", path: projectSettingsPath(directory, "local"), key });
+}
+
+function notifySubscribers(change: SettingsChange): void {
   for (const listener of [...subscribers]) {
     try {
       listener(change);
     } catch {
       // One subscriber throwing must not cost the others their notice.
     }
+  }
+}
+
+/**
+ * The session moved to another directory, so its project and local settings are
+ * now other files. Nothing changed on disk to rule on: subscribers are told
+ * directly, and each re-reads config from the new place.
+ */
+export function announceProjectMoved(cwd: string): void {
+  for (const scope of ["project", "local"] as const) {
+    notifySubscribers({ scope, path: projectSettingsPath(cwd, scope) });
   }
 }

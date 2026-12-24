@@ -2,14 +2,15 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash } from "node:crypto";
 
 interface CacheReplayState {
-  exhausted: boolean;
   prevKey: string;
   callIndex: number;
 }
 
 export interface CacheExecutionScope {
   path: string;
+  legacyPath: string;
   chain: CacheReplayState;
+  callIndex: number;
   operationIndex: number;
 }
 
@@ -39,7 +40,9 @@ export interface WorkflowCacheReplay {
 export function createWorkflowCacheReplay(): WorkflowCacheReplay {
   const rootCacheScope: CacheExecutionScope = {
     path: "root",
-    chain: { exhausted: false, prevKey: "", callIndex: 0 },
+    legacyPath: "root",
+    chain: { prevKey: "", callIndex: 0 },
+    callIndex: 0,
     operationIndex: 0,
   };
   const cacheScopeStorage = new AsyncLocalStorage<CacheExecutionScope>();
@@ -56,21 +59,19 @@ export function createWorkflowCacheReplay(): WorkflowCacheReplay {
     const parent = activeScope();
     const operationIndex = parent.operationIndex;
     parent.operationIndex += 1;
-    const operationPath = `${parent.path}/${kind}:${operationIndex}:${identity}`;
+    const operationPath = `${parent.legacyPath}/${kind}:${operationIndex}:${identity}`;
+    const taskPath = `${parent.path}/${kind}:${operationIndex}`;
     const parentPrevKey = parent.chain.prevKey;
     const scopes = items.map<CacheExecutionScope>((_, index) => ({
-      path: `${operationPath}/item:${index}`,
-      chain: {
-        exhausted: parent.chain.exhausted,
-        prevKey: parentPrevKey,
-        callIndex: 0,
-      },
+      path: `${taskPath}/item:${index}`,
+      legacyPath: `${operationPath}/item:${index}`,
+      chain: { prevKey: parentPrevKey, callIndex: 0 },
+      callIndex: 0,
       operationIndex: 0,
     }));
     const results = await Promise.all(
       items.map((item, index) => cacheScopeStorage.run(scopes[index]!, () => runItem(item, index))),
     );
-    parent.chain.exhausted ||= scopes.some((scope) => scope.chain.exhausted);
     parent.chain.prevKey = mergeCacheBranchKeys(
       operationPath,
       parentPrevKey,

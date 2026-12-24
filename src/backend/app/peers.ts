@@ -1,24 +1,34 @@
 import { existsSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { resolve, sep } from "node:path";
 import { setRemoteEnabled } from "@/backend/app/session/state.ts";
-import { registerEnvironment } from "@/backend/shared/api.ts";
 import {
+  type AccountTrustRevocationReason,
+  clearAllAccountKeys,
+  hasAccountKey,
+} from "@/backend/shared/account-key-store.ts";
+import { clearAllAccountRootCandidates } from "@/backend/shared/account-root-candidate-store.ts";
+import { withAccountTrustLock } from "@/backend/shared/account-trust-lock.ts";
+import {
+  clearRevokedAuth,
+  currentUserEmail,
   currentUserId,
   decodeAuthScope,
   loadAuth,
   loadFreshAuth,
   revokeAndClearAuth,
+  revokeCredential,
 } from "@/backend/shared/auth.ts";
 import { cortexFetch } from "@/backend/shared/cortex.ts";
-import {
-  adoptDeviceId,
-  type Device,
-  deviceFingerprint,
-  ensureDevice,
-  rotateDeviceKeypair,
-} from "@/backend/shared/device.ts";
+import { type Device, ensureDevice, rotateDeviceKeypair } from "@/backend/shared/device.ts";
 import type { Bytes } from "@/backend/shared/e2ee.ts";
-import { b64uDecode, b64uEncode } from "@/backend/shared/e2ee.ts";
-import { ensurePeersDir, peerPath, peersDir } from "@/backend/shared/paths.ts";
+import { b64uDecode, b64uEncode, uuidBytes } from "@/backend/shared/e2ee.ts";
+import {
+  clearPendingTrustErasure,
+  eraseEnvironmentTrust,
+  registerEnvironmentIdentity,
+} from "@/backend/shared/environment-registration.ts";
+import { ensurePeersDir, peersDir } from "@/backend/shared/paths.ts";
+import { eraseSessionKeys } from "@/backend/shared/session-crypto.ts";
 import { writeFileSecure } from "@/kernel/std/fs/secure-fs.ts";
 import { unpair } from "./pairing-api.ts";
 
@@ -27,6 +37,7 @@ const FILE_MODE = 0o600;
 export interface Peer {
   deviceId: string;
   userId: string;
+  userEmail?: string | undefined;
   label: string;
   kind: "cli" | "app";
   pub: Bytes;
@@ -37,6 +48,7 @@ export interface Peer {
 interface StoredPeer {
   deviceId: string;
   userId: string;
+  userEmail?: string | undefined;
   label: string;
   kind: "cli" | "app";
   pub_b64: string;
@@ -48,6 +60,7 @@ function toStored(peer: Peer): StoredPeer {
   const stored: StoredPeer = {
     deviceId: peer.deviceId,
     userId: peer.userId,
+    userEmail: peer.userEmail ?? currentUserEmail() ?? undefined,
     label: peer.label,
     kind: peer.kind,
     pub_b64: b64uEncode(peer.pub),
@@ -61,6 +74,7 @@ function fromStored(stored: StoredPeer): Peer {
   const peer: Peer = {
     deviceId: stored.deviceId,
     userId: stored.userId,
+    userEmail: stored.userEmail,
     label: stored.label,
     kind: stored.kind,
     pub: b64uDecode(stored.pub_b64),
@@ -70,13 +84,22 @@ function fromStored(stored: StoredPeer): Peer {
   return peer;
 }
 
+function confinedPeerPath(deviceId: string): string {
+  const directory = resolve(peersDir());
+  const path = resolve(directory, `${deviceId}.json`);
+  if (!path.startsWith(`${directory}${sep}`)) throw new Error("invalid peer path");
+  uuidBytes(deviceId);
+  return path;
+}
+
 export function savePeer(peer: Peer): void {
+  const path = confinedPeerPath(peer.deviceId);
   ensurePeersDir();
-  writeFileSecure(peerPath(peer.deviceId), JSON.stringify(toStored(peer), null, 2), FILE_MODE);
+  writeFileSecure(path, JSON.stringify(toStored(peer), null, 2), FILE_MODE);
 }
 
 export function loadPeer(deviceId: string): Peer | null {
-  const path = peerPath(deviceId);
+  const path = confinedPeerPath(deviceId);
   if (!existsSync(path)) return null;
   try {
     return fromStored(JSON.parse(readFileSync(path, "utf8")) as StoredPeer);
@@ -85,14 +108,18 @@ export function loadPeer(deviceId: string): Peer | null {
   }
 }
 
-export function listPeers(): Peer[] {
+export function listPeers(userId: string | null = currentUserId()): Peer[] {
   const dir = peersDir();
   if (!existsSync(dir)) return [];
-  const userId = currentUserId();
   const out: Peer[] = [];
   for (const entry of readdirSync(dir)) {
     if (!entry.endsWith(".json")) continue;
-    const peer = loadPeer(entry.slice(0, -".json".length));
+    let peer: Peer | null;
+    try {
+      peer = loadPeer(entry.slice(0, -".json".length));
+    } catch {
+      continue;
+    }
     if (!peer) continue;
     if (userId && peer.userId !== userId) continue;
     out.push(peer);
@@ -101,7 +128,7 @@ export function listPeers(): Peer[] {
 }
 
 export function removeLocalPeerFile(deviceId: string): void {
-  const path = peerPath(deviceId);
+  const path = confinedPeerPath(deviceId);
   if (!existsSync(path)) return;
   try {
     rmSync(path);
@@ -109,6 +136,7 @@ export function removeLocalPeerFile(deviceId: string): void {
 }
 
 export async function removePeer(deviceId: string): Promise<void> {
+  confinedPeerPath(deviceId);
   const storedAuth = loadAuth();
   const hasDeviceCredential = !!storedAuth && decodeAuthScope(storedAuth.accessToken) === "device";
   const auth = await loadFreshAuth();
@@ -121,31 +149,52 @@ export async function removePeer(deviceId: string): Promise<void> {
     // Local unpair remains available while the backend is unreachable.
   }
   removeLocalPeerFile(deviceId);
-  if (listPeers().length > 0) return;
+  // A CLI that holds the account key still belongs to the account after its last
+  // pinned device goes: its keypair is certified and its credential stays.
+  if (listPeers().length > 0 || hasAccountKey()) return;
   rotateDeviceKeypair();
   if (hasDeviceCredential) await revokeAndClearAuth();
 }
 
 // Losing every pairing disables remote and rotates the E2EE keypair. The device
-// id stays stable because it names this machine's durable backend environment row.
+// id stays stable because it names this install's durable backend environment row.
 export function retireRemotePairings(): void {
   rotateDeviceKeypair();
   setRemoteEnabled(false);
 }
 
 // Sign-out orders matter: backend unpair needs the live token, so pairings are
-// released first, then device credentials self-revoke before local removal. The
-// stable device id keeps naming this machine while its E2EE keypair rotates.
+// released first. Every account's keys, any pending trust erasure they already
+// cover and the credential then leave the disk together under the account-trust
+// lock, so no other process stores key material for the account in between; the
+// captured credential is revoked on the broker last.
+// The stable device id keeps naming this install while its E2EE keypair rotates.
+// A CLI linked to the account leaves it too: unpairing its own environment
+// drops it from the account's device list along with its certificate.
 export async function signOutRemote(): Promise<void> {
   const device = ensureDevice();
-  for (const peer of listPeers()) {
+  const peers = listPeers(null);
+  for (const peer of peers) {
     try {
       await unpair({ cli_device_id: device.id, app_device_id: peer.deviceId });
     } catch {}
     removeLocalPeerFile(peer.deviceId);
   }
+  if (peers.length === 0 && hasAccountKey()) {
+    try {
+      await unpair({ cli_device_id: device.id });
+    } catch {}
+  }
   retireRemotePairings();
-  await revokeAndClearAuth();
+  const auth = loadAuth();
+  withAccountTrustLock(() => {
+    clearAllAccountKeys();
+    clearAllAccountRootCandidates();
+    eraseSessionKeys();
+    clearRevokedAuth();
+    clearPendingTrustErasure();
+  });
+  if (auth) await revokeCredential(auth);
 }
 
 export function touchPeer(deviceId: string): void {
@@ -154,22 +203,21 @@ export function touchPeer(deviceId: string): void {
   savePeer({ ...peer, lastSeenAt: new Date().toISOString() });
 }
 
+/** Erases local capabilities bound to an environment id that can never become live again. */
+export function eraseCurrentAccountTrust(reason: AccountTrustRevocationReason): void {
+  const erased = eraseEnvironmentTrust(reason);
+  setRemoteEnabled(false);
+  if (!erased) throw new Error("account trust erasure is incomplete; restart to retry");
+}
+
 /**
- * Register this machine's environment under its durable id and adopt the
- * backend's canonical id when they diverge (identity lost locally). Returns
- * the device whose id matches the backend row.
+ * Register this install's environment under its durable id and adopt the
+ * backend's canonical id when they diverge (identity lost locally). A full
+ * sign-in sees a terminal tombstone as 409; erase its capabilities and retry
+ * once without an id so that identifier knowledge never becomes authority.
  */
-export async function registerDeviceEnvironment(device: Device): Promise<Device> {
-  const result = await registerEnvironment({
-    id: device.id,
-    device_label: device.name,
-    fingerprint_hash: deviceFingerprint(),
-    kind: "cli",
-  });
-  if (result.environment_id && result.environment_id !== device.id) {
-    return adoptDeviceId(result.environment_id) ?? device;
-  }
-  return device;
+export async function registerDeviceEnvironment(): Promise<Device> {
+  return registerEnvironmentIdentity(() => eraseCurrentAccountTrust("unpaired"));
 }
 
 export async function syncPeersWithBackend(): Promise<void> {
@@ -178,7 +226,7 @@ export async function syncPeersWithBackend(): Promise<void> {
 
   let device = ensureDevice();
   try {
-    device = await registerDeviceEnvironment(device);
+    device = await registerDeviceEnvironment();
   } catch {}
 
   const remotePeerIds = await fetchActivePeerIds(auth.accessToken, device.id);

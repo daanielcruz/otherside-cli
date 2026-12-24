@@ -355,6 +355,7 @@ describe("retention hardening", () => {
       join(regDir, `${activeSessionId}.json`),
       JSON.stringify({
         pid: process.pid,
+        processStartedAt: Date.now() - process.uptime() * 1000,
         sessionId: activeSessionId,
         cwd: base,
         status: "idle",
@@ -392,6 +393,7 @@ describe("retention hardening", () => {
       join(regDir, `${activeSessionId}.json`),
       JSON.stringify({
         pid: process.pid,
+        processStartedAt: Date.now() - process.uptime() * 1000,
         sessionId: activeSessionId,
         cwd: base,
         status: "idle",
@@ -429,7 +431,7 @@ describe("retention hardening", () => {
     await runRetentionCleanup(NOW);
 
     expect(existsMock(inactiveSessionDir)).toBe(false);
-    expect(existsMock(inactiveJsonl)).toBe(false);
+    expect(existsMock(inactiveJsonl)).toBe(true);
 
     expect(existsMock(activeSessionDir)).toBe(true);
     expect(existsMock(activeFile)).toBe(true);
@@ -444,6 +446,7 @@ describe("retention hardening", () => {
       join(regDir, `${liveSessionId}.json`),
       JSON.stringify({
         pid: process.pid,
+        processStartedAt: Date.now() - process.uptime() * 1000,
         sessionId: liveSessionId,
         cwd: base,
         status: "idle",
@@ -492,6 +495,7 @@ describe("retention hardening", () => {
       join(regDir, `${activeSessionId}.json`),
       JSON.stringify({
         pid: process.pid,
+        processStartedAt: Date.now() - process.uptime() * 1000,
         sessionId: activeSessionId,
         cwd: base,
         status: "idle",

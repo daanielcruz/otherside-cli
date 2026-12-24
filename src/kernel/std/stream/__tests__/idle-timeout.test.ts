@@ -2,7 +2,7 @@ import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import {
   type ByteSilenceEvent,
   byteSilenceLimitMs,
-  firstByteWindowMs,
+  firstResponseWindowMs,
   guardByteIterableSilence,
   guardReadableByteSilence,
   KEEPALIVE_BYTE_SILENCE_LIMIT_MS,
@@ -406,10 +406,10 @@ describe("guardByteIterableSilence", () => {
   });
 });
 
-describe("firstByteWindowMs", () => {
+describe("firstResponseWindowMs", () => {
   test("adds one second per 32 KiB uploaded, capped below ten minutes", () => {
-    expect(firstByteWindowMs(90_000, 0)).toBe(90_000);
-    expect(firstByteWindowMs(90_000, 32_768 * 30)).toBe(120_000);
-    expect(firstByteWindowMs(90_000, 40 * 1024 * 1024)).toBe(599_000);
+    expect(firstResponseWindowMs(90_000, 0)).toBe(90_000);
+    expect(firstResponseWindowMs(90_000, 32_768 * 30)).toBe(120_000);
+    expect(firstResponseWindowMs(90_000, 40 * 1024 * 1024)).toBe(599_000);
   });
 });

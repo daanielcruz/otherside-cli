@@ -5,6 +5,7 @@ import {
 } from "@/engine/agents/agent-context.ts";
 import { registerRunningFork } from "@/engine/background/subagents/lifecycle.ts";
 import { acquireWorktreeLease, createWorktree } from "@/engine/background/subagents/worktree.ts";
+import { retireWorktree } from "@/engine/background/subagents/worktree-retirement.ts";
 import {
   cancelTaskTree,
   get as getBackgroundTask,
@@ -12,9 +13,9 @@ import {
   markOwnerNotificationsPromoted,
   taskRunRef,
 } from "@/engine/background/tasks/background.ts";
-import { clearScope as clearTaskScope } from "@/engine/background/tasks/index.ts";
 import { emitQueue } from "@/engine/queue/emit.ts";
 import { restoreResumedToolOutputArchive } from "@/engine/tool-output-archive/index.ts";
+import { copyReadState, readScopeKey } from "@/engine/tools/builtins/read/state.ts";
 import type { McpServerConfig, McpServerSpec } from "@/kernel/mcp/index.ts";
 import { loadNamespacedMcpRuntime } from "@/kernel/mcp/runtime/manager.ts";
 import type { RequestContext } from "@/kernel/std/types/request.ts";
@@ -22,8 +23,9 @@ import { getActiveRewindTurn } from "@/kernel/storage/file-history.ts";
 import { buildWorktreeNotice } from "./builder.ts";
 import { toMcpDeclaration } from "./declarations.ts";
 import { serializeDurableForkSpec, writeDurableForkSpec } from "./durable-spec.ts";
-import { taskHooksFromParsed } from "./hooks.ts";
 import { runForkLoopInContext } from "./loop-runner.ts";
+import { inheritedParentTurn } from "./parent-turn.ts";
+import { formatAgentResultContent } from "./report.ts";
 import { agentSpawnDepth, subagentNestingLimitMessage } from "./spawn-depth.ts";
 import { drainAgentSteers } from "./steering.ts";
 import type { ForkSpec, SubagentResult } from "./types.ts";
@@ -48,7 +50,14 @@ async function runForkLoop(spec: ForkSpec): Promise<SubagentResult> {
   if (spawnerDepth >= MAX_AGENT_SPAWN_DEPTH) {
     throw new Error(subagentNestingLimitMessage(spawnerDepth));
   }
-  const { backgroundController: _parentBgController, ...parentCtxRest } = parentCtx;
+  const {
+    backgroundController: _parentBgController,
+    parentAgentOwnerId: resumedParentOwnerId,
+    ...parentCtxRest
+  } = parentCtx;
+  const parentAgentOwnerId = spec.preserveDurableSpec
+    ? resumedParentOwnerId
+    : parentCtx.agentOwnerId;
   const forkId = spec.forkId ?? newForkId();
   // Every fork accepts steering by default; a caller-provided drainer wins.
   if (spec.pendingUserInputDrainer === undefined) {
@@ -57,6 +66,8 @@ async function runForkLoop(spec: ForkSpec): Promise<SubagentResult> {
       pendingUserInputDrainer: () => drainAgentSteers(forkId),
     };
   }
+  const parentTurn = inheritedParentTurn(spec, parentCtx);
+  if (parentTurn !== undefined) spec = { ...spec, parentTurn };
   const namespace = `fork:${forkId}`;
   const inlineServers = inlineMcpServersFromSpecs(spec.inlineMcpServers);
   const inlineMcp =
@@ -107,22 +118,25 @@ async function runForkLoop(spec: ForkSpec): Promise<SubagentResult> {
     ...(frozenRewindTurn !== undefined ? { rewindTurnId: frozenRewindTurn } : {}),
     subagentLabel: parentCtx.subagentLabel ?? "collab_spawn",
     agentOwnerId: forkId,
-    // A spawner that is itself a subagent stamps the child with its own owner id,
-    // so a nested request carries both its agent id and its parent's. A top-level
-    // spawn (main session, no owner id) leaves this unset and emits no parent id.
-    ...(parentCtx.agentOwnerId !== undefined ? { parentAgentOwnerId: parentCtx.agentOwnerId } : {}),
+    // Resume receives the agent's own context, not its spawner's: keep the
+    // recorded parent rather than turning the agent into its own parent.
+    ...(parentAgentOwnerId !== undefined ? { parentAgentOwnerId } : {}),
     isForkChild: parentCtx.isForkChild === true || spec.inheritParentTurn === true,
     parentThreadId: parentCtx.parentThreadId ?? parentCtx.sessionId,
     forkAllowSet: spec.allowSet,
     forkDeferredAllow: spec.deferredAllow,
     ...(scopedToolHandlers ? { scopedToolHandlers } : {}),
-    taskHooks: taskHooksFromParsed(spec.agentHooks),
     toolOutputArchive:
       resumedArchive ??
       (parentCtx.toolOutputArchive
         ? copyToolOutputArchive(parentCtx.toolOutputArchive)
         : createToolOutputArchive()),
   };
+  // A fork carries on the parent's conversation, so it starts knowing the files the
+  // parent has read. A fresh agent, or a resumed run, starts with no recorded reads.
+  if (spec.inheritParentTurn === true && spec.preserveDurableSpec !== true) {
+    copyReadState(readScopeKey(parentCtx), forkId);
+  }
   const parentAgentId = parentAls?.agentId;
   const agentContext = {
     agentId: forkId,
@@ -147,6 +161,18 @@ async function runForkLoop(spec: ForkSpec): Promise<SubagentResult> {
     throw new Error("worktree isolation: failed to create or reuse the requested worktree");
   }
   const ownsWorktree = externalWorktree === null && worktree !== null;
+  const runDetails: Partial<SubagentResult> = {
+    ...(setupWarnings.length > 0 ? { setupWarnings } : {}),
+    ...(worktree
+      ? {
+          worktreePath: worktree.path,
+          worktreeBranch: worktree.branch,
+          ...(worktree.warning ? { worktreeWarning: worktree.warning } : {}),
+        }
+      : {}),
+  };
+  const presentAnswer = (output: string): string =>
+    formatAgentResultContent({ output, isError: false, ...runDetails });
   // A self-managed worktree holds a run-lifetime lease so the periodic orphan
   // prune never reclaims it underneath a live agent. An externally-owned
   // worktree (workflow retries) is leased by its owner, not here.
@@ -201,7 +227,7 @@ async function runForkLoop(spec: ForkSpec): Promise<SubagentResult> {
   try {
     releaseAddress = registerRunningFork(forkId, spec.name, activeSpec, ctx);
     result = await withSpawnedAgentScope(agentContext, () =>
-      runForkLoopInContext(activeSpec, forkId, ctx),
+      runForkLoopInContext(activeSpec, forkId, ctx, presentAnswer),
     );
     return result;
   } finally {
@@ -216,9 +242,7 @@ async function runForkLoop(spec: ForkSpec): Promise<SubagentResult> {
     }
     releaseAddress();
     releaseNotificationOwner();
-    if (result && setupWarnings.length > 0) {
-      result.setupWarnings = setupWarnings;
-    }
+    if (result) Object.assign(result, runDetails);
     if (inlineMcp) {
       // Teardown of the fork's private client lands after the result is settled
       // and cannot change it, so a failure here is swallowed.
@@ -227,28 +251,13 @@ async function runForkLoop(spec: ForkSpec): Promise<SubagentResult> {
       } catch {}
     }
     if (ownsWorktree && worktree) {
-      // Release the lease before cleanup so the fail-closed guard doesn't block
-      // our own removal, then clean up (preserved if the agent left changes).
-      if (worktreeLease) await worktreeLease.release();
-      const { deleted } = await worktree.cleanup();
-      if (result) {
-        result.worktreePath = worktree.path;
-        result.worktreeBranch = worktree.branch;
-        result.worktreeDeleted = deleted;
-        if (worktree.warning) {
-          result.worktreeWarning = worktree.warning;
-        }
-      }
-    } else if (externalWorktree && result) {
-      // The owner cleans up after the durable result; only surface identity here.
-      result.worktreePath = externalWorktree.path;
-      result.worktreeBranch = externalWorktree.branch;
-      if (externalWorktree.warning) {
-        result.worktreeWarning = externalWorktree.warning;
-      }
+      const deleted = await retireWorktree({
+        worktree,
+        lease: worktreeLease,
+        isTakenOver: () => getBackgroundTask(forkId)?.status === "running",
+      });
+      if (result && deleted !== undefined) result.worktreeDeleted = deleted;
     }
-    // The agent's private task list dies with the agent.
-    clearTaskScope(forkId);
     // Steers left undrained (queued after the loop's last boundary) are NOT
     // cleared: their echo is already persisted in the sidechain transcript, so
     // the next resume rebuilds them into the conversation — resume clears the

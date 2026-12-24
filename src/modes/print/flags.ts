@@ -2,6 +2,7 @@ import { resolve } from "node:path";
 import type { Provider } from "@/engine/contract/types.ts";
 import * as providers from "@/engine/providers/registry.ts";
 import type { Agent } from "@/engine/queue/index.ts";
+import { moveSessionOpening } from "@/engine/translator/opening.ts";
 import type { ComposedHarness } from "@/harness/composer/injections.ts";
 import { directoryPathPattern } from "@/kernel/permissions/path-rules.ts";
 import { serializeRuleValue } from "@/kernel/permissions/types.ts";
@@ -111,14 +112,17 @@ export function installSystemPromptProvider(agent: Agent): () => void {
   const base = providers.get(providerId);
   const wrapped: Provider = {
     ...base,
-    composeMessages: (harness, history) =>
-      base.composeMessages(applySystemPromptFlags(harness), history),
+    composeMessages: (harness, history, ctx) =>
+      base.composeMessages(applySystemPromptFlags(harness), history, ctx),
   };
   providers.register(wrapped);
   return () => providers.register(base);
 }
 
-export function applyPrintSessionFlags(agent: Agent, runtime: PrintRuntime): string {
+export function applyPrintSessionFlags(
+  agent: Agent,
+  runtime: Pick<PrintRuntime, "sessionId" | "cwd">,
+): string {
   const requestedSessionId = process.env.OTHERSIDE_CLI_SESSION_ID?.trim();
   const shouldFork =
     !requestedSessionId &&
@@ -127,7 +131,10 @@ export function applyPrintSessionFlags(agent: Agent, runtime: PrintRuntime): str
   const effectiveSessionId = requestedSessionId || (shouldFork ? uuidv4() : runtime.sessionId);
   if (effectiveSessionId !== runtime.sessionId) {
     const session = (agent as Agent & { deps?: { session?: { id: string } } }).deps?.session;
-    if (session) session.id = effectiveSessionId;
+    if (session) {
+      moveSessionOpening(session.id, effectiveSessionId);
+      session.id = effectiveSessionId;
+    }
   }
 
   const sessionAllowed = (agent as Agent & { sessionAllowedToolPatterns?: Set<string> })

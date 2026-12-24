@@ -1,6 +1,8 @@
 import { realpath, stat } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { basename } from "node:path";
+import { invalidateGitStatus } from "@/engine/queue/runtime/git-status.ts";
+import { clearSessionOpening } from "@/engine/translator/opening.ts";
 import { resolveConfig } from "@/kernel/config/resolver.ts";
 import { fireWorktreeRemoveHooks } from "@/kernel/hooks/handler.ts";
 import { canonicalizeCwd } from "@/kernel/std/fs/paths.ts";
@@ -275,6 +277,8 @@ async function finalizeMainSessionEnter(
   state: SessionWorktreeState,
 ): Promise<void> {
   if (subagentControllerKey(ctx) !== null) return;
+  clearSessionOpening(ctx.sessionId);
+  invalidateGitStatus();
   if (!state.hookBased && state.nestedRepoRoot === undefined) {
     await relocateHostTranscript(ctx.sessionId, state.activePath);
   }
@@ -288,6 +292,8 @@ async function finalizeMainSessionExit(
   strategy: "tool" | "parent-chain",
 ): Promise<void> {
   if (subagentControllerKey(ctx) !== null) return;
+  clearSessionOpening(ctx.sessionId);
+  invalidateGitStatus();
   await clearProjectWorktreeSlot(ctx.sessionId);
   const restoredToOriginal = samePath(
     canonicalizeCwd(restoredCwd),

@@ -7,14 +7,14 @@ import {
   type EmitClass,
   type EmitItem,
   type EmitItemInput,
+  matchesSession,
   PRIORITY_ORDER,
   type PriorityStateSnapshot,
 } from "@/engine/queue/priority.ts";
 import { projectDrain } from "@/engine/queue/projection.ts";
-import { resolveConfig } from "@/kernel/config/resolver.ts";
 import type { NotificationCtx } from "@/kernel/hooks/events.ts";
-import { fireConfiguredHooks } from "@/kernel/hooks/handler.ts";
 import { makeStore } from "@/kernel/std/state/make-store.ts";
+import { sendNotification } from "@/terminal-runtime";
 
 interface AwaiterEntry {
   filter: { class: EmitClass; ownerId?: string };
@@ -63,23 +63,38 @@ export interface OwnerLifecycleCallbacks {
 }
 const drainListeners = new Set<(result: DrainResult, boundary: EmitBoundary) => void>();
 
-type NotificationHookRunner = (ctx: NotificationCtx) => void;
+type NotificationRunner = (ctx: NotificationCtx) => void;
 
-function defaultNotificationHookRunner(ctx: NotificationCtx): void {
-  queueMicrotask(() => {
-    try {
-      void fireConfiguredHooks(resolveConfig(process.cwd()), "Notification", {
-        kind: "Notification",
-        ctx,
-      }).catch(() => {});
-    } catch {}
-  });
+function inBackground(run: (ctx: NotificationCtx) => Promise<void>): NotificationRunner {
+  return (ctx) => {
+    queueMicrotask(() => {
+      try {
+        void run(ctx).catch(() => {});
+      } catch {}
+    });
+  };
 }
 
-let notificationHookRunner: NotificationHookRunner = defaultNotificationHookRunner;
+const defaultNotificationRunner = inBackground((ctx) => sendNotification(ctx));
+let notificationRunner: NotificationRunner = defaultNotificationRunner;
 
 let idCounter = 0;
 let turnActive = false;
+const notificationStores = new Map<string, (item: EmitItem) => void>();
+
+function persistNotification(item: EmitItem): void {
+  if (item.target === "inventory" || item.target === "none") return;
+  if (item.payload.kind !== "agent_message" && item.payload.kind !== "task_notification_xml")
+    return;
+  // Only unaddressed notifications may use the most recently bound store.
+  const persist =
+    item.sessionId === undefined
+      ? Array.from(notificationStores.values()).at(-1)
+      : notificationStores.get(item.sessionId);
+  if (!persist) return;
+  item.notificationId ??= crypto.randomUUID();
+  persist(item);
+}
 
 /** Identity plus arrival order, so two items of the same millisecond still order. */
 function nextArrival(): { id: string; seq: number } {
@@ -87,39 +102,22 @@ function nextArrival(): { id: string; seq: number } {
   return { id: `eq_${Date.now().toString(36)}_${idCounter.toString(36)}`, seq: idCounter };
 }
 
-function syncStateSnapshot(): void {
-  const sizes = emptySizes();
-  let pendingAuto = false;
-  for (const klass of PRIORITY_ORDER) {
-    sizes[klass] = subQueues[klass].length;
-    if (!pendingAuto) {
-      for (const item of subQueues[klass]) {
-        if (item.autoTurn !== false && item.target !== "inventory" && item.target !== "none") {
-          pendingAuto = true;
-          break;
-        }
-      }
-    }
-  }
-  stateStore.setState(() => ({
-    sizes,
-    hasPendingAutoTurn: pendingAuto,
-    turnActive,
-  }));
+function hasPendingAutoTurn(sessionId?: string): boolean {
+  return PRIORITY_ORDER.some((klass) =>
+    subQueues[klass].some(
+      (item) =>
+        item.autoTurn !== false &&
+        item.target !== "inventory" &&
+        item.target !== "none" &&
+        matchesSession(item, sessionId),
+    ),
+  );
 }
 
-function spliceReplaceByReplayKey(item: EmitItem): boolean {
-  if (item.replayKey === undefined) return false;
-  const queue = subQueues[item.class];
-  for (let i = 0; i < queue.length; i += 1) {
-    const existing = queue[i];
-    if (existing === undefined) continue;
-    if (existing.replayKey === item.replayKey) {
-      queue.splice(i, 1, item);
-      return true;
-    }
-  }
-  return false;
+function syncStateSnapshot(): void {
+  const sizes = emptySizes();
+  for (const klass of PRIORITY_ORDER) sizes[klass] = subQueues[klass].length;
+  stateStore.setState(() => ({ sizes, hasPendingAutoTurn: hasPendingAutoTurn(), turnActive }));
 }
 
 function enqueue(item: EmitItem): void {
@@ -130,12 +128,19 @@ function enqueue(item: EmitItem): void {
   ) {
     return;
   }
+  const queue = subQueues[item.class];
+  const index =
+    item.replayKey === undefined
+      ? -1
+      : queue.findIndex(
+          (queued) => queued.sessionId === item.sessionId && queued.replayKey === item.replayKey,
+        );
+  const replaced = queue[index];
+  if (replaced?.notificationId !== undefined) item.notificationId = replaced.notificationId;
+  persistNotification(item);
   if (item.replayKey !== undefined) consumedReplayKeys.delete(item.replayKey);
-  if (spliceReplaceByReplayKey(item)) {
-    syncStateSnapshot();
-    return;
-  }
-  subQueues[item.class].push(item);
+  if (index < 0) queue.push(item);
+  else queue[index] = item;
   syncStateSnapshot();
 }
 
@@ -156,7 +161,7 @@ interface DrainPlan {
   consumedIds: Set<string>;
 }
 
-function planDrain(boundary: EmitBoundary): DrainPlan {
+function planDrain(boundary: EmitBoundary, sessionId?: string): DrainPlan {
   const policy = BOUNDARY_POLICY[boundary];
   const eligibleByClass = new Map<EmitClass, EmitItem["target"]>();
   for (const entry of policy.entries) {
@@ -172,11 +177,21 @@ function planDrain(boundary: EmitBoundary): DrainPlan {
       const policyTarget = eligibleByClass.get(klass);
       if (policyTarget === undefined) continue;
       for (const item of subQueues[klass]) {
+        if (!matchesSession(item, sessionId)) continue;
         if (!targetCompatibleWithPolicyEntry(item.target, policyTarget)) continue;
         arrived.push(item);
       }
     }
-    arrived.sort((a, b) => a.seq - b.seq);
+    arrived.sort((a, b) => {
+      if (
+        a.batchOrder !== undefined &&
+        b.batchOrder !== undefined &&
+        a.batchOrder.batchId === b.batchOrder.batchId
+      ) {
+        return a.batchOrder.index - b.batchOrder.index;
+      }
+      return a.seq - b.seq;
+    });
     for (const item of arrived) {
       picked.push(item);
       consumedIds.add(item.id);
@@ -216,27 +231,10 @@ function commitDrain(consumedIds: Set<string>, sync = true): void {
   if (sync) syncStateSnapshot();
 }
 
-function notificationCtxForItem(item: EmitItem): NotificationCtx | null {
-  if (item.payload.kind !== "task_notification_xml") return null;
-  return {
-    hook_event_name: "Notification",
-    message: item.payload.summary ?? item.payload.text,
-    notification_type: "agent_completed",
-  };
-}
-
 export function fireNotificationHook(ctx: NotificationCtx): void {
   try {
-    notificationHookRunner(ctx);
+    notificationRunner(ctx);
   } catch {}
-}
-
-function fireNotificationHooksForDrain(items: readonly EmitItem[]): void {
-  for (const item of items) {
-    const ctx = notificationCtxForItem(item);
-    if (ctx === null) continue;
-    fireNotificationHook(ctx);
-  }
 }
 
 function tryDeliverToAwaitersForDrain(items: readonly EmitItem[]): Set<string> {
@@ -265,6 +263,7 @@ function releaseOwnerInventory(ownerId: string): void {
     for (const item of subQueues[klass]) {
       if (item.ownerId !== ownerId || item.target !== "inventory") continue;
       item.target = "both";
+      persistNotification(item);
       if (item.replayKey !== undefined) promotedReplayKeys.push(item.replayKey);
       changed = true;
     }
@@ -285,13 +284,25 @@ function hasOwnerInventory(ownerId: string): boolean {
 export interface EmitForCompletionInput {
   class: "urgent_output" | "deferred_output";
   ownerId: string | undefined;
+  sessionId?: string | undefined;
   isSubagentOwned: boolean;
   payload: EmitItemInput["payload"];
   autoTurn?: boolean;
   replayKey?: string;
+  batchOrder?: { readonly batchId: number; readonly index: number };
 }
 
 export const emitQueue = {
+  registerNotificationPersistence(
+    sessionId: string,
+    persist: (item: EmitItem) => void,
+  ): () => void {
+    notificationStores.set(sessionId, persist);
+    return () => {
+      if (notificationStores.get(sessionId) === persist) notificationStores.delete(sessionId);
+    };
+  },
+
   registerOwner(ownerId: string, callbacks?: OwnerLifecycleCallbacks): () => void {
     const token = {};
     let tokens = activeOwners.get(ownerId);
@@ -340,7 +351,9 @@ export const emitQueue = {
       payload: input.payload,
       ...(input.autoTurn !== undefined ? { autoTurn: input.autoTurn } : {}),
       ...(input.ownerId !== undefined ? { ownerId: input.ownerId } : {}),
+      ...(input.sessionId !== undefined ? { sessionId: input.sessionId } : {}),
       ...(input.replayKey !== undefined ? { replayKey: input.replayKey } : {}),
+      ...(input.batchOrder !== undefined ? { batchOrder: input.batchOrder } : {}),
     });
   },
 
@@ -357,6 +370,7 @@ export const emitQueue = {
         if (ownerId === undefined) delete item.ownerId;
         else item.ownerId = ownerId;
         item.target = target;
+        persistNotification(item);
         changed += 1;
       }
     }
@@ -416,17 +430,17 @@ export const emitQueue = {
     });
   },
 
-  drainForBoundary(boundary: EmitBoundary): DrainResult {
-    const plan = planDrain(boundary);
+  drainForBoundary(boundary: EmitBoundary, sessionId?: string): DrainResult {
+    const plan = planDrain(boundary, sessionId);
     if (plan.picked.length === 0) {
       return {
         llmBlocks: [],
         transcriptEntries: [],
         consumedIds: [],
-        notificationTexts: [],
+        notifications: [],
       };
     }
-    const projected = projectDrain(plan.picked, boundary);
+    const projected = projectDrain(plan.picked);
     const awaiterDelivered = tryDeliverToAwaitersForDrain(plan.picked);
     commitDrain(plan.consumedIds);
     const stopHookActive = plan.picked.some((item) => item.stopHookActive === true);
@@ -434,13 +448,12 @@ export const emitQueue = {
       llmBlocks: projected.llmBlocks,
       transcriptEntries: projected.transcriptEntries,
       consumedIds: Array.from(plan.consumedIds).filter((id) => !awaiterDelivered.has(id)),
-      notificationTexts: projected.notificationTexts,
+      notifications: projected.notifications,
       ...(stopHookActive ? { stopHookActive: true } : {}),
       ...(projected.scheduledFires !== undefined
         ? { scheduledFires: projected.scheduledFires }
         : {}),
     };
-    fireNotificationHooksForDrain(plan.picked);
     for (const listener of drainListeners) {
       try {
         listener(result, boundary);
@@ -490,7 +503,7 @@ export const emitQueue = {
     return { cancelledIds, classCounts };
   },
 
-  setTurnActive(active: boolean): DrainResult | null {
+  setTurnActive(active: boolean, sessionId?: string): DrainResult | null {
     if (turnActive === active) {
       if (active) consumedStickyKeys.clear();
       return null;
@@ -498,13 +511,11 @@ export const emitQueue = {
     turnActive = active;
     if (active) consumedStickyKeys.clear();
     syncStateSnapshot();
-    if (active) return emitQueue.drainForBoundary("turn_start");
+    if (active) return emitQueue.drainForBoundary("turn_start", sessionId);
     return null;
   },
 
-  hasPendingAutoTurn(): boolean {
-    return stateStore.getState().hasPendingAutoTurn;
-  },
+  hasPendingAutoTurn,
 
   isTurnActive(): boolean {
     return turnActive;
@@ -529,8 +540,8 @@ export const emitQueue = {
     return stateStore.getState();
   },
 
-  _setNotificationHookRunnerForTests(runner: NotificationHookRunner | null): void {
-    notificationHookRunner = runner ?? defaultNotificationHookRunner;
+  _setNotificationRunnerForTests(runner: NotificationRunner | null): void {
+    notificationRunner = runner ?? defaultNotificationRunner;
   },
 
   _resetForTests(): void {
@@ -541,9 +552,10 @@ export const emitQueue = {
     ownerLifecycleCallbacks.clear();
     awaiters.length = 0;
     drainListeners.clear();
+    notificationStores.clear();
     turnActive = false;
     idCounter = 0;
-    notificationHookRunner = defaultNotificationHookRunner;
+    notificationRunner = defaultNotificationRunner;
     syncStateSnapshot();
   },
 };

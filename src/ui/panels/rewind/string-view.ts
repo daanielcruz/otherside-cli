@@ -1,5 +1,4 @@
 import type { RewindToTranscriptIdFn } from "@/engine/session/rewind.ts";
-import { computeRowBudgetWindow, terminalRowBudget } from "@/kernel/std/list-window.ts";
 import { fileRestoreDiffStatsForTurn } from "@/kernel/storage/file-history.ts";
 import { getTranscriptEntries, transcriptStore } from "@/store/transcript/index.ts";
 import type { KeyEventData } from "@/terminal-runtime/input/key-decoder.js";
@@ -13,7 +12,10 @@ import {
   FALLBACK_TERMINAL_ROWS,
   type FooterPanelSpec,
   footerPanelBodyBudget,
+  listOverflowLine,
+  panelContentWidth,
   renderFooterPanel,
+  windowedListBody,
 } from "@/ui/chrome/string-view-panel.ts";
 import type { StringViewPanel } from "@/ui/panels/string-view-types.ts";
 import { Color, Glyph } from "@/ui/theme/theme.ts";
@@ -275,35 +277,22 @@ class RewindPanel implements StringViewPanel {
       body.push(renderTextWithStyles(this.rewindError, { color: Color.error }), "");
     }
     const hintRows = mutedHintLines(LIST_HINTS, width);
-    const optionLines = options.map((option, index) =>
-      renderRewindOptionLines(option, index === this.cursor, width),
+    const bodyBudget = footerPanelBodyBudget(spec, terminalRows, width);
+    const tailRows = bodyBudget - body.length - 1 - hintRows.length >= 1 ? ["", ...hintRows] : [];
+    const listBudget = Math.min(
+      OPTION_LIST_CAP,
+      Math.max(1, bodyBudget - body.length - tailRows.length),
     );
-    // Rows the window may spend: the body budget of this frame, minus the body
-    // rows already claimed above and by the hints, compact-capped.
-    const chromeAndShellRows = terminalRows - footerPanelBodyBudget(spec, terminalRows, width);
-    const window = computeRowBudgetWindow({
+    const windowed = windowedListBody({
+      items: options,
       cursor: this.cursor,
-      itemRows: optionLines.map((lines) => lines.length),
-      budgetRows: terminalRowBudget({
-        terminalRows,
-        reservedRows: chromeAndShellRows + body.length + 1 + hintRows.length,
-        floorRows: OPTION_LIST_FLOOR,
-        capRows: OPTION_LIST_CAP,
-      }),
+      budgetRows: listBudget,
       previousStart: this.listStart,
+      renderItem: (option, _index, selected) => renderRewindOptionLines(option, selected, width),
     });
-    this.listStart = window.from;
-    this.visibleOptionCount = Math.max(1, window.to - window.from);
-    if (window.markerAbove !== undefined) {
-      body.push(renderTextWithStyles(window.markerAbove, { color: Color.muted }));
-    }
-    for (let index = window.from; index < window.to; index += 1) {
-      body.push(...optionLines[index]!);
-    }
-    if (window.markerBelow !== undefined) {
-      body.push(renderTextWithStyles(window.markerBelow, { color: Color.muted }));
-    }
-    body.push("", ...hintRows);
+    this.listStart = windowed.from;
+    this.visibleOptionCount = Math.max(1, windowed.to - windowed.from);
+    body.push(...windowed.lines, ...tailRows);
 
     spec.body = body;
     return renderFooterPanel(spec, width);
@@ -374,31 +363,59 @@ class RewindPanel implements StringViewPanel {
       body.push(renderTextWithStyles("The code will be unchanged.", { color: Color.muted }));
     }
 
-    body.push("");
-    restoreOptions.forEach((option, index) => {
+    const choiceLines = restoreOptions.map((option, index) => {
       const isSelected = index === this.restoreIdx;
       const marker = renderTextWithStyles(isSelected ? Glyph.chevron : "  ", {
         color: isSelected ? Color.panelAccent : Color.muted,
       });
       const label = `${index + 1}. ${option.label}`;
-      body.push(
+      return (
         marker +
-          renderTextWithStyles(label, {
-            color: isSelected ? Color.panelAccent : Color.text,
-          }),
+        renderTextWithStyles(label, {
+          color: isSelected ? Color.panelAccent : Color.text,
+        })
       );
     });
 
-    if (turn.filesChanged > 0) {
-      body.push("");
-      body.push(
-        renderTextWithStyles("⚠ Rewinding does not affect files edited manually or via bash.", {
-          color: Color.muted,
-        }),
-      );
-    }
+    const warningLines =
+      turn.filesChanged > 0
+        ? [
+            "",
+            renderTextWithStyles("⚠ Rewinding does not affect files edited manually or via bash.", {
+              color: Color.muted,
+            }),
+          ]
+        : [];
 
-    return renderFooterPanel({ title: "Rewind", maxRows: this.terminalRows(), body }, width);
+    const maxRows = this.terminalRows();
+    const spec: FooterPanelSpec = { title: "Rewind", maxRows, body: [] };
+    const full = [...body, "", ...choiceLines, ...warningLines];
+    const budget = footerPanelBodyBudget(spec, maxRows, width);
+    if (full.length <= budget) {
+      spec.body = full;
+      return renderFooterPanel(spec, width);
+    }
+    const fittedChoices = windowedListBody({
+      items: choiceLines,
+      cursor: this.restoreIdx,
+      budgetRows: Math.min(choiceLines.length, budget),
+      renderItem: (row) => [row],
+      maxWidth: panelContentWidth(width),
+    }).lines;
+    const descBudget = Math.max(0, budget - fittedChoices.length);
+    const fittedDesc =
+      descBudget === 0
+        ? []
+        : descBudget >= body.length
+          ? body
+          : descBudget === 1
+            ? [listOverflowLine("down", body.length, undefined)]
+            : [
+                ...body.slice(0, descBudget - 1),
+                listOverflowLine("down", body.length - (descBudget - 1), undefined),
+              ];
+    spec.body = [...fittedDesc, ...fittedChoices];
+    return renderFooterPanel(spec, width);
   }
 }
 

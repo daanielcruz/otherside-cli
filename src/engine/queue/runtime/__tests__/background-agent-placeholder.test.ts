@@ -43,14 +43,11 @@ describe("background dispatch placeholders", () => {
         lastAutoCompactAttemptTurnId: null,
       },
       sessionAllowedToolPatterns: new Set<string>(),
-      loadedNestedMemoryPaths: new Set<string>(),
-      nestedMemoryByPath: new Map<string, string>(),
       pendingUserInputDrainer: null,
       cancel: () => {},
-      getNestedMemorySnapshot: () => [],
     };
 
-    const outcome = await settleDispatch(host, entry);
+    const outcome = await settleDispatch(host, entry, () => host.cancelled);
 
     expect(outcome.kind).toBe("backgrounded");
     if (outcome.kind === "backgrounded") {
@@ -98,11 +95,8 @@ describe("background dispatch placeholders", () => {
         lastAutoCompactAttemptTurnId: null,
       },
       sessionAllowedToolPatterns: new Set<string>(),
-      loadedNestedMemoryPaths: new Set<string>(),
-      nestedMemoryByPath: new Map<string, string>(),
       pendingUserInputDrainer: null,
       cancel: () => {},
-      getNestedMemorySnapshot: () => [],
     };
 
     const originalSetTimeout = globalThis.setTimeout;
@@ -122,7 +116,7 @@ describe("background dispatch placeholders", () => {
     }) as typeof clearTimeout;
 
     try {
-      const settling = settleDispatch(host, entry);
+      const settling = settleDispatch(host, entry, () => host.cancelled);
       await armed;
       resolveDispatch?.({
         tool_use_id: "bash-call",

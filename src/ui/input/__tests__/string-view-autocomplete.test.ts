@@ -169,6 +169,18 @@ describe("StringViewAutocomplete", () => {
     expect(autocomplete.render(80)[1]?.startsWith(HIGHLIGHT_SGR)).toBe(true);
   });
 
+  it("sends an unknown command as typed on Enter instead of swallowing the key", () => {
+    setPromptText("/xyzq");
+    expect(stripAnsi(autocomplete.render(80)[0] ?? "")).toContain('No commands match "/xyzq"');
+
+    focus.route(key("return", "\r"));
+
+    expect(submitted).toEqual(["/xyzq"]);
+    expect(prompt.getText()).toBe("");
+    expect(promptStore.getState().menuOpen).toBe(false);
+    expect(focus.current()).toBe(prompt);
+  });
+
   it("Tab completes without submitting", () => {
     setPromptText("/c");
     focus.route(key("tab", "\t"));

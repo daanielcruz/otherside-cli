@@ -7,9 +7,16 @@ import {
   type ProviderId,
   type ProviderModelRoute,
 } from "@/kernel/std/types/provider-ids.ts";
-import { osc8FileLink, terminalAllowsLinks } from "@/terminal-runtime";
-import { clipFlat } from "@/ui/transcript/tool-render/format.ts";
+import { osc8FileLink, stringWidth, terminalAllowsLinks } from "@/terminal-runtime";
+import { clipFlat, truncatePathMiddle } from "@/ui/transcript/tool-render/format.ts";
 import { SILENT_TOOL_NAMES } from "@/ui/transcript/tool-render/silent-tools.ts";
+import {
+  isPageAction,
+  pageActionArgument,
+  pageActionTitle,
+  pageTarget,
+  webSearchAction,
+} from "@/ui/transcript/tool-render/web-search-action.ts";
 
 const SILENT_TOOL_DISPLAY_NAMES = Object.fromEntries(
   SILENT_TOOL_NAMES.map((name) => [name, ""] as const),
@@ -18,15 +25,20 @@ const SILENT_TOOL_DISPLAY_NAMES = Object.fromEntries(
 export const DISPLAY_NAME_OVERRIDES: Record<string, string> = {
   WebFetch: "Fetch",
   WebSearch: "Web Search",
+  analyze_image: "Analyze Image",
   NotebookEdit: "Edit Notebook",
   TaskStop: "Stop Task",
-  TaskOutput: "Task Output",
   ListMcpResourcesTool: "listMcpResources",
   ReadMcpResourceTool: "readMcpResource",
   ...SILENT_TOOL_DISPLAY_NAMES,
 };
 
 export function displayNameFor(name: string, args: unknown): string {
+  if (name === "WebSearch") {
+    const action = webSearchAction(args);
+    if (isPageAction(action)) return pageActionTitle(action);
+    if (readString(args, "source") === "x") return "X Search";
+  }
   if (name === "Agent") {
     const sub = readString(args, "subagent_type");
     if (sub) return getAgent(sub)?.name ?? sub;
@@ -94,24 +106,59 @@ export function readNumber(args: unknown, key: string): number | undefined {
 
 export type ArgSegment = import("@/engine/tools/contract.ts").ToolArgSegment;
 
+/** How a title's argument is summarized. */
+export interface SummaryOptions {
+  verbose?: boolean | undefined;
+  /** Cells between the title's brackets, when the caller has laid the title out. */
+  room?: number | null | undefined;
+}
+
 export function resolveArgSegments(
   hooks: import("@/engine/tools/contract.ts").ToolRenderHooks | undefined,
   name: string,
   args: unknown,
+  options?: SummaryOptions,
 ): ArgSegment[] {
-  if (hooks?.summarizeArgSegments) return hooks.summarizeArgSegments(args);
-  if (hooks?.summarizeArgs) return toSegments(hooks.summarizeArgs(args));
-  return summarizeArgSegments(name, args);
+  if (hooks?.summarizeArgSegments) return hooks.summarizeArgSegments(args, options);
+  if (hooks?.summarizeArgs) return toSegments(hooks.summarizeArgs(args, options));
+  return summarizeArgSegments(name, args, options);
 }
 
-export function segmentsText(segs: ArgSegment[]): string {
-  return segs.map((s) => s.text).join("");
+export interface FormatSegmentsOptions {
+  verbose?: boolean | undefined;
+  maxPathWidth?: number | null | undefined;
 }
 
-export function segmentsToAnsi(segs: ArgSegment[]): string {
-  if (!terminalAllowsLinks()) return segmentsText(segs);
+function formatSegmentLabel(seg: ArgSegment, options?: FormatSegmentsOptions): string {
+  if (seg.kind !== "path") return seg.text;
+  const raw = options?.verbose ? seg.path : seg.text;
+  const maxWidth = options?.verbose ? null : (options?.maxPathWidth ?? null);
+  return maxWidth !== null && maxWidth !== undefined ? truncatePathMiddle(raw, maxWidth) : raw;
+}
+
+export function segmentsText(segs: ArgSegment[], options?: FormatSegmentsOptions): string {
+  return segs.map((s) => formatSegmentLabel(s, options)).join("");
+}
+
+export function segmentsToAnsi(segs: ArgSegment[], options?: FormatSegmentsOptions): string {
+  const nonPathWidth = segs
+    .filter((s) => s.kind !== "path")
+    .reduce((sum, s) => sum + stringWidth(s.text), 0);
+  const pathBudget =
+    options?.maxPathWidth !== null && options?.maxPathWidth !== undefined
+      ? Math.max(20, options.maxPathWidth - nonPathWidth)
+      : null;
+  const effectiveOptions: FormatSegmentsOptions = {
+    ...options,
+    maxPathWidth: pathBudget,
+  };
+  if (!terminalAllowsLinks()) return segmentsText(segs, effectiveOptions);
   return segs
-    .map((s) => (s.kind === "path" ? osc8FileLink({ path: s.path, label: s.text }) : s.text))
+    .map((s) =>
+      s.kind === "path"
+        ? osc8FileLink({ path: s.path, label: formatSegmentLabel(s, effectiveOptions) })
+        : s.text,
+    )
     .join("");
 }
 
@@ -120,7 +167,11 @@ export function toSegments(s: string): ArgSegment[] {
   return [{ kind: "text", text: s }];
 }
 
-export function summarizeArgSegments(name: string, args: unknown): ArgSegment[] {
+export function summarizeArgSegments(
+  name: string,
+  args: unknown,
+  options?: SummaryOptions,
+): ArgSegment[] {
   if (!args || typeof args !== "object") return [];
   const obj = args as Record<string, unknown>;
   if (Object.keys(obj).length === 0) return [];
@@ -139,7 +190,7 @@ export function summarizeArgSegments(name: string, args: unknown): ArgSegment[] 
       const pages = readString(obj, "pages");
       if (pages) {
         out.push({ kind: "text", text: ` · pages ${clipFlat(pages, 20)}` });
-      } else {
+      } else if (options?.verbose) {
         const offset = readNumber(obj, "offset");
         const limit = readNumber(obj, "limit");
         if (offset !== undefined && limit !== undefined) {
@@ -159,11 +210,11 @@ export function summarizeArgSegments(name: string, args: unknown): ArgSegment[] 
     }
     return out;
   }
-  const flat = summarizeArgs(name, args);
+  const flat = summarizeArgs(name, args, options);
   return flat.length === 0 ? [] : [{ kind: "text", text: flat }];
 }
 
-export function summarizeArgs(name: string, args: unknown): string {
+export function summarizeArgs(name: string, args: unknown, options?: SummaryOptions): string {
   if (!args || typeof args !== "object") return "";
   const obj = args as Record<string, unknown>;
   if (Object.keys(obj).length === 0) return "";
@@ -181,11 +232,19 @@ export function summarizeArgs(name: string, args: unknown): string {
   }
   if (name === "Skill") {
     const s = readString(obj, "skill");
-    if (s) return clipFlat(s, 60);
+    if (s) {
+      const trimmed = s.trim();
+      return trimmed.startsWith("/") ? trimmed.slice(1) : trimmed;
+    }
   }
   if (name === "Agent") {
     const s = readString(obj, "description");
-    if (s) return clipFlat(s, 80);
+    if (s) return s.replace(/\s+/g, " ").trim();
+  }
+  if (name === "SendMessage") {
+    const to = readString(obj, "to");
+    const label = readString(obj, "summary")?.trim();
+    if (to && label) return `to=${clipFlat(to, 40)}, summary=${clipFlat(label, 60)}`;
   }
   if (name === "Read") {
     const fp = readString(obj, "file_path");
@@ -194,7 +253,7 @@ export function summarizeArgs(name: string, args: unknown): string {
       const pages = readString(obj, "pages");
       if (pages) {
         header += ` · pages ${clipFlat(pages, 20)}`;
-      } else {
+      } else if (options?.verbose) {
         const offset = readNumber(obj, "offset");
         const limit = readNumber(obj, "limit");
         if (offset !== undefined && limit !== undefined) {
@@ -214,11 +273,18 @@ export function summarizeArgs(name: string, args: unknown): string {
   }
   if (name === "WebFetch") {
     const u = readString(obj, "url");
-    if (u) return clipFlat(u, 100);
+    if (u) {
+      if (!options?.verbose) return u;
+      const offset = readNumber(obj, "offset");
+      return `url: "${u}"${offset ? `, offset: ${offset}` : ""}`;
+    }
   }
-  if (name === "WebSearch") {
-    const q = readString(obj, "query");
-    if (q) return `"${clipFlat(q, 100)}"`;
+  if (name === "WebSearch") return webSearchSummary(obj, options);
+  if (name === "analyze_image") {
+    const prompt = readString(obj, "prompt");
+    if (prompt) return options?.verbose ? prompt : clipFlat(prompt, 80);
+    const source = readString(obj, "imageSource");
+    if (source) return options?.verbose ? source : clipFlat(source, 80);
   }
   if (name === "NotebookEdit") {
     const path = readString(obj, "notebook_path") ?? "";
@@ -239,27 +305,52 @@ export function summarizeArgs(name: string, args: unknown): string {
   return parts.join(", ");
 }
 
-const BASH_HEADER_MAX_LINES = 2;
-const BASH_HEADER_MAX_CHARS = 160;
+/**
+ * A web search names what it searched for, or the page it read or searched in. Its call
+ * also records how it ran — the provider, timings, the provider's own item — and none of
+ * that is an argument, so a search never falls back to listing its fields.
+ */
+function webSearchSummary(args: Record<string, unknown>, options?: SummaryOptions): string {
+  const action = webSearchAction(args);
+  if (isPageAction(action)) {
+    return pageActionArgument(pageTarget(args, action), {
+      full: options?.verbose === true,
+      room: options?.room,
+    });
+  }
+  const query = readString(args, "query");
+  if (!query) return "";
+  let message = `"${query}"`;
+  if (options?.verbose) {
+    const allowed = Array.isArray(args.allowed_domains)
+      ? args.allowed_domains.filter((d): d is string => typeof d === "string")
+      : [];
+    if (allowed.length > 0) message += `, only allowing domains: ${allowed.join(", ")}`;
+    const blocked = Array.isArray(args.blocked_domains)
+      ? args.blocked_domains.filter((d): d is string => typeof d === "string")
+      : [];
+    if (blocked.length > 0) message += `, blocking domains: ${blocked.join(", ")}`;
+  }
+  return message;
+}
 
-export function bashHeaderCommand(args: unknown, options: { full: boolean }): string | null {
+/**
+ * The command a Bash title shows, or null when the title names something else (a sed edit
+ * names the file it edits). How much of it a presentation shows is the title's limit.
+ */
+export function bashHeaderCommand(args: unknown): string | null {
   const cmd = readString(args, "command");
   if (cmd === undefined || cmd.length === 0) return null;
-  const sedInfo = parseSedEditInvocation(cmd);
-  if (sedInfo !== null) return sedInfo.filePath;
-  if (options.full) return cmd;
-
-  const lines = cmd.split("\n");
-  if (lines.length <= BASH_HEADER_MAX_LINES && cmd.length <= BASH_HEADER_MAX_CHARS) return cmd;
-  let clipped = lines.slice(0, BASH_HEADER_MAX_LINES).join("\n");
-  if (clipped.length > BASH_HEADER_MAX_CHARS) clipped = clipped.slice(0, BASH_HEADER_MAX_CHARS);
-  return `${clipped.trim()}…`;
+  if (parseSedEditInvocation(cmd) !== null) return null;
+  return cmd;
 }
 
 export function resolveArgBody(options: {
   name: string;
   bashCommand: string | null;
   argSegments: ArgSegment[];
+  verbose?: boolean | undefined;
+  maxPathWidth?: number | null | undefined;
 }): string {
   if (options.bashCommand !== null) {
     return options.bashCommand;
@@ -268,9 +359,12 @@ export function resolveArgBody(options: {
     // Verbose baseline renders the script verbatim inside the parens — no
     // post-processing. The script's own trailing newline (or lack of it)
     // decides whether the closing paren lands on its own line.
-    return segmentsText(options.argSegments);
+    return segmentsText(options.argSegments, { verbose: options.verbose });
   }
-  return segmentsToAnsi(options.argSegments);
+  return segmentsToAnsi(options.argSegments, {
+    verbose: options.verbose,
+    maxPathWidth: options.maxPathWidth,
+  });
 }
 
 export function formatNumberCompact(n: number): string {

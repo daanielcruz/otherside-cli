@@ -3,7 +3,7 @@ import type { KeyEventData } from "@/terminal-runtime/input/key-decoder.js";
 import { isInsertable } from "@/ui/chrome/key-input.ts";
 import { panelKey } from "@/ui/chrome/panel-keys.ts";
 import { serverMenuOptions } from "@/ui/panels/mcp/data.ts";
-import { INSTALL_SCOPES } from "@/ui/panels/plugins/discover-detail.ts";
+import { discoverDetailOptions } from "@/ui/panels/plugins/discover-detail.ts";
 import {
   type KeyOutcome,
   outcome,
@@ -54,7 +54,8 @@ export function discoverDetailsKey(state: PanelState, key: KeyEventData): KeyOut
   if (panelKey(key) === "back") {
     return outcome(withDiscover(state, { details: null, optionIndex: 0 }));
   }
-  const optionCount = INSTALL_SCOPES.length + (item.entry.homepage ? 1 : 0);
+  const options = discoverDetailOptions(item);
+  const optionCount = options.length;
   if (key.name === "up") {
     return outcome(
       withDiscover(state, {
@@ -67,15 +68,14 @@ export function discoverDetailsKey(state: PanelState, key: KeyEventData): KeyOut
       withDiscover(state, { optionIndex: (state.discover.optionIndex + 1) % optionCount }),
     );
   }
-  if (panelKey(key) === "confirm") {
-    if (state.discover.optionIndex < INSTALL_SCOPES.length) {
-      const scope = INSTALL_SCOPES[state.discover.optionIndex] ?? "user";
-      return outcome(state, { kind: "install-batch", items: [item], scope });
-    }
-    if (item.entry.homepage) {
-      return outcome(state, { kind: "open-browser", url: item.entry.homepage });
-    }
+  if (panelKey(key) !== "confirm") return undefined;
+  const option = options[state.discover.optionIndex];
+  if (option?.kind === "install") {
+    return outcome(state, { kind: "install-batch", items: [item], scope: option.scope });
   }
+  if (option?.kind === "homepage") return outcome(state, { kind: "open-browser", url: option.url });
+  if (option?.kind === "back")
+    return outcome(withDiscover(state, { details: null, optionIndex: 0 }));
   return undefined;
 }
 

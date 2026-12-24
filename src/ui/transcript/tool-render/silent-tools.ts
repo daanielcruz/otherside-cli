@@ -1,11 +1,4 @@
-export const SILENT_TOOL_NAMES = [
-  "TaskCreate",
-  "TaskGet",
-  "TaskList",
-  "TaskUpdate",
-  "AskUserQuestion",
-  "ToolSearch",
-] as const;
+export const SILENT_TOOL_NAMES = ["AskUserQuestion", "ToolSearch"] as const;
 
 export type SilentToolName = (typeof SILENT_TOOL_NAMES)[number];
 

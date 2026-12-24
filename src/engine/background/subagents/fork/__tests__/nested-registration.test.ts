@@ -77,7 +77,7 @@ describe("nested registration of Agent calls in fork tool dispatch", () => {
     const toolCall: ToolCall = {
       id: "call-async-agent",
       name: "Agent",
-      input: { subagent_type: "samurai", prompt: "nested background test" },
+      input: { subagent_type: "worker", prompt: "nested background test" },
     };
 
     const outcome = await dispatchForkToolCalls({
@@ -157,7 +157,7 @@ describe("nested registration of Agent calls in fork tool dispatch", () => {
     const toolCall: ToolCall = {
       id: "call-cancel-agent",
       name: "Agent",
-      input: { subagent_type: "samurai", prompt: "wait" },
+      input: { subagent_type: "worker", prompt: "wait" },
     };
     const pending = dispatchForkToolCalls({
       toolCalls: [toolCall],
@@ -203,7 +203,7 @@ describe("nested registration of Agent calls in fork tool dispatch", () => {
     const toolCall: ToolCall = {
       id: "call-sync-agent",
       name: "Agent",
-      input: { subagent_type: "samurai", prompt: "nested inline test" },
+      input: { subagent_type: "worker", prompt: "nested inline test" },
     };
 
     const outcome = await dispatchForkToolCalls({
@@ -265,7 +265,7 @@ describe("nested registration of Agent calls in fork tool dispatch", () => {
       id: "call-inner-agent",
       name: "Agent",
       input: {
-        subagent_type: "samurai",
+        subagent_type: "worker",
         prompt: "nested task test",
         description: "Verify nested registration",
       },
@@ -317,7 +317,7 @@ describe("nested registration of Agent calls in fork tool dispatch", () => {
     const childTask = tasks.find((t) => t.id === childTaskId);
     expect(childTask).toBeDefined();
     expect(childTask?.parentTaskId).toBe(parentTaskId);
-    expect(childTask?.agentName).toBe("samurai");
+    expect(childTask?.agentName).toBe("worker");
     // inline nested spawns must be panel-visible (rawAgents filters on isBackgrounded)
     expect(childTask?.isBackgrounded).toBe(true);
     expect(childTask?.status).toBe("completed"); // Completed because mockDispatch succeeded

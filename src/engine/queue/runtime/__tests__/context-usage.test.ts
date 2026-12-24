@@ -21,7 +21,7 @@ const state: BrokerState = {
   effort: null,
   fastMode: false,
   permissionMode: "default",
-  orchestrationMode: "disabled",
+  multiProvider: false,
 };
 
 function fixture(usage: MessageUsageSnapshot): CompactOrchestrationDeps {

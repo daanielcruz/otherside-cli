@@ -1,4 +1,6 @@
 import { devtoolString } from "@/devtools/settings.ts";
+import { pickExtraSignIn } from "@/engine/accounts/session-sign-in.ts";
+import { firstSignedInProvider } from "@/engine/accounts/usable-provider.ts";
 import {
   defaultEffortForModel,
   defaultModelForProvider,
@@ -16,28 +18,23 @@ import {
   resolveSessionBrokerState,
   type SessionBrokerState,
 } from "@/engine/session/index.ts";
-import {
-  effectiveOrchestrationMode,
-  fastModeForProvider,
-  type loadConfig,
-} from "@/kernel/config/config.ts";
+import type { SessionRecord } from "@/engine/session/record/schema.ts";
+import { fastModeForProvider, type loadConfig } from "@/kernel/config/config.ts";
 import { asEffortLevel } from "@/kernel/std/types/effort.ts";
-import { isProviderId } from "@/kernel/std/types/provider-ids.ts";
+import { isProviderId, type ProviderId } from "@/kernel/std/types/provider-ids.ts";
 import type { PermissionMode } from "@/kernel/std/types/request.ts";
 import {
   type CredentialsBundle,
-  hasCredential,
+  hasConfiguredProviderCredential,
   type loadAll as loadAllCredentials,
-  type loadFor as loadCredentialsFor,
-  type ProviderSlug,
 } from "@/kernel/storage/credentials.ts";
 import type { CliMode } from "@/modes/args.ts";
 import { Broker } from "@/store/app-store/broker.ts";
 
 export type StartupMode = Extract<CliMode, { kind: "interactive" } | { kind: "print" }>;
 
-export function hasLoadedCredential(provider: ProviderSlug, credential: unknown): boolean {
-  return hasCredential({ [provider]: credential } as CredentialsBundle, provider);
+export function hasLoadedCredential(provider: ProviderId, credential: unknown): boolean {
+  return hasConfiguredProviderCredential({ [provider]: credential } as CredentialsBundle, provider);
 }
 
 function overrideResumeBrokerForDevtools(
@@ -62,15 +59,24 @@ function overrideResumeBrokerForDevtools(
   };
 }
 
+/**
+ * The mode a launch starts in when no flag names one. Full access starts by itself only
+ * where a person is watching: a print run that would inherit yolo from the saved default
+ * or a resumed session starts in accept-edits instead.
+ */
+function unflaggedPermissionMode(mode: StartupMode, inherited: PermissionMode): PermissionMode {
+  if (mode.kind === "print" && inherited === "yolo") return "accept-edits";
+  return inherited;
+}
+
 export function resolveStartupBroker(args: {
   mode: StartupMode;
   cfg: Awaited<ReturnType<typeof loadConfig>>;
   allCreds: Awaited<ReturnType<typeof loadAllCredentials>>;
-  customCreds: Awaited<ReturnType<typeof loadCredentialsFor>>;
   resumeRecords: Awaited<ReturnType<typeof loadSessionForResume>>["records"];
   isResume: boolean;
 }) {
-  const { mode, cfg, allCreds, customCreds, resumeRecords, isResume } = args;
+  const { mode, cfg, allCreds, resumeRecords, isResume } = args;
   // `--model provider/model` names its owner in the flag itself; an explicit
   // `--provider` still wins over the prefix.
   const qualified = mode.model ? parseQualifiedRoute(mode.model) : null;
@@ -87,20 +93,12 @@ export function resolveStartupBroker(args: {
     effort: asEffortLevel(mode.effort),
     permissionMode: mode.permissionMode,
   };
-  const FALLBACK_ORDER: Array<typeof cfg.defaultProvider> = [
-    "anthropic",
-    "codex",
-    "kimi",
-    "openai",
-  ];
-  const credsForProvider = (p: typeof cfg.defaultProvider): boolean => {
-    if (p === "openai") return Boolean(customCreds);
-    return hasCredential(allCreds, p as ProviderSlug);
-  };
+  const credsForProvider = (p: typeof cfg.defaultProvider): boolean =>
+    hasConfiguredProviderCredential(allCreds, p);
   let defaultInitialProvider = (cliProvider ?? cfg.defaultProvider) as typeof cfg.defaultProvider;
+  // A named provider is never replaced: signing in to it is what the launch asked for.
   if (!cliProvider && !credsForProvider(defaultInitialProvider)) {
-    const fallback = FALLBACK_ORDER.find((p) => credsForProvider(p));
-    if (fallback) defaultInitialProvider = fallback;
+    defaultInitialProvider = firstSignedInProvider(allCreds) ?? defaultInitialProvider;
   }
   if (cliModelRaw) {
     ensureRuntimeModel(cliModelRaw, defaultInitialProvider);
@@ -114,32 +112,47 @@ export function resolveStartupBroker(args: {
     // free-form model only where the provider has no catalog to fall back on.
     ensureRuntimeModel(cfg.defaultModel, defaultInitialProvider);
   }
-  const defaultInitialModel = resolveModelId({
+  const defaultInitialRoute = {
     provider: defaultInitialProvider,
-    model:
-      cliModelRaw ??
-      pickInitialModel({
-        provider: defaultInitialProvider,
-        savedDefaultProvider: cfg.defaultProvider,
-        savedDefaultModel: cfg.defaultModel,
-      }),
-  });
-  const defaultBrokerState: SessionBrokerState = {
-    provider: defaultInitialProvider as typeof cfg.defaultProvider,
-    model: defaultInitialModel,
-    effort:
-      cliOverrides.effort ??
-      cfg.effortLevel ??
-      defaultEffortForModel({
-        provider: defaultInitialProvider as typeof cfg.defaultProvider,
-        model: defaultInitialModel,
-      }),
-    fastMode: fastModeForProvider(cfg, defaultInitialProvider as typeof cfg.defaultProvider),
-    orchestrationMode: effectiveOrchestrationMode(cfg),
+    model: resolveModelId({
+      provider: defaultInitialProvider,
+      model:
+        cliModelRaw ??
+        pickInitialModel({
+          provider: defaultInitialProvider,
+          savedDefaultProvider: cfg.defaultProvider,
+          savedDefaultModel: cfg.defaultModel,
+        }),
+    }),
   };
-  const persistedBrokerState = isResume
+  const defaultBrokerState: SessionBrokerState = {
+    ...defaultInitialRoute,
+    effort: cliOverrides.effort ?? cfg.effortLevel ?? defaultEffortForModel(defaultInitialRoute),
+    fastMode: fastModeForProvider(cfg, defaultInitialRoute.provider),
+    multiProvider: cfg.multiProvider === true,
+  };
+  const recordedBrokerState = isResume
     ? resolveSessionBrokerState(resumeRecords, defaultBrokerState)
     : defaultBrokerState;
+  // A resume that names a provider or a model continues on it; the rest stays as recorded.
+  const routeNamedAtLaunch = isResume && (cliProvider !== null || Boolean(cliModelRaw));
+  const keepsRecordedRoute =
+    recordedBrokerState.provider === defaultInitialRoute.provider &&
+    recordedBrokerState.model === defaultInitialRoute.model;
+  const persistedBrokerState: SessionBrokerState = routeNamedAtLaunch
+    ? {
+        ...recordedBrokerState,
+        ...defaultInitialRoute,
+        effort:
+          cliOverrides.effort ??
+          (keepsRecordedRoute
+            ? recordedBrokerState.effort
+            : defaultEffortForModel(defaultInitialRoute)),
+        fastMode: keepsRecordedRoute
+          ? recordedBrokerState.fastMode
+          : fastModeForProvider(cfg, defaultInitialRoute.provider),
+      }
+    : recordedBrokerState;
   const restoredBrokerState = overrideResumeBrokerForDevtools(persistedBrokerState, isResume);
   const initialFastMode =
     restoredBrokerState.fastMode ?? fastModeForProvider(cfg, restoredBrokerState.provider);
@@ -149,9 +162,14 @@ export function resolveStartupBroker(args: {
   // Bypass (yolo) wins over an explicit --permission-mode with a bypass-first
   // ordering: --yolo/--dangerously-skip-permissions
   // must fail open even when paired with e.g. `--permission-mode plan`.
+  // A resumed session reopens in the mode it recorded; a new one starts in the default.
   const initialPermissionMode: PermissionMode = mode.yolo
     ? "yolo"
-    : (cliOverrides.permissionMode ?? cfg.defaultMode ?? fallbackPermissionMode);
+    : (cliOverrides.permissionMode ??
+      unflaggedPermissionMode(
+        mode,
+        restoredBrokerState.permissionMode ?? cfg.defaultMode ?? fallbackPermissionMode,
+      ));
   const broker = new Broker(
     {
       provider: restoredBrokerState.provider,
@@ -159,7 +177,7 @@ export function resolveStartupBroker(args: {
       effort: restoredBrokerState.effort,
       fastMode: initialFastMode,
       permissionMode: initialPermissionMode,
-      orchestrationMode: restoredBrokerState.orchestrationMode ?? effectiveOrchestrationMode(cfg),
+      multiProvider: restoredBrokerState.multiProvider ?? cfg.multiProvider === true,
     },
     { findModel, effortLevelsForModel, defaultEffortForModel, defaultModelForProvider },
   );
@@ -181,13 +199,41 @@ export function resolveStartupBroker(args: {
       effort: cfg.ultracodeEffort ?? "high",
     });
   }
-  const cliProviderMissingCreds =
-    cliProvider !== null && !credsForProvider(cliProvider as typeof cfg.defaultProvider);
   return {
     broker,
     initialProvider: restoredBrokerState.provider,
     initialModel: restoredBrokerState.model,
-    cliProviderRaw: cliProvider,
-    cliProviderMissingCreds,
+    /** The session starts on a provider it cannot use until someone signs in to it. */
+    startsSignedOut: !credsForProvider(restoredBrokerState.provider),
+    /** The provider the session starts on is the one this launch's flags named. */
+    providerNamedAtLaunch: cliProvider !== null && restoredBrokerState.provider === cliProvider,
+    /** A resume whose flags moved the session off the route it recorded. */
+    resumedOnNamedRoute: routeNamedAtLaunch && !keepsRecordedRoute,
   };
+}
+
+/**
+ * The extra sign-ins a new session or a `--fork-session` copy starts on: the
+ * copy keeps the origin's, and `--sign-in` names one for the starting provider.
+ * A plain resume keeps its record's, and naming one there is refused.
+ */
+export function resolveStartupSignIns(args: {
+  mode: StartupMode;
+  provider: ProviderId;
+  isResume: boolean;
+  resumeRecords: readonly SessionRecord[];
+}): Readonly<Record<string, string>> | undefined {
+  const { mode, provider, isResume, resumeRecords } = args;
+  if (mode.signIn === undefined || mode.signIn === null) return undefined;
+  if (isResume && !mode.forkSession)
+    throw new Error(
+      "--sign-in names the sign-in of a new session or of a --fork-session copy; a resumed session keeps its own.",
+    );
+  let signIns: Record<string, string> = {};
+  for (const record of resumeRecords)
+    if (record.type === "session_meta") signIns = { ...(record.signIns ?? {}) };
+  const id = pickExtraSignIn(provider, mode.signIn);
+  if (id === null) delete signIns[provider];
+  else signIns[provider] = id;
+  return signIns;
 }

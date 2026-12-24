@@ -244,6 +244,26 @@ describe("interactive-output stall scheduling", () => {
     expect(urgentNotifications()).toHaveLength(1);
   });
 
+  test("only the shell's session wakes and receives its interactive wait notice", () => {
+    const taskId = "session-shell";
+    startShellTask({
+      shellId: taskId,
+      command: "installer",
+      parentToolCallId: "call-installer",
+      sessionId: "first",
+    });
+    appendShellOutput(taskId, "Continue?");
+    const harness = startHarness({ taskId });
+    harness.tick();
+    harness.advance(45_000);
+    harness.tick();
+
+    expect(emitQueue.hasPendingAutoTurn("second")).toBe(false);
+    expect(emitQueue.drainForBoundary("turn_start", "second").notifications).toEqual([]);
+    expect(emitQueue.hasPendingAutoTurn("first")).toBe(true);
+    expect(emitQueue.drainForBoundary("turn_start", "first").notifications).toHaveLength(1);
+  });
+
   test("emits exact one-shot envelope and statusless notification text", () => {
     registerShell("notify", "special <value>\nProceed (y/n)\n");
     const harness = startHarness({ taskId: "notify", thresholdMs: 0, toolUseId: "tool-9" });

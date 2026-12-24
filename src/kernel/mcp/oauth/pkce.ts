@@ -1,7 +1,10 @@
+/** The only code challenge method a sign-in uses; `plain` is never offered as a fallback. */
+export const PKCE_METHOD = "S256";
+
 export interface PkcePair {
   verifier: string;
   challenge: string;
-  method: "S256";
+  method: typeof PKCE_METHOD;
 }
 
 export function base64UrlEncode(bytes: Uint8Array): string {
@@ -25,5 +28,5 @@ export async function s256Challenge(verifier: string): Promise<string> {
 export async function createPkcePair(verifierByteLength: number = 64): Promise<PkcePair> {
   const verifier = randomUrlSafe(verifierByteLength);
   const challenge = await s256Challenge(verifier);
-  return { verifier, challenge, method: "S256" };
+  return { verifier, challenge, method: PKCE_METHOD };
 }

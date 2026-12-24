@@ -1,6 +1,6 @@
 import { findModel } from "@/engine/model/catalog.ts";
 import * as providers from "@/engine/providers/registry.ts";
-import { currentLocalISODate } from "@/engine/queue/runtime/turn-prompts.ts";
+import { ensureSessionOpening } from "@/engine/queue/runtime/opening.ts";
 import { groupByApiRound } from "@/engine/session/compact/grouping.ts";
 import {
   modelAutoCompactTrigger,
@@ -29,21 +29,23 @@ import { estimateTokens } from "@/engine/session/compact/token-count.ts";
 import { pruneToolOutputArchiveForSession } from "@/engine/session/compact/tool-output-archive-prune.ts";
 import { appendRecord, nowIso, sessionPathForCwd } from "@/engine/session/index.ts";
 import { MAIN_SCOPE, readSetClearExcept } from "@/engine/tools/builtins/read/state.ts";
+import { activeDeferredToolNames } from "@/engine/tools/deferred.ts";
 import { assembleProviderTurn, type ProviderToolDeclaration } from "@/engine/translator/index.ts";
 import type { ComposedHarness } from "@/harness/composer/injections.ts";
 import { makeQueue } from "@/harness/composer/queue.ts";
 import {
   compactSummaryUserMessage,
   renderCompactSummary,
+  summarizesVoiceCallTalk,
 } from "@/harness/routines/compact/index.ts";
 import { fireConfiguredHooks } from "@/kernel/hooks/handler.ts";
-import { isEnvTruthy } from "@/kernel/std/proc/env.ts";
 import { AsyncStream } from "@/kernel/std/stream/async.ts";
 import type { AgentEvent, ProviderEvent } from "@/kernel/std/types/events.ts";
 import type { Message } from "@/kernel/std/types/message.ts";
 import type { RequestContext } from "@/kernel/std/types/request.ts";
 import {
   afterCompactionBoundary,
+  automaticCompactionAllowed,
   type CompactOrchestrationDeps,
   type CompactState,
   computeUsedContextTokens,
@@ -113,12 +115,8 @@ async function runIncrementalCompact(
 }
 
 export async function* maybeCompact(deps: CompactOrchestrationDeps): AsyncIterable<AgentEvent> {
-  if (deps.agentDeps.config.autoCompact === false) return;
-  if (
-    isEnvTruthy(process.env.OTHERSIDE_DISABLE_COMPACT) ||
-    isEnvTruthy(process.env.OTHERSIDE_DISABLE_AUTO_COMPACT)
-  )
-    return;
+  if (!automaticCompactionAllowed(deps.agentDeps.config)) return;
+  if (groupByApiRound(deps.agentDeps.session.messages).length < 2) return;
   const stateBeforeAttempt = snapshotCompactState(deps.state);
   // Both breakers re-arm once the context refilled slowly (past the rapid
   // threshold): auto-compaction is the only bound on session.messages growth,
@@ -208,13 +206,13 @@ export async function* maybeCompact(deps: CompactOrchestrationDeps): AsyncIterab
   const provider = providers.get(ctx.provider);
   const summaryInjections = makeQueue();
   for (const injection of deps.injections.peek()) summaryInjections.push(injection);
+  await ensureSessionOpening(ctx);
   const turn = assembleProviderTurn({
     ctx,
     provider,
     messages: deps.agentDeps.session.messages,
     injections: summaryInjections,
     config: deps.agentDeps.config,
-    currentDate: currentLocalISODate(),
   });
   // Thread the assembled agent harness into the summary request so system
   // bytes match the conversation's prompt-cache prefix.
@@ -253,15 +251,20 @@ export async function* maybeCompact(deps: CompactOrchestrationDeps): AsyncIterab
       return;
     }
     const preservedTail = result.preservedTail;
+    const includedVoiceCallTalk = summarizesVoiceCallTalk(deps.agentDeps.session.messages);
     const summaryMessage = compactSummaryUserMessage(result.summary, {
       suppressFollowUpQuestions: true,
       transcriptPath,
+      includedVoiceCallTalk,
     });
     const preservedImages = collectImageBlocks(deps.agentDeps.session.messages).slice(
       -POST_COMPACT_MAX_IMAGES,
     );
-    const { blocks: rehydrationBlocks, restoredFiles } =
-      buildPostCompactRehydration(preservedImages);
+    const {
+      blocks: rehydrationBlocks,
+      liveTexts,
+      restoredFiles,
+    } = buildPostCompactRehydration(preservedImages);
     const newAutoMessages: Message[] = [
       { role: "user", content: [{ type: "text", text: summaryMessage }] },
     ];
@@ -269,6 +272,7 @@ export async function* maybeCompact(deps: CompactOrchestrationDeps): AsyncIterab
       newAutoMessages.push({ role: "user", content: rehydrationBlocks });
     }
     newAutoMessages.push(...preservedTail);
+    const loadedTools = activeDeferredToolNames();
     const beforeAutoTokens = estimateTokens(deps.agentDeps.session.messages);
     const boundaryUuid = crypto.randomUUID();
     const preserveMetadata = preserveMetadataForTail(
@@ -289,6 +293,9 @@ export async function* maybeCompact(deps: CompactOrchestrationDeps): AsyncIterab
       trigger: "auto",
       ...(preserveMetadata ?? {}),
       ...(preservedImages.length > 0 ? { preservedImages } : {}),
+      ...(includedVoiceCallTalk ? { includedVoiceCallTalk: true as const } : {}),
+      continuationTexts: [summaryMessage, ...liveTexts],
+      ...(loadedTools.length > 0 ? { loadedTools } : {}),
     });
     boundaryAppended = true;
     afterCompactionBoundary(deps.agentDeps.session);
@@ -303,9 +310,8 @@ export async function* maybeCompact(deps: CompactOrchestrationDeps): AsyncIterab
       MAIN_SCOPE,
       restoredFiles.map((file) => file.path),
     );
-    deps.clearNestedMemory?.();
     pruneToolOutputArchiveForSession(deps.agentDeps.session);
-    deps.injections.drain();
+    deps.injections.clear();
     const compactBoundaryIdx = deps.agentDeps.session.records.findLastIndex(
       (r) => r.type === "compaction_mark",
     );

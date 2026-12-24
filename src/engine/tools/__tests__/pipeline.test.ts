@@ -43,7 +43,7 @@ function context(permissionModeIsFixed: boolean): RequestContext {
         effort: null,
         fastMode: false,
         permissionMode: "accept-edits",
-        orchestrationMode: "disabled" as const,
+        multiProvider: false,
       }),
       dispatch: () => {},
     } as BrokerHandle,
@@ -402,6 +402,28 @@ describe("PostToolUse hook failures are surfaced separately (PERM-HOOK-POST-003)
   });
 });
 
+describe("a call whose checks throw before it runs", () => {
+  test("comes back as that tool's error without running it", async () => {
+    const executed: ToolCall[] = [];
+    const checked: ToolCall = { id: "check-throws", name: "Bash", input: { command: "echo hi" } };
+
+    const result = await dispatch(checked, bashContext(executed), {
+      permission: async () => {
+        throw new Error("EACCES: permission denied, open '<settings-file>'");
+      },
+      hooks: [],
+    });
+
+    expect(result).toEqual({
+      tool_use_id: checked.id,
+      content:
+        "<tool_use_error>Error calling tool (Bash): EACCES: permission denied, open '<settings-file>'</tool_use_error>",
+      is_error: true,
+    });
+    expect(executed).toHaveLength(0);
+  });
+});
+
 describe("removed tool calls", () => {
   test("returns a synthetic tool error when a previously announced MCP tool is gone", async () => {
     const result = await dispatch(
@@ -483,5 +505,46 @@ describe("Bash semantic input coercion", () => {
       "The parameter `dangerouslyDisableSandbox` type is expected as `boolean`",
     );
     expect(seen).toHaveLength(0);
+  });
+});
+
+describe("the start of a call's execution", () => {
+  test("is announced only once its permission is granted, before the tool runs", async () => {
+    const order: string[] = [];
+    const ctx = {
+      ...context(false),
+      onExecutionStart: () => order.push("started"),
+    };
+    let answer: (verdict: "allow") => void = () => {};
+    const asked = new Promise<"allow">((resolve) => {
+      answer = resolve;
+    });
+    const settled = dispatch(call, ctx, {
+      hooks: [],
+      permission: async () => {
+        order.push("asked");
+        return asked;
+      },
+    });
+    for (let i = 0; i < 50 && order.length === 0; i++) await Promise.resolve();
+    expect(order).toEqual(["asked"]);
+    answer("allow");
+    await settled;
+    expect(order).toEqual(["asked", "started"]);
+  });
+
+  test("never happens for a call that is turned down", async () => {
+    let started = false;
+    const ctx = {
+      ...context(false),
+      onExecutionStart: () => {
+        started = true;
+      },
+    };
+    await dispatch(call, ctx, {
+      hooks: [],
+      permission: async () => "deny",
+    });
+    expect(started).toBe(false);
   });
 });

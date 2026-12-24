@@ -1,4 +1,11 @@
+import { type QuotaSubject, subjectQuotaAccount } from "@/engine/accounts/quota-account.ts";
+import { signInConnectionInit } from "@/engine/providers/_shared/connection.ts";
 import { usageFetchSignal } from "@/engine/providers/_shared/usage-fetch.ts";
+import {
+  anthropicCredentialOf,
+  type SessionSignIn,
+  STANDARD_SIGN_IN,
+} from "@/engine/providers/anthropic/request-sign-in.ts";
 import {
   defaultLimits,
   type RateLimitWindow,
@@ -12,12 +19,17 @@ import {
 } from "@/engine/session/usage/quota-warning.ts";
 import {
   normalizeEpochMs,
-  normalizeUtilizationPct,
+  normalizeReportedPercentage,
 } from "@/engine/session/usage/routing-usage-normalize.ts";
 import { truncateEllipsis } from "@/kernel/std/text/text.ts";
-import { type AnthropicTokens, loadFor } from "@/kernel/storage/credentials.ts";
+import {
+  type AnthropicSignIn,
+  type AnthropicTokens,
+  loadAll,
+  resolveAnthropicSignIn,
+} from "@/kernel/storage/credentials.ts";
 import { API_USAGE_URL, OAUTH_BETA, uaClaudeCode } from "./_infra/fingerprint.ts";
-import { authorizationHeader } from "./auth.ts";
+import { currentTokens, forceRefreshTokens } from "./auth.ts";
 
 export interface AnthropicRateLimitUsage {
   utilization: number | null;
@@ -61,21 +73,27 @@ interface AnthropicRoutingCandidate {
   resetsAtSeconds?: number | undefined;
 }
 
-export async function fetchAnthropicUsage(): Promise<AnthropicUsage | null> {
-  const tokens = await loadFor("anthropic");
-  if (!tokens || !hasProfileScope(tokens)) return null;
-  const auth = await authorizationHeader();
-  const resp = await fetch(API_USAGE_URL, {
-    method: "GET",
-    headers: {
-      Authorization: auth,
-      Accept: "application/json, text/plain, */*",
-      "Content-Type": "application/json",
-      "User-Agent": uaClaudeCode(),
-      "anthropic-beta": OAUTH_BETA,
-    },
-    signal: usageFetchSignal(),
-  });
+export function anthropicExtraReadsUsage(
+  signIn: Extract<SessionSignIn, { kind: "extra" }>,
+): boolean {
+  return hasProfileScope(anthropicCredentialOf(signIn));
+}
+
+export async function fetchAnthropicUsage(
+  signIn: SessionSignIn = STANDARD_SIGN_IN,
+): Promise<AnthropicUsage | null> {
+  const credential =
+    signIn.kind === "extra"
+      ? anthropicCredentialOf(signIn)
+      : resolveAnthropicSignIn(await loadAll());
+  if (!hasProfileScope(credential)) return null;
+  const tokens = await currentTokens(signIn);
+  const connection = signInConnectionInit("anthropic", signIn);
+  let resp = await fetchUsage(tokens, connection);
+  if (resp.status === 401) {
+    const renewed = await renewedTokens(tokens, signIn);
+    if (renewed !== null) resp = await fetchUsage(renewed, connection);
+  }
   if (!resp.ok) {
     const text = await resp.text().catch(() => "");
     throw new Error(`HTTP ${resp.status}: ${truncateEllipsis(text, 240)}`);
@@ -83,14 +101,50 @@ export async function fetchAnthropicUsage(): Promise<AnthropicUsage | null> {
   return parseAnthropicUsage((await resp.json()) as Record<string, unknown>);
 }
 
-export function applyAnthropicUsageLimits(usage: AnthropicUsage | null): void {
+function fetchUsage(tokens: AnthropicTokens, connection: RequestInit): Promise<Response> {
+  return fetch(API_USAGE_URL, {
+    ...connection,
+    method: "GET",
+    headers: {
+      Authorization: `Bearer ${tokens.accessToken}`,
+      Accept: "application/json, text/plain, */*",
+      "Content-Type": "application/json",
+      "User-Agent": uaClaudeCode(),
+      "anthropic-beta": OAUTH_BETA,
+    },
+    signal: usageFetchSignal(),
+  });
+}
+
+/**
+ * The tokens to retry a refused read with, renewed the way a refused model
+ * request renews them: reload first, since another flow may have renewed
+ * already, and spend the refresh token only when the stored token is the one
+ * the server refused. Null when no different token can be had.
+ */
+async function renewedTokens(
+  refused: AnthropicTokens,
+  signIn: SessionSignIn,
+): Promise<AnthropicTokens | null> {
+  let next = await currentTokens(signIn).catch(() => null);
+  if (next === null || next.accessToken === refused.accessToken) {
+    next = await forceRefreshTokens(signIn, refused).catch(() => null);
+  }
+  return next !== null && next.accessToken !== refused.accessToken ? next : null;
+}
+
+export function applyAnthropicUsageLimits(
+  usage: AnthropicUsage | null,
+  subject: QuotaSubject = "anthropic",
+): void {
   if (usage === null) return;
+  const account = subjectQuotaAccount(subject);
   const raw: RawUtilization = {};
   const candidates: AnthropicRoutingCandidate[] = [];
   for (const [window, key] of ANTHROPIC_USAGE_WINDOWS) {
     const limit = usage[key];
     if (!limit || limit.utilization === null) continue;
-    const utilizationPct = normalizeUtilizationPct(limit.utilization);
+    const utilizationPct = normalizeReportedPercentage(limit.utilization);
     if (utilizationPct === undefined) continue;
     const utilizationRatio = utilizationPct / 100;
     const resetsAtSeconds = epochSeconds(limit.resetsAt);
@@ -119,7 +173,7 @@ export function applyAnthropicUsageLimits(usage: AnthropicUsage | null): void {
   setUsageLimits(
     raw,
     globalCandidate ? usageLimitStateFromCandidate(globalCandidate) : defaultLimits(),
-    { emit: false },
+    { emit: false, account },
   );
 
   const scopes: ScopedQuotaCandidate[] = candidates.map((candidate) =>
@@ -129,25 +183,27 @@ export function applyAnthropicUsageLimits(usage: AnthropicUsage | null): void {
   if (extraUtilization !== null && extraUtilization !== undefined) {
     scopes.push(anthropicOverageScopeCandidate(extraUtilization));
   }
-  applyScopedQuotaWarnings("anthropic", scopes);
+  applyScopedQuotaWarnings(account, scopes);
 }
 
 function anthropicScopeCandidate(candidate: AnthropicRoutingCandidate): ScopedQuotaCandidate {
   const isFable = candidate.window === "seven_day_fable";
   const label = anthropicWindowLabel(candidate.window);
+  const utilizationPct = candidate.utilizationRatio * 100;
   return {
     scopeKey: candidate.window,
     displayLabel: label,
     applicability: isFable ? { type: "family", id: "fable" } : { type: "global" },
     label,
-    utilization: candidate.utilizationRatio * 100,
+    utilization: utilizationPct,
+    utilizationPct,
     resetsAt: candidate.resetsAtSeconds ?? null,
     trackingStatus: "tracked",
   };
 }
 
 function anthropicOverageScopeCandidate(utilization: number): ScopedQuotaCandidate {
-  const utilizationPct = normalizeUtilizationPct(utilization) ?? 0;
+  const utilizationPct = normalizeReportedPercentage(utilization) ?? 0;
   const label = "Anthropic extra usage limit";
   return {
     scopeKey: "overage",
@@ -155,6 +211,7 @@ function anthropicOverageScopeCandidate(utilization: number): ScopedQuotaCandida
     applicability: { type: "global" },
     label,
     utilization: utilizationPct,
+    utilizationPct,
     resetsAt: null,
     trackingStatus: "tracked",
   };
@@ -175,10 +232,10 @@ function anthropicWindowLabel(window: RateLimitWindow): string {
   }
 }
 
-function hasProfileScope(tokens: AnthropicTokens): boolean {
-  return (
-    tokens.scopes?.includes("user:inference") === true && tokens.scopes.includes("user:profile")
-  );
+function hasProfileScope(signIn: AnthropicSignIn | null): boolean {
+  if (signIn?.lane !== "oauth") return false;
+  const { scopes } = signIn.credential;
+  return scopes?.includes("user:inference") === true && scopes.includes("user:profile");
 }
 
 const FABLE_DISPLAY_NAME = "fable";
@@ -192,8 +249,7 @@ const FLAT_USAGE_WINDOWS = [
   ["cinder_cove", "cinderCove"],
 ] as const satisfies readonly (readonly [string, keyof AnthropicUsage])[];
 
-// Claude Code's current response contract retains the named top-level windows
-// and adds a `limits` array for session/weekly and server-supplied model scopes.
+// The usage response keeps the named top-level windows and adds a `limits` array for session/weekly and server-supplied model scopes.
 // Prefer limits[] for overlapping session/week rows, while preserving the
 // named windows and every valid weekly_scoped row for explicit usage surfaces.
 export function parseAnthropicUsage(data: Record<string, unknown>): AnthropicUsage {

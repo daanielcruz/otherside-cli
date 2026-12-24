@@ -58,6 +58,8 @@ export async function runWorkflowVm(
       durationMs: Date.now() - startedAt,
       error: shortErrorStack(error),
     };
+  } finally {
+    context.timers.dispose();
   }
 }
 

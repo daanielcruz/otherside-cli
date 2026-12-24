@@ -11,6 +11,7 @@ interface Input {
   filePath?: unknown;
   line?: unknown;
   character?: unknown;
+  query?: unknown;
 }
 
 const VALID_OPS = new Set([
@@ -86,7 +87,9 @@ export const LSP: ToolHandler = {
           raw = await server.request("textDocument/documentSymbol", { textDocument });
           break;
         case "workspaceSymbol":
-          raw = await server.request("workspace/symbol", { query: "" });
+          raw = await server.request("workspace/symbol", {
+            query: typeof args.query === "string" ? args.query : "",
+          });
           break;
         case "goToImplementation":
           raw = await server.request("textDocument/implementation", { textDocument, position });

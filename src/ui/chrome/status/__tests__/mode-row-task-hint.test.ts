@@ -1,21 +1,9 @@
-import { afterAll, afterEach, beforeEach, describe, expect, it } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import chalk from "chalk";
-
-// Tasks persist under the config root, so this suite runs against a disposable one.
-const CONFIG_DIR = mkdtempSync(join(tmpdir(), "otherside-mode-hint-"));
-const PREVIOUS_CONFIG_DIR = process.env.OTHERSIDE_CONFIG_DIR;
-process.env.OTHERSIDE_CONFIG_DIR = CONFIG_DIR;
-
-const { clear: clearTasks, create: createTask } = await import(
-  "@/engine/background/tasks/index.ts"
-);
-const { registerAllProviders } = await import("@/engine/providers/bootstrap.ts");
-const { appStore, dispatch } = await import("@/store/app-store/index.ts");
-const { stripAnsi } = await import("@/terminal-runtime/text/presentation-sequences.js");
-const { StringViewStatusBar } = await import("@/ui/chrome/status/string-view-status-bar.ts");
+import { registerAllProviders } from "@/engine/providers/bootstrap.ts";
+import { appStore, dispatch } from "@/store/app-store/index.ts";
+import { stripAnsi } from "@/terminal-runtime/text/presentation-sequences.js";
+import { StringViewStatusBar } from "@/ui/chrome/status/string-view-status-bar.ts";
 
 const originalColorLevel = chalk.level;
 const initialAppState = appStore.getState();
@@ -33,22 +21,14 @@ beforeEach(() => {
       effort: "high",
       fastMode: false,
       permissionMode: "yolo",
-      orchestrationMode: "disabled",
+      multiProvider: false,
     },
   });
-  clearTasks();
 });
 
 afterEach(() => {
-  clearTasks();
   appStore.setState(() => initialAppState);
   chalk.level = originalColorLevel;
-});
-
-afterAll(() => {
-  if (PREVIOUS_CONFIG_DIR === undefined) delete process.env.OTHERSIDE_CONFIG_DIR;
-  else process.env.OTHERSIDE_CONFIG_DIR = PREVIOUS_CONFIG_DIR;
-  rmSync(CONFIG_DIR, { recursive: true, force: true });
 });
 
 function modeRow(): string {
@@ -56,22 +36,7 @@ function modeRow(): string {
 }
 
 describe("the mode row's trailing hint", () => {
-  it("reminds about mode cycling while there are no tasks", () => {
-    expect(modeRow()).toContain("shift+tab to cycle");
-    expect(modeRow()).not.toContain("ctrl+t");
-  });
-
-  // The mode row's tail belongs to the mode cycle: tasks never displace it, because
-  // the shortcut that opens them announces itself beside the next task instead.
-  it("keeps the mode cycle even once tasks exist", () => {
-    createTask({ subject: "audit the emitter", description: "" });
-    expect(modeRow()).toContain("shift+tab to cycle");
-    expect(modeRow()).not.toContain("ctrl+t");
-  });
-
-  it("keeps the mode cycle while the list is open", () => {
-    createTask({ subject: "audit the emitter", description: "" });
-    dispatch({ type: "view/setTasksExpanded", value: true });
+  it("reminds about mode cycling", () => {
     expect(modeRow()).toContain("shift+tab to cycle");
     expect(modeRow()).not.toContain("ctrl+t");
   });

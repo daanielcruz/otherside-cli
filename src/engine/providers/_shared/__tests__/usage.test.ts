@@ -21,20 +21,59 @@ function contextTotal(event: ReturnType<typeof usageFromAnthropic>): number {
 }
 
 describe("disjoint prompt counters", () => {
-  test("keeps the fresh share the upstream reported", () => {
+  test("preserves mixed cache lifetimes without counting writes twice", () => {
     const event = usageFromAnthropic({
       input_tokens: 2,
       output_tokens: 40,
       cache_creation_input_tokens: 1022,
+      cache_creation: { ephemeral_5m_input_tokens: 22, ephemeral_1h_input_tokens: 1000 },
       cache_read_input_tokens: 863_576,
     });
-    expect(event).toMatchObject({
+    expect(event).toStrictEqual({
       kind: "usage",
       inputTokens: 2,
+      outputTokens: 40,
       cacheCreationInputTokens: 1022,
+      cacheCreation5mInputTokens: 22,
+      cacheCreation1hInputTokens: 1000,
       cacheReadInputTokens: 863_576,
     });
     expect(contextTotal(event)).toBe(864_600);
+  });
+
+  test("leaves aggregate-only usage unchanged", () => {
+    expect(usageFromAnthropic({ cache_creation_input_tokens: 300 })).toStrictEqual({
+      kind: "usage",
+      cacheCreationInputTokens: 300,
+    });
+  });
+
+  test("preserves explicit zero without inferring the missing lifetime or total", () => {
+    expect(usageFromAnthropic({ cache_creation: { ephemeral_5m_input_tokens: 0 } })).toStrictEqual({
+      kind: "usage",
+      cacheCreation5mInputTokens: 0,
+    });
+  });
+
+  test("validates each lifetime independently and keeps the reported total", () => {
+    const event = usageFromAnthropic({
+      cache_creation_input_tokens: 100,
+      cache_creation: { ephemeral_5m_input_tokens: -1, ephemeral_1h_input_tokens: 12.9 },
+    });
+    expect(event).toStrictEqual({
+      kind: "usage",
+      cacheCreationInputTokens: 100,
+      cacheCreation1hInputTokens: 12,
+    });
+  });
+
+  test("ignores invalid cache details without creating empty usage events", () => {
+    const cacheCreation = { ephemeral_5m_input_tokens: "10", ephemeral_1h_input_tokens: Infinity };
+    expect(usageFromAnthropic({ cache_creation: cacheCreation })).toBeNull();
+    expect(usageFromAnthropic({ output_tokens: 3, cache_creation: cacheCreation })).toStrictEqual({
+      kind: "usage",
+      outputTokens: 3,
+    });
   });
 
   test("reads a cache miss as the whole prompt", () => {
@@ -98,6 +137,20 @@ describe("the other prompt-total wires agree", () => {
     });
     expect(event).toMatchObject({ inputTokens: 1007, cacheReadInputTokens: 314_112 });
     expect(contextTotal(event)).toBe(315_119);
+  });
+
+  test("openai responses split the prompt into fresh, cache-written and cache-read tokens", () => {
+    const event = usageFromOpenAi({
+      input_tokens: 12_000,
+      output_tokens: 40,
+      input_tokens_details: { cached_tokens: 8_000, cache_write_tokens: 3_000 },
+    });
+    expect(event).toMatchObject({
+      inputTokens: 1_000,
+      cacheCreationInputTokens: 3_000,
+      cacheReadInputTokens: 8_000,
+    });
+    expect(contextTotal(event)).toBe(12_000);
   });
 
   test("gemini reduces by its cached content counter", () => {

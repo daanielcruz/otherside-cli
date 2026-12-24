@@ -1,6 +1,6 @@
 import { existsSync, mkdirSync, rmSync } from "node:fs";
 import { join } from "node:path";
-import { interruptIsClaimed } from "@/kernel/std/proc/interrupt-claim.ts";
+import { installProcessSignalHandlers } from "@/kernel/std/proc/process-shutdown.ts";
 
 const TMPDIR_PREFIX = "otherside";
 let cachedTmpdir: string | null = null;
@@ -21,15 +21,7 @@ function registerCleanupOnce(path: string): void {
     } catch {}
   };
   process.on("exit", cleanup);
-  process.on("SIGINT", () => {
-    if (interruptIsClaimed()) return;
-    cleanup();
-    process.exit(130);
-  });
-  process.on("SIGTERM", () => {
-    cleanup();
-    process.exit(143);
-  });
+  installProcessSignalHandlers();
 }
 
 export function getSandboxTmpdir(): string {

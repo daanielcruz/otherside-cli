@@ -1,8 +1,9 @@
 import { afterEach, describe, expect, it } from "bun:test";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { initializeDevtools, providerEndpoint, resetDevtoolsForTest } from "@/devtools/config.ts";
+import { removeScratch } from "@/kernel/std/testing/remove-scratch.ts";
 
 const originalConfig = process.env.OTHERSIDE_DEVTOOLS_CONFIG;
 const roots: string[] = [];
@@ -18,9 +19,9 @@ function config(value: unknown): string {
 afterEach(() => {
   if (originalConfig === undefined) delete process.env.OTHERSIDE_DEVTOOLS_CONFIG;
   else process.env.OTHERSIDE_DEVTOOLS_CONFIG = originalConfig;
-  delete process.env.OTHERSIDE_RENDER_DIAG;
+  delete process.env.OTHERSIDE_DEBUG_REPAINTS;
   resetDevtoolsForTest();
-  for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
+  for (const root of roots.splice(0)) removeScratch(root);
 });
 
 describe("central devtools config", () => {
@@ -36,7 +37,7 @@ describe("central devtools config", () => {
   it("applies declared diagnostics and provider endpoints", () => {
     process.env.OTHERSIDE_DEVTOOLS_CONFIG = config({
       version: 1,
-      environment: { OTHERSIDE_RENDER_DIAG: "1" },
+      environment: { OTHERSIDE_DEBUG_REPAINTS: "1" },
       providers: {
         codex: {
           responses: "https://127.0.0.1:8443/responses",
@@ -48,7 +49,7 @@ describe("central devtools config", () => {
     });
     resetDevtoolsForTest();
     initializeDevtools();
-    expect(process.env.OTHERSIDE_RENDER_DIAG).toBe("1");
+    expect(process.env.OTHERSIDE_DEBUG_REPAINTS).toBe("1");
     expect(providerEndpoint("codex", "responses", "fallback")).toBe(
       "https://127.0.0.1:8443/responses",
     );
@@ -59,6 +60,17 @@ describe("central devtools config", () => {
     expect(providerEndpoint("codex", "voiceCalls", "fallback")).toBe(
       "https://127.0.0.1:8443/voice/calls",
     );
+  });
+
+  it("accepts an isolated completion endpoint for opencode-go", () => {
+    const endpoint = "http://127.0.0.1:18443/chat/completions";
+    process.env.OTHERSIDE_DEVTOOLS_CONFIG = config({
+      version: 1,
+      providers: { "opencode-go": { messages: endpoint } },
+    });
+    resetDevtoolsForTest();
+    initializeDevtools();
+    expect(providerEndpoint("opencode-go", "messages", "fallback")).toBe(endpoint);
   });
 
   it("rejects credential-like environment overrides", () => {

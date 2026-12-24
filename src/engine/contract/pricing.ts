@@ -23,7 +23,7 @@ const TABLE: PricingTable = {
     modelId.includes("fast") || modelId.includes("code")
       ? { inputPerM: 0.2, outputPerM: 0.5, cachedInputPerM: 0.05, currency: "USD" }
       : { inputPerM: 3, outputPerM: 15, cachedInputPerM: 0.75, currency: "USD" },
-  glm: (modelId) => {
+  zai: (modelId) => {
     if (modelId.includes("flash")) {
       return { inputPerM: 0, outputPerM: 0, cachedInputPerM: 0, currency: "USD" };
     }

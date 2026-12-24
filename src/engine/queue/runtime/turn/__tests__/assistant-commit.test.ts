@@ -2,6 +2,7 @@ import { describe, expect, it } from "bun:test";
 import { commitAssistantMessage } from "@/engine/queue/runtime/turn/assistant-commit.ts";
 import { TurnAttempt } from "@/engine/queue/runtime/turn/attempt.ts";
 import type { AgentDeps } from "@/engine/queue/runtime/turn/types.ts";
+import { countTokensWithEstimates } from "@/engine/session/compact/token-count.ts";
 import type { ContentBlock, Message } from "@/kernel/std/types/message.ts";
 
 const SIGNATURE = "G".repeat(420);
@@ -64,6 +65,44 @@ describe("commitAssistantMessage thinking provenance", () => {
   });
 });
 
+describe("hosted search context", () => {
+  it.each([
+    ["xai", 41_288],
+    ["anthropic", 44_254],
+  ] as const)("anchors %s context without losing subsequent local results", (provider, expected) => {
+    const session = { messages: [] as Message[] };
+    const usage = {
+      inputTokens: 10_342,
+      outputTokens: 554,
+      cacheReadInputTokens: 97_664,
+      cacheCreationInputTokens: 0,
+      contextTokens: 41_288,
+    };
+    commitAssistantMessage(
+      depsWithBroker(provider, "test", session),
+      attemptWith({
+        text: "answer",
+        usage,
+        hostedTools: [
+          {
+            id: "search",
+            name: "WebSearch",
+            input: {},
+            result: { content: "x".repeat(8898), isError: false },
+          },
+        ],
+      }),
+    );
+    expect(countTokensWithEstimates(session.messages, usage)).toBe(expected);
+    expect(session.messages.filter((message) => message.usage)).toHaveLength(1);
+    session.messages.push({
+      role: "user",
+      content: [{ type: "tool_result", tool_use_id: "local", content: "x".repeat(30) }],
+    });
+    expect(countTokensWithEstimates(session.messages, usage)).toBe(expected + 10);
+  });
+});
+
 describe("a restarted attempt carries nothing forward", () => {
   it("clears every field the commit reads", () => {
     const attempt = attemptWith({
@@ -71,6 +110,14 @@ describe("a restarted attempt carries nothing forward", () => {
       thinking: "partial reasoning",
       thinkingSignature: SIGNATURE,
       toolCalls: [{ id: "t1", name: "Read", input: {} }],
+      hostedTools: [
+        {
+          id: "ws-1",
+          name: "WebSearch",
+          input: { query: "release" },
+          result: { content: "sources", isError: false },
+        },
+      ],
       stopReason: "tool_calls",
       refusalExplanation: "no",
       messageId: "m1",

@@ -1,5 +1,10 @@
-import { accountFingerprint } from "@/engine/providers/_shared/account-identity.ts";
-import type { ContentBlock, Message } from "@/kernel/std/types/message.ts";
+import { producedAccount } from "@/engine/accounts/session-sign-in.ts";
+import {
+  assistantTextBlocksFromRuns,
+  type ContentBlock,
+  type Message,
+  responseMessages,
+} from "@/kernel/std/types/message.ts";
 import type { TurnAttempt } from "./attempt.ts";
 import type { AgentDeps } from "./types.ts";
 
@@ -17,7 +22,9 @@ export function commitAssistantMessage(deps: AgentDeps, attempt: TurnAttempt): v
   const brokerState = deps.broker.read();
   const provider = attempt.producedProvider ?? brokerState.provider;
   const model = attempt.producedModel ?? brokerState.model;
-  const account = accountFingerprint(provider);
+  const account =
+    attempt.producedAccount ??
+    producedAccount({ sessionId: deps.session.id, cwd: deps.session.storageCwd }, provider);
   const blocks: ContentBlock[] = [];
   if (thinking.length > 0 || thinkingSignature.length > 0) {
     const block: Extract<ContentBlock, { type: "thinking" }> = {
@@ -30,8 +37,10 @@ export function commitAssistantMessage(deps: AgentDeps, attempt: TurnAttempt): v
     if (account) block.producedAccount = account;
     blocks.push(block);
   }
-  if (text.trim().length > 0) blocks.push({ type: "text", text });
-  for (const c of toolCalls) {
+  if (text.trim().length > 0) {
+    blocks.push(...assistantTextBlocksFromRuns(attempt.committedTextRuns(), text));
+  }
+  for (const c of [...attempt.hostedTools, ...toolCalls]) {
     blocks.push({ type: "tool_use", id: c.id, name: c.name, input: c.input });
   }
   if (blocks.length === 0) return;
@@ -47,5 +56,5 @@ export function commitAssistantMessage(deps: AgentDeps, attempt: TurnAttempt): v
   if (account) msg.producedAccount = account;
   if (attempt.usage) msg.usage = attempt.usage;
   if (attempt.requestId) msg.requestId = attempt.requestId;
-  deps.session.messages.push(msg);
+  deps.session.messages.push(...responseMessages(msg, attempt.hostedTools));
 }

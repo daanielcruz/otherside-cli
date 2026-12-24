@@ -2,10 +2,12 @@ import { existsSync } from "node:fs";
 import { copyFile, cp, mkdir, rename, rm, stat } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { setTaskOutputSession } from "@/engine/background/tasks/output-files.ts";
+import { invalidateGitStatus } from "@/engine/queue/runtime/git-status.ts";
 import { resetSandboxState } from "@/engine/sandbox/manager.ts";
 import { currentGitBranch, sessionPathForCwd } from "@/engine/session/paths.ts";
 import type { Session } from "@/engine/session/record/state.ts";
-import { registerSession, touchSession } from "@/engine/session/registry.ts";
+import { touchSession } from "@/engine/session/registry.ts";
+import { clearSessionOpening } from "@/engine/translator/opening.ts";
 import { renderMemorySection } from "@/harness/core/memory-section.ts";
 import { isEnvTruthy } from "@/kernel/std/proc/env.ts";
 import { setTrackedCwd } from "@/kernel/std/state/cwd-state.ts";
@@ -43,7 +45,7 @@ async function renameWithFallback(from: string, to: string): Promise<void> {
 /**
  * Relocate the on-disk transcript when the session project identity changes.
  * Keeps storage under the new cwd project slug so resume from the destination
- * can find the session. Never process.chdir().
+ * can find the session.
  */
 export async function moveSessionTranscript(session: Session, newCwd: string): Promise<boolean> {
   const oldCwd = session.storageCwd;
@@ -56,6 +58,21 @@ export async function moveSessionTranscript(session: Session, newCwd: string): P
     return true;
   }
 
+  const moved = await moveTranscriptFiles(oldPath, newPath, session.id);
+  session.storageCwd = newCwd;
+  return moved;
+}
+
+/**
+ * Moves a transcript and the folder kept beside it under its session id from
+ * one project directory to another. Says whether the transcript is no longer
+ * at `oldPath`.
+ */
+export async function moveTranscriptFiles(
+  oldPath: string,
+  newPath: string,
+  sessionId: string,
+): Promise<boolean> {
   await mkdir(dirname(newPath), { recursive: true, mode: 0o700 });
 
   let fileMoved = false;
@@ -72,8 +89,8 @@ export async function moveSessionTranscript(session: Session, newCwd: string): P
     }
   }
 
-  const oldSessionDir = join(dirname(oldPath), session.id);
-  const newSessionDir = join(dirname(newPath), session.id);
+  const oldSessionDir = join(dirname(oldPath), sessionId);
+  const newSessionDir = join(dirname(newPath), sessionId);
   if (existsSync(oldSessionDir)) {
     try {
       await renameWithFallback(oldSessionDir, newSessionDir);
@@ -82,7 +99,6 @@ export async function moveSessionTranscript(session: Session, newCwd: string): P
     }
   }
 
-  session.storageCwd = newCwd;
   return fileMoved || !existsSync(oldPath);
 }
 
@@ -90,7 +106,7 @@ function formatMemoryForMove(dir: string): string {
   if (isEnvTruthy(process.env.OTHERSIDE_DISABLE_PROJECT_MEMORY)) return "";
   try {
     const files = collectMemoryFiles(dir).filter(
-      (f) => f.scope === "project" || f.scope === "nested",
+      (f) => f.scope === "project" || f.scope === "local",
     );
     if (files.length === 0) return "";
     return renderMemorySection(files) ?? "";
@@ -100,9 +116,11 @@ function formatMemoryForMove(dir: string): string {
 }
 
 /**
- * Apply a session working-directory change without process.chdir().
- * Updates active cwd, tracked shell cwd, optional transcript storage home,
- * git branch, task output root, registry, and sandbox state for the destination.
+ * Move the whole session to another directory: the process working directory,
+ * the session and shell cwd, the transcript's storage home, git branch, task
+ * output root, registry, and sandbox state. Everything that resolves a path from
+ * the process directory (settings, permission roots, file mentions, diff, MCP
+ * config) follows from the chdir; a transcript that cannot move undoes it.
  */
 export async function relocateSession(
   session: Session,
@@ -118,17 +136,23 @@ export async function relocateSession(
     session.worktree = null;
   }
 
+  const prevProcessCwd = process.cwd();
+  process.chdir(dir);
+
   let transcriptRelocated = true;
   try {
     transcriptRelocated = await moveSessionTranscript(session, dir);
   } catch (err) {
-    // Roll back storage identity if the move failed.
+    // Roll back storage identity and the process directory if the move failed.
     session.storageCwd = prevStorage;
     session.worktree = prevWorktree;
+    process.chdir(prevProcessCwd);
     throw err;
   }
 
   session.cwd = dir;
+  clearSessionOpening(session.id);
+  invalidateGitStatus();
   setTrackedCwd(dir);
   resetSandboxState();
 
@@ -137,14 +161,14 @@ export async function relocateSession(
   else delete session.gitBranch;
 
   setTaskOutputSession({ sessionId: session.id, cwd: dir });
-  registerSession(session.id, dir);
   touchSession(session.id, dir);
 
   const moveSource = source === "cd_command" ? "via /cd" : "by the user";
   const modelMessageCore =
     `The session's working directory has changed to ${dir} (${moveSource}). ` +
     `The environment block at the start of this conversation still names the previous directory — that information is stale. ` +
-    `All tool calls and relative paths now resolve from ${dir}.`;
+    `All tool calls and relative paths now resolve from ${dir}. ` +
+    `Project settings (permission rules, hooks), project MCP servers, and project skills now come from ${dir}.`;
   const mds = formatMemoryForMove(dir);
   return {
     modelMessage: mds ? `${modelMessageCore}\n\n${mds}` : modelMessageCore,

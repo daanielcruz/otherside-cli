@@ -1,5 +1,6 @@
 import { resolveConfig } from "@/kernel/config/resolver.ts";
-import type { McpServerConfig, McpServerPolicyEntry } from "@/kernel/mcp/index.ts";
+import type { McpServerConfig, McpServerPolicyEntry } from "@/kernel/mcp/protocol/types.ts";
+import { expandServerEnvironment } from "./server-config.ts";
 
 function isNamePolicyEntry(entry: McpServerPolicyEntry): entry is { serverName: string } {
   return "serverName" in entry;
@@ -53,7 +54,8 @@ export function isMcpServerDenied(
     return true;
   }
   if (!server) return false;
-  const command = serverCommandArgv(server);
+  const expanded = expandServerEnvironment(server);
+  const command = serverCommandArgv(expanded);
   if (
     command &&
     denied.some(
@@ -62,7 +64,7 @@ export function isMcpServerDenied(
   ) {
     return true;
   }
-  const url = getServerUrl(server);
+  const url = getServerUrl(expanded);
   if (
     url &&
     denied.some((entry) => isUrlPolicyEntry(entry) && urlMatchesPattern(url, entry.serverUrl))
@@ -86,13 +88,14 @@ export function isMcpServerPermittedByPolicy(
   serverName: string,
   server?: McpServerConfig,
 ): boolean {
-  if (isMcpServerDenied(cwd, serverName, server)) return false;
+  const expanded = server ? expandServerEnvironment(server) : undefined;
+  if (isMcpServerDenied(cwd, serverName, expanded)) return false;
   const allowed = resolveConfig(cwd).allowedMcpServers;
   if (!allowed) return true;
   if (allowed.length === 0) return false;
 
-  const command = server ? serverCommandArgv(server) : null;
-  const url = server ? getServerUrl(server) : null;
+  const command = expanded ? serverCommandArgv(expanded) : null;
+  const url = expanded ? getServerUrl(expanded) : null;
 
   if (command) {
     if (allowed.some(isCommandPolicyEntry)) {

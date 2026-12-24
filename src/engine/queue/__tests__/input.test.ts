@@ -1,10 +1,12 @@
 import { describe, expect, it } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { registerAllProviders } from "@/engine/providers/bootstrap.ts";
 import * as registry from "@/engine/providers/registry.ts";
 import { resolveNonVisionImageBlocks } from "@/engine/queue/turn/input.ts";
+import { DEFAULT_CONFIG } from "@/kernel/config/config.ts";
+import { removeScratch } from "@/kernel/std/testing/remove-scratch.ts";
 import type { ContentBlock, Message } from "@/kernel/std/types/message.ts";
 
 registerAllProviders();
@@ -17,16 +19,16 @@ const imageBlock: ContentBlock = {
 const baseInput = {
   text: "[Image #1]",
   session: { id: "sess-test", cwd: "/tmp" },
-  imageParserProvider: undefined,
+  config: DEFAULT_CONFIG,
 };
 
 describe("resolveNonVisionImageBlocks", () => {
-  it("passes image through unchanged for glm (paste path uses server-side analyze_image)", async () => {
+  it("passes image through unchanged for zai (paste path uses server-side analyze_image)", async () => {
     const blocks = await resolveNonVisionImageBlocks({
       ...baseInput,
       blocks: [{ type: "text", text: "descreva" }, imageBlock],
       turnState: {
-        provider: "glm",
+        provider: "zai",
         model: "glm-5.2",
         effort: "high",
         permissionMode: "default",
@@ -105,7 +107,7 @@ describe("resolveNonVisionImageBlocks", () => {
       } else {
         process.env.OTHERSIDE_CONFIG_DIR = savedConfigDir;
       }
-      rmSync(configDir, { recursive: true, force: true });
+      removeScratch(configDir);
     }
   });
 
@@ -114,7 +116,7 @@ describe("resolveNonVisionImageBlocks", () => {
       ...baseInput,
       blocks: [{ type: "text", text: "hello" }],
       turnState: {
-        provider: "glm",
+        provider: "zai",
         model: "glm-5.2",
         effort: null,
         permissionMode: "default",

@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, mock } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -8,6 +8,7 @@ import {
   getRoutingUsage,
   stopUsageSweepTimerForTests,
 } from "@/engine/session/usage/limits.ts";
+import { removeScratch } from "@/kernel/std/testing/remove-scratch.ts";
 import { saveFor } from "@/kernel/storage/credentials.ts";
 import { applyMinimaxQuotaWarning, fetchMinimaxUsage, parseMinimaxUsagePayload } from "../usage.ts";
 
@@ -50,7 +51,7 @@ describe("MiniMax usage", () => {
     } else {
       process.env.OTHERSIDE_CONFIG_DIR = originalConfigDir;
     }
-    rmSync(configDir, { recursive: true, force: true });
+    removeScratch(configDir);
     clearRoutingUsage("minimax");
     clearUsageLimits();
     stopUsageSweepTimerForTests();

@@ -20,13 +20,13 @@ jobs:
       matrix:
         include:
           - target: darwin-arm64
-            runs-on: macos-14
+            runs-on: macos-26
             bun-target: bun-darwin-arm64
             bun-version: canary
             rust-target: aarch64-apple-darwin
             apple-arch: arm64
           - target: darwin-x64
-            runs-on: macos-15-intel
+            runs-on: macos-26-intel
             bun-target: bun-darwin-x64
             bun-version: canary
             rust-target: x86_64-apple-darwin
@@ -49,7 +49,7 @@ jobs:
             ext: .exe
     runs-on: ${{ matrix.runs-on }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ inputs.tag || github.ref }}
 
@@ -60,7 +60,7 @@ jobs:
           bun-version: ${{ matrix.bun-version }}
 
       - name: Cache dependencies
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ~/.bun/install/cache
           key: ${{ runner.os }}-${{ runner.arch }}-bun-${{ hashFiles('bun.lock') }}
@@ -80,28 +80,25 @@ jobs:
         shell: bash
         run: rustup target add ${{ matrix.rust-target }}
 
-      - name: Build native audio addon
+      - name: Build native audio addon and audio process
         run: bun run scripts/build-native-audio.ts ${{ matrix.rust-target }}
 
-      - name: Build Apple Terminal addon
-        if: runner.os == 'macOS'
-        run: bun run scripts/build-native-apple-terminal.ts ${{ matrix.apple-arch }}
+      - name: Setup Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: native/tls-relay/go.mod
+          cache: false
 
-      - name: Verify native addon exports
+      - name: Build TLS relay
+        run: bun run scripts/build-native-tls-relay.ts
+
+      - name: Build Computer Use helper
+        if: runner.os == 'macOS'
+        run: bun run scripts/build-native-computer-use.ts ${{ matrix.apple-arch }}
+
+      - name: Verify audio addon and audio process
         timeout-minutes: 1
-        shell: bash
-        run: |
-          bun -e '
-            const audio = require("./src/engine/voice/native/audio-capture.node");
-            for (const name of ["startCapture", "stopCapture"]) {
-              if (typeof audio[name] !== "function") throw new Error(`Missing audio export: ${name}`);
-            }
-            if (process.platform === "darwin") {
-              const terminal = require("./src/platform/apple-terminal/native/apple-terminal-modifiers.node");
-              if (typeof terminal.isShiftPressed !== "function") throw new Error("Missing terminal export: isShiftPressed");
-            }
-            console.log("Native addon exports verified");
-          '
+        run: bun run scripts/verify-native-audio.ts
 
       - name: Build binary
         shell: bash
@@ -142,7 +139,7 @@ jobs:
           fi
 
       - name: Upload artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: otherside-${{ matrix.target }}
           path: |
@@ -155,12 +152,12 @@ jobs:
     needs: build
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ inputs.tag || github.ref }}
 
       - name: Download all artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           path: artifacts
 

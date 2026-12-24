@@ -5,6 +5,7 @@ import {
   mcpDeclarationsForDef,
 } from "@/engine/background/subagents/fork/declarations.ts";
 import { agentSpawnDepth } from "@/engine/background/subagents/fork/spawn-depth.ts";
+import { toolAvailableForRoute } from "@/engine/tools/index.ts";
 import * as toolRegistry from "@/engine/tools/registry.ts";
 import type { ProviderToolDeclaration } from "@/engine/translator/index.ts";
 import { isMcpToolName } from "@/kernel/mcp/index.ts";
@@ -68,7 +69,7 @@ export function resolveDefaultAllowSetForFork(kind: AgentKind, ctx: RequestConte
       spawnDepth: agentSpawnDepth(ctx),
       mcpToolNames: registryNames.filter(isMcpToolName),
       skillToolNames: registryNames.filter(isSkillToolName),
-    }),
+    }).filter((name) => toolAvailableForRoute(name, ctx)),
   );
 }
 
@@ -85,7 +86,7 @@ export function resolveAllowSetForFork(
     mcpToolNames: registryNames.filter(isMcpToolName),
     skillToolNames: registryNames.filter(isSkillToolName),
   });
-  const allow = new Set(pool);
+  const allow = new Set(pool.filter((name) => toolAvailableForRoute(name, ctx)));
   if (def.tools?.kind === "list") {
     const explicit = new Set(def.tools.tools.map(baseToolName));
     for (const name of [...allow]) {

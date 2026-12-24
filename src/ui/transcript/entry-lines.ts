@@ -1,11 +1,13 @@
 import {
-  asTaskStopCause,
   buildAgentSummary,
+  buildAgentWaitingSummary,
   buildBashSummary,
+  buildComputerUseSummary,
+  buildMcpCallSummary,
+  buildMonitorSummary,
   buildWorkflowSummary,
-  type TaskNotificationStatus,
-  type TaskStopCause,
 } from "@/engine/background/tasks/notification.ts";
+import { goalVerdictHeadline, goalVerdictStats } from "@/engine/queue/runtime/goal-verdict.ts";
 import {
   INTERRUPTED_FEEDBACK,
   isInterruptionMessage,
@@ -13,35 +15,65 @@ import {
 import type { SkillProgressItem } from "@/engine/session/record/types.ts";
 import { get as getSkill } from "@/engine/skills/registry.ts";
 import { getDisplayPath } from "@/kernel/std/fs/paths.ts";
+import {
+  parseServerBuiltinToolSegments,
+  type ServerBuiltinToolSegment,
+} from "@/kernel/std/text/markdown.ts";
+import type { GoalVerdict, GoalVerdictOutcome } from "@/kernel/std/types/goal-verdict.ts";
 import { wrapProse } from "@/terminal-runtime/text/ansi-wrap.js";
 import { stringWidth } from "@/terminal-runtime/text/cell-width.js";
 import { renderTextWithStyles } from "@/terminal-runtime/text/color-codes.js";
-import { Color, Glyph, GUTTER_CONT, GUTTER_HEAD } from "@/ui/theme/theme.ts";
+import { Color, type ColorValue, Glyph, GUTTER_CONT, GUTTER_HEAD } from "@/ui/theme/theme.ts";
 import { formatDurationMs } from "@/ui/transcript/agent-chip-data.ts";
+import { agentMessageLines } from "@/ui/transcript/agent-message-lines.ts";
 import {
   demoteThinkingHeadlines,
-  imageRefLink,
-  withReportLink,
+  imageRows,
+  withFilePathLinks,
   withUrlLinks,
 } from "@/ui/transcript/entry-text.ts";
 import { renderMarkdownLines } from "@/ui/transcript/markdown/string-view-markdown.ts";
+import { isMcpCallEntry, mcpCallGroupLines } from "@/ui/transcript/mcp-call-group.ts";
 import { colorFor, prefixFor } from "@/ui/transcript/message-presentation.ts";
 import {
   EXPAND_OUTPUT_HINT,
   foldOutputRows,
+  readingOf,
   type TranscriptPresentation,
   wrapOutputRows,
 } from "@/ui/transcript/presentation.ts";
+import { buildSkillCompletionSummary } from "@/ui/transcript/records/skill-completion.ts";
 import type { SettledEntry } from "@/ui/transcript/settled-entry.ts";
+import {
+  spokenEntryAttaches,
+  spokenEntryLines,
+  spokenTaskEntryLines,
+} from "@/ui/transcript/spoken-lines.ts";
 import { RATE_LIMIT_PATTERN } from "@/ui/transcript/stream/retry.ts";
-import { formatToolLines, formatToolPayloadLines } from "@/ui/transcript/string-view-tool.ts";
+import {
+  formatBashRunningRows,
+  formatToolLines,
+  formatToolPayloadLines,
+  type ToolEntryData,
+} from "@/ui/transcript/string-view-tool.ts";
+import { parseTaskNotice, type TaskNoticeData } from "@/ui/transcript/task-notice-data.ts";
 import {
   bashHeaderCommand,
   displayNameFor,
   resolveArgBody,
   resolveArgSegments,
 } from "@/ui/transcript/tool-render/args.ts";
-import { collapseLongUserMessage, userMessageLines } from "@/ui/transcript/user-message-text.ts";
+import {
+  compactTitleLimit,
+  toolTitleRows,
+  WHOLE_TITLE,
+} from "@/ui/transcript/tool-render/title.ts";
+import {
+  foldUserMessage,
+  hiddenLinesDividerParts,
+  userBandRow,
+  userMessageLines,
+} from "@/ui/transcript/user-message-text.ts";
 
 const ASSISTANT_GUTTER = `${Glyph.bullet} `;
 const ASSISTANT_GUTTER_WIDTH = 2;
@@ -58,24 +90,48 @@ export function renderSettledEntries(
   const columns = Math.max(1, width);
   const lines: string[] = [];
   let previous: SettledEntry | undefined;
-  for (const entry of entries) {
-    if (!isPresented(entry, presentation)) continue;
+  let groupedThrough = -1;
+  for (const [index, entry] of entries.entries()) {
+    if (index <= groupedThrough || !isPresented(entry, presentation)) continue;
+    if (presentation === "compact" && isMcpCallEntry(entry)) {
+      const group = [entry];
+      for (let next = index + 1; next < entries.length; next++) {
+        const call = entries[next];
+        if (!isMcpCallEntry(call)) break;
+        group.push(call);
+      }
+      groupedThrough = index + group.length - 1;
+      lines.push("", ...mcpCallGroupLines(group, columns));
+      previous = group.at(-1);
+      continue;
+    }
     if (entry.kind === "skill" && previous === undefined) {
       previous = precedingEntries.findLast((preceding) => isPresented(preceding, presentation));
     }
-    if (!attachesToPreviousBlock(entry, previous)) lines.push("");
-    lines.push(...entryLines(entry, columns, presentation));
+    const rendered = entryLines(entry, columns, presentation);
+    if (rendered.length === 0) continue;
+    if (!attachesToPreviousBlock(entry, presentation, previous)) lines.push("");
+    lines.push(...rendered);
     previous = entry;
   }
   return lines;
 }
 
 function isPresented(entry: SettledEntry, presentation: TranscriptPresentation): boolean {
+  if (entry.shownIn !== undefined && entry.shownIn !== readingOf(presentation)) return false;
+  if (entry.kind === "voice_line") return presentation === "detailed";
   return entry.kind !== "thinking" || entry.detailOnly !== true || presentation === "detailed";
 }
 
-function attachesToPreviousBlock(entry: SettledEntry, previous?: SettledEntry): boolean {
+function attachesToPreviousBlock(
+  entry: SettledEntry,
+  presentation: TranscriptPresentation,
+  previous?: SettledEntry,
+): boolean {
   if (entry.kind === "command_output") return true;
+  if (entry.kind === "spoken" || entry.kind === "spoken_task") {
+    return spokenEntryAttaches(entry, presentation);
+  }
   if (entry.kind === "system") return isInterruptionMessage(entry.text);
   if (entry.kind !== "skill" || previous?.kind !== "user" || entry.skillName === undefined) {
     return false;
@@ -95,15 +151,17 @@ export function entryLines(
     case "user":
       return userEntryLines(entry, width, presentation);
     case "assistant":
-      return assistantEntryLines(entry, width);
+      return assistantEntryLines(entry, width, presentation);
     case "tool":
+      if (presentation === "compact" && isMcpCallEntry(entry))
+        return mcpCallGroupLines([entry], width);
       return formatToolLines(entry.data, width, presentation);
     case "thinking":
       return thinkingEntryLines(entry.text, width);
     case "system":
       return systemEntryLines(entry, width, presentation);
     case "api_error":
-      return errorEntryLines(entry.text, width, "  !  ", presentation);
+      return errorEntryLines(entry.text, width, ASSISTANT_GUTTER, presentation);
     case "bash_input":
       return bashInputEntryLines(entry, width, presentation);
     case "slash_error":
@@ -118,10 +176,22 @@ export function entryLines(
       return askAnswerEntryLines(entry, width);
     case "task_notice":
       return taskNoticeEntryLines(entry, width);
+    case "agent_message":
+      return agentMessageLines(entry.message, width, presentation, entry.conversation);
+    case "goal_status":
+      return goalStatusEntryLines(entry.verdict, width, presentation);
+    case "instructions_loaded":
+      return instructionsLoadedEntryLines(entry.displayPath, width);
+    case "voice_line":
+      return voiceLineEntryLines(entry.speaker, entry.text, width);
     case "skill":
       return skillEntryLines(entry, width, presentation);
     case "compaction":
       return compactionEntryLines(entry, width);
+    case "spoken":
+      return spokenEntryLines(entry, width, presentation);
+    case "spoken_task":
+      return spokenTaskEntryLines(entry, width);
     case "compact_done":
       return plainEntryLines(
         entry.text,
@@ -194,6 +264,24 @@ function errorEntryLines(
   return rows;
 }
 
+function voiceLineEntryLines(speaker: string, text: string, width: number): string[] {
+  const columns = Math.max(1, width);
+  return `${speaker} (voice): ${text}`
+    .replace(/\r\n/g, "\n")
+    .split("\n")
+    .flatMap((line) => wrapProse(line, columns))
+    .map((row) => renderTextWithStyles(row, { color: Color.muted }));
+}
+
+function instructionsLoadedEntryLines(displayPath: string, width: number): string[] {
+  const text =
+    renderTextWithStyles("Loaded ", { dim: true }) +
+    renderTextWithStyles(displayPath, { dim: true, bold: true });
+  const prefix = `${Glyph.lozenge} `;
+  const body = wrapProse(text, Math.max(1, width - stringWidth(prefix)));
+  return prefixBodyRows(prefix, { dim: true }, body);
+}
+
 // The compaction mark always carries its restored-file list: it is the receipt of
 // what survived the compact, not foldable tool output.
 function compactionEntryLines(
@@ -237,7 +325,30 @@ function bashInputEntryLines(
     });
     return `${index === 0 ? prefix : "  "}${body}`;
   });
-  return [...command, ...formatToolPayloadLines(entry.payload, entry.status, width, presentation)];
+  const payload = formatToolPayloadLines(
+    entry.payload,
+    entry.status,
+    width,
+    presentation,
+    false,
+    "shell",
+  );
+  // A command still running reads like a running Bash call: its elapsed time
+  // until it prints, then the key that moves it to the background.
+  const running =
+    entry.elapsedMs !== undefined
+      ? formatBashRunningRows(
+          {
+            name: "Bash",
+            args: null,
+            status: entry.status,
+            payload: entry.payload,
+            elapsedMs: entry.elapsedMs,
+          },
+          payload.length > 0,
+        )
+      : [];
+  return [...command, ...payload, ...running];
 }
 
 function retryEntryLines(entry: Extract<SettledEntry, { kind: "retry" }>, width: number): string[] {
@@ -249,7 +360,7 @@ function retryEntryLines(entry: Extract<SettledEntry, { kind: "retry" }>, width:
   const detail =
     remainingSeconds > 0
       ? `Retrying in ${remainingSeconds}s · attempt ${metadata.attempt}/${metadata.maxAttempts}`
-      : `Retrying · attempt ${metadata.attempt}/${metadata.maxAttempts}`;
+      : `Retrying… · attempt ${metadata.attempt}/${metadata.maxAttempts}`;
   return [
     ...plainEntryLines(headline, width, GUTTER_HEAD, Color.error, Color.error),
     ...plainEntryLines(detail, width, GUTTER_CONT, Color.muted, Color.muted),
@@ -313,15 +424,34 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
-interface TaskNoticeData {
-  taskKind: "agent" | "shell" | "workflow";
-  status: TaskNotificationStatus;
-  description: string;
-  durationMs: number;
-  exitCode?: number;
-  error?: string;
-  taskId?: string;
-  stopCause?: TaskStopCause;
+const EVERY_AGENT_STOPPED_TEXT = "All background agents stopped";
+
+function taskNoticeSummary(notice: TaskNoticeData): string {
+  if (notice.taskKind === "computer-use")
+    return buildComputerUseSummary(notice.status, notice.failure);
+  const options = notice.error ? { error: notice.error } : {};
+  if (notice.taskKind === "shell") {
+    return buildBashSummary(notice.description, notice.status, {
+      ...(notice.exitCode !== undefined ? { exitCode: notice.exitCode } : {}),
+      ...(notice.stopCause !== undefined ? { stopCause: notice.stopCause } : {}),
+    });
+  }
+  if (notice.taskKind === "monitor") {
+    return buildMonitorSummary(notice.description, notice.status, {
+      ...(notice.exitCode !== undefined ? { exitCode: notice.exitCode } : {}),
+      producedOutput: notice.producedOutput === true,
+    });
+  }
+  if (notice.taskKind === "workflow") {
+    return buildWorkflowSummary(notice.description, notice.status, options);
+  }
+  if (notice.taskKind === "mcp") {
+    return buildMcpCallSummary(notice.description, notice.status, {
+      ...(notice.mcpFailure !== undefined ? { mcpFailure: notice.mcpFailure } : {}),
+    });
+  }
+  if (notice.waitsOnOwnWork === true) return buildAgentWaitingSummary(notice.description);
+  return buildAgentSummary(notice.description, notice.status, options);
 }
 
 function taskNoticeEntryLines(
@@ -340,17 +470,17 @@ function taskNoticeEntryLines(
     return plainEntryLines(entry.text, width, `${Glyph.bullet} `, color, Color.text);
   }
 
-  const options = notice.error ? { error: notice.error } : {};
-  let text =
-    notice.taskKind === "shell"
-      ? buildBashSummary(notice.description, notice.status, {
-          ...(notice.exitCode !== undefined ? { exitCode: notice.exitCode } : {}),
-          ...(notice.stopCause !== undefined ? { stopCause: notice.stopCause } : {}),
-        })
-      : notice.taskKind === "workflow"
-        ? buildWorkflowSummary(notice.description, notice.status, options)
-        : buildAgentSummary(notice.description, notice.status, options);
-  if (notice.taskKind !== "shell" && notice.durationMs > 0) {
+  if (notice.everyAgentStopped === true) {
+    return plainEntryLines(
+      EVERY_AGENT_STOPPED_TEXT,
+      width,
+      `${Glyph.bullet} `,
+      Color.error,
+      Color.muted,
+    );
+  }
+  let text = taskNoticeSummary(notice);
+  if (notice.taskKind !== "shell" && notice.taskKind !== "monitor" && notice.durationMs > 0) {
     text += ` · ${formatDurationMs(notice.durationMs)}`;
   }
   if (notice.status === "killed" && notice.taskId) text += ` #${notice.taskId}`;
@@ -360,34 +490,77 @@ function taskNoticeEntryLines(
       : notice.status === "failed"
         ? Color.error
         : Color.warning;
-  return plainEntryLines(text, width, `${Glyph.bullet} `, color, Color.text);
+  return [
+    ...plainEntryLines(text, width, `${Glyph.bullet} `, color, Color.text),
+    ...commandAnswerLines(notice, width),
+  ];
 }
 
-function parseTaskNotice(text: string): TaskNoticeData | null {
-  if (!text.trimStart().startsWith("{")) return null;
-  let value: unknown;
-  try {
-    value = JSON.parse(text);
-  } catch {
-    return null;
-  }
-  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
-  const record = value as Record<string, unknown>;
-  const taskKind =
-    record.taskKind === "shell" ? "shell" : record.taskKind === "workflow" ? "workflow" : "agent";
-  const status =
-    record.status === "failed" ? "failed" : record.status === "killed" ? "killed" : "completed";
-  const stopCause = asTaskStopCause(record.stopCause);
-  return {
-    taskKind,
-    status,
-    description: typeof record.description === "string" ? record.description : "",
-    durationMs: typeof record.durationMs === "number" ? record.durationMs : 0,
-    ...(typeof record.exitCode === "number" ? { exitCode: record.exitCode } : {}),
-    ...(typeof record.error === "string" ? { error: record.error } : {}),
-    ...(typeof record.taskId === "string" ? { taskId: record.taskId } : {}),
-    ...(stopCause !== undefined ? { stopCause } : {}),
+/**
+ * A slash command's fork answers under the line that says it finished: a command
+ * that writes a report reads as its tally and report path, any other as its prose.
+ */
+function commandAnswerLines(notice: TaskNoticeData, width: number): string[] {
+  if (notice.result === undefined) return [];
+  const bodyWidth = Math.max(1, width - stringWidth(GUTTER_HEAD));
+  const summary = buildSkillCompletionSummary(notice.commandName, notice.result, false);
+  const body =
+    summary === null
+      ? renderMarkdownLines(notice.result.trim(), bodyWidth)
+      : wrapProse(
+          renderTextWithStyles(withFilePathLinks(summary), { color: Color.text }),
+          bodyWidth,
+        );
+  return prefixBodyRows(GUTTER_HEAD, { color: Color.muted }, body);
+}
+
+const GOAL_DETAIL_INDENT = "  ";
+
+const GOAL_VERDICT_GLYPHS: Record<GoalVerdictOutcome, string> = {
+  not_met: Glyph.circleLarge,
+  met: Glyph.check,
+  failed: Glyph.cross,
+};
+
+const GOAL_VERDICT_TONES: Record<GoalVerdictOutcome, { glyph: ColorValue; headline: ColorValue }> =
+  {
+    not_met: { glyph: Color.muted, headline: Color.muted },
+    met: { glyph: Color.success, headline: Color.text },
+    failed: { glyph: Color.error, headline: Color.error },
   };
+
+/**
+ * A goal check's row: the verdict, with what the goal spent once it ended. The
+ * condition and the check's reason belong to the detailed reading, except why a
+ * goal could not be achieved, which every reading shows.
+ */
+function goalStatusEntryLines(
+  verdict: GoalVerdict,
+  width: number,
+  presentation: TranscriptPresentation,
+): string[] {
+  const tone = GOAL_VERDICT_TONES[verdict.outcome];
+  const stats = goalVerdictStats(verdict);
+  const headline =
+    renderTextWithStyles(goalVerdictHeadline(verdict), { color: tone.headline }) +
+    (stats === null ? "" : renderTextWithStyles(` (${stats})`, { color: Color.muted }));
+  const prefix = `${GOAL_VERDICT_GLYPHS[verdict.outcome]} `;
+  const rows = prefixBodyRows(
+    prefix,
+    { color: tone.glyph },
+    wrapProse(headline, Math.max(1, width - stringWidth(prefix))),
+  );
+  const details: string[] = [];
+  const failed = verdict.outcome === "failed";
+  if (failed && verdict.reason) details.push(verdict.reason);
+  if (presentation !== "compact") {
+    details.push(`Goal: ${verdict.condition}`);
+    if (!failed && verdict.reason) details.push(`Reason: ${verdict.reason}`);
+  }
+  for (const detail of details) {
+    rows.push(...plainEntryLines(detail, width, GOAL_DETAIL_INDENT, Color.muted, Color.muted));
+  }
+  return rows;
 }
 
 function skillEntryLines(
@@ -399,13 +572,14 @@ function skillEntryLines(
   if (progress.length === 0) {
     if (entry.text.length > 0) {
       return plainEntryLines(
-        withReportLink(entry.text),
+        withFilePathLinks(entry.text),
         width,
         `${Glyph.bullet} `,
         entry.isError ? Color.error : Color.assistant,
         Color.text,
       );
     }
+    if (entry.isActive !== true) return [];
     return plainEntryLines("Initializing…", width, GUTTER_HEAD, Color.muted, Color.muted);
   }
 
@@ -448,15 +622,26 @@ function skillProgressRows(
   if (HIDDEN_SKILL_TOOLS.has(item.toolName) || displayNameFor(item.toolName, item.args) === "") {
     return [];
   }
-  const segments = resolveArgSegments(undefined, item.toolName, item.args);
-  const bashCommand =
-    item.toolName === "Bash"
-      ? bashHeaderCommand(item.args, { full: presentation !== "compact" })
-      : null;
-  const args = resolveArgBody({ name: item.toolName, bashCommand, argSegments: segments });
-  const label = args.length > 0 ? `${item.toolName}(${args})` : item.toolName;
+  const verbose = presentation !== "compact";
+  const segments = resolveArgSegments(undefined, item.toolName, item.args, { verbose });
+  const bashCommand = item.toolName === "Bash" ? bashHeaderCommand(item.args) : null;
+  const args = resolveArgBody({
+    name: item.toolName,
+    bashCommand,
+    argSegments: segments,
+    verbose,
+  });
   const color = item.status === "error" ? Color.error : Color.text;
-  const rows = wrapOutputRows(renderTextWithStyles(label, { color }), width);
+  const rows = toolTitleRows(
+    {
+      head: renderTextWithStyles(item.toolName, { color }),
+      headWidth: stringWidth(item.toolName),
+      argument: args,
+      argumentStyle: { color },
+    },
+    width,
+    verbose ? WHOLE_TITLE : compactTitleLimit(item.toolName, item.args),
+  );
   if (item.status === "running") {
     rows.push(renderTextWithStyles("Running…", { color: Color.muted }));
   }
@@ -490,16 +675,162 @@ function prefixBodyRows(
 function assistantEntryLines(
   entry: Extract<SettledEntry, { kind: "assistant" }>,
   width: number,
+  presentation: TranscriptPresentation = "compact",
+): string[] {
+  const segments = parseServerBuiltinToolSegments(entry.text);
+  if (segments.length === 1 && segments[0]?.kind === "text") {
+    return assistantMarkdownSegmentLines(entry.text, width, entry.continuation === true);
+  }
+  const rows: string[] = [];
+  let sawTool = false;
+  for (const segment of segments) {
+    if (segment.kind === "text") {
+      if (segment.text.trim().length === 0) continue;
+      const continuation = sawTool ? false : entry.continuation === true;
+      const segmentRows = assistantMarkdownSegmentLines(segment.text, width, continuation);
+      if (segmentRows.length === 0) continue;
+      if (rows.length > 0) rows.push("");
+      rows.push(...segmentRows);
+      continue;
+    }
+    sawTool = true;
+    const toolRows = formatToolLines(serverBuiltinToolEntryData(segment), width, presentation);
+    if (toolRows.length === 0) continue;
+    if (rows.length > 0) rows.push("");
+    rows.push(...toolRows);
+  }
+  return rows;
+}
+
+function assistantMarkdownSegmentLines(
+  text: string,
+  width: number,
+  continuation: boolean,
 ): string[] {
   const bodyWidth = Math.max(1, width - ASSISTANT_GUTTER_WIDTH);
-  const body = renderMarkdownLines(entry.text, bodyWidth);
+  const body = renderMarkdownLines(text, bodyWidth);
+  if (body.length === 0) return [];
   const indent = " ".repeat(ASSISTANT_GUTTER_WIDTH);
-  const gutter =
-    entry.continuation === true
-      ? indent
-      : renderTextWithStyles(ASSISTANT_GUTTER, { color: Color.assistant });
-  if (body.length === 0) return [gutter];
+  const gutter = continuation
+    ? indent
+    : renderTextWithStyles(ASSISTANT_GUTTER, { color: Color.assistant });
   return body.map((line, index) => (index === 0 ? gutter : indent) + line);
+}
+
+function serverBuiltinToolEntryData(segment: ServerBuiltinToolSegment): ToolEntryData {
+  const parsedArgs = parseBuiltinToolArgs(segment.rawInput);
+  const normalizedName = normalizeBuiltinToolName(segment.rawName);
+  const args = normalizeBuiltinToolArgs(normalizedName, parsedArgs);
+  if (segment.status === "running" || segment.rawSummary === null) {
+    return {
+      name: normalizedName,
+      args,
+      status: "running",
+      payload: { kind: "progress", text: "Executing on server…" },
+    };
+  }
+  const preview = extractBuiltinToolSummaryText(segment.rawName, segment.rawSummary);
+  return {
+    name: normalizedName,
+    args,
+    status: "ok",
+    payload: preview.length > 0 ? { kind: "preview", text: preview } : null,
+  };
+}
+
+function normalizeBuiltinToolName(rawName: string): string {
+  if (rawName === "webReader" || rawName === "web_reader") return "WebFetch";
+  if (rawName === "web_search_prime" || rawName === "web_search") return "WebSearch";
+  return rawName;
+}
+
+function parseBuiltinToolArgs(rawInput: string): Record<string, unknown> {
+  if (rawInput.length === 0) return {};
+  try {
+    const parsed: unknown = JSON.parse(rawInput);
+    if (isRecord(parsed)) return parsed;
+  } catch {}
+  return {};
+}
+
+function normalizeBuiltinToolArgs(
+  normalizedName: string,
+  parsedArgs: Record<string, unknown>,
+): Record<string, unknown> {
+  if (
+    normalizedName === "WebSearch" &&
+    typeof parsedArgs.query !== "string" &&
+    typeof parsedArgs.search_query === "string"
+  ) {
+    return { ...parsedArgs, query: parsedArgs.search_query };
+  }
+  return parsedArgs;
+}
+
+function unescapeJsonStringFragment(fragment: string): string {
+  try {
+    return JSON.parse(`"${fragment}"`) as string;
+  } catch {
+    return fragment.replace(/\\"/g, '"').replace(/\\n/g, " ").replace(/\\\\/g, "\\");
+  }
+}
+
+function extractBuiltinToolSummaryText(rawName: string, rawSummary: string): string {
+  const titles = Array.from(rawSummary.matchAll(/"title":\s*"((?:\\.|[^"\\])*)"/g), (match) =>
+    unescapeJsonStringFragment(match[1] ?? "").trim(),
+  ).filter((title) => title.length > 0);
+  const descriptions = Array.from(
+    rawSummary.matchAll(/"description":\s*"((?:\\.|[^"\\])*)"/g),
+    (match) => unescapeJsonStringFragment(match[1] ?? "").trim(),
+  ).filter((desc) => desc.length > 0);
+
+  if ((rawName === "webReader" || rawName === "web_reader") && titles.length > 0) {
+    return descriptions[0] ? `${titles[0]} — ${descriptions[0]}` : (titles[0] ?? "");
+  }
+  if ((rawName === "web_search_prime" || rawName === "web_search") && titles.length > 0) {
+    return titles.slice(0, 3).join(" · ");
+  }
+  const textMatch = /"text":\s*"((?:\\.|[^"\\])*)/.exec(rawSummary);
+  if (textMatch?.[1] !== undefined) {
+    const firstPass = unescapeJsonStringFragment(textMatch[1]);
+    const secondPass = unescapeJsonStringFragment(firstPass.replace(/^"+/, ""));
+    return secondPass
+      .replace(/[*_`#]+/g, "")
+      .replace(/\s+/g, " ")
+      .trim();
+  }
+  return rawSummary.replace(/\s+/g, " ").trim();
+}
+
+function renderUserTextRow(line: string, isFirst: boolean, width: number): string {
+  return userBandRow(line, isFirst ? Glyph.chevron : "  ", width);
+}
+
+function renderHiddenLinesDividerRow(hiddenLines: number, width: number): string {
+  const prefix = "  ";
+  const { leftRule, title, rightRule } = hiddenLinesDividerParts(hiddenLines, width);
+  const contentWidth = stringWidth(leftRule) + stringWidth(title) + stringWidth(rightRule);
+  const fill = Math.max(0, width - stringWidth(prefix) - contentWidth);
+  const styledPrefix = renderTextWithStyles(prefix, {
+    color: Color.badgePrefix,
+    backgroundColor: Color.inverseBg,
+  });
+  const styledLeft =
+    leftRule.length > 0
+      ? renderTextWithStyles(leftRule, {
+          color: Color.subtle,
+          backgroundColor: Color.inverseBg,
+        })
+      : "";
+  const styledTitle = renderTextWithStyles(title, {
+    color: Color.muted,
+    backgroundColor: Color.inverseBg,
+  });
+  const styledRight = renderTextWithStyles(rightRule + " ".repeat(fill), {
+    color: Color.subtle,
+    backgroundColor: Color.inverseBg,
+  });
+  return styledPrefix + styledLeft + styledTitle + styledRight;
 }
 
 function userEntryLines(
@@ -507,31 +838,42 @@ function userEntryLines(
   width: number,
   presentation: TranscriptPresentation,
 ): string[] {
-  const text = presentation === "detailed" ? entry.text : collapseLongUserMessage(entry.text);
-  const rows = userMessageLines(text, width);
-  const displayRows = rows.length > 0 ? rows : [""];
-  const output = displayRows.map((line, index) => {
-    const prefix = index === 0 ? Glyph.chevron : "  ";
-    const fill = Math.max(0, width - stringWidth(prefix) - stringWidth(line));
-    const styledPrefix = renderTextWithStyles(prefix, {
-      color: Color.badgePrefix,
-      backgroundColor: Color.inverseBg,
+  const folded = presentation === "detailed" ? entry.text : foldUserMessage(entry.text);
+  const output: string[] = [];
+  if (typeof folded === "string") {
+    const rows = userMessageLines(folded, width);
+    const displayRows = rows.length > 0 ? rows : [""];
+    displayRows.forEach((line, index) => {
+      output.push(renderUserTextRow(line, index === 0, width));
     });
-    const styledBody = renderTextWithStyles(line + " ".repeat(fill), {
-      color: Color.queueText,
-      backgroundColor: Color.inverseBg,
+  } else {
+    const headRows = userMessageLines(folded.head, width);
+    const tailRows = userMessageLines(folded.tail, width);
+    const displayHead = headRows.length > 0 ? headRows : [""];
+    displayHead.forEach((line, index) => {
+      output.push(renderUserTextRow(line, index === 0, width));
     });
-    return styledPrefix + styledBody;
-  });
+    output.push(renderHiddenLinesDividerRow(folded.hiddenLines, width));
+    for (const line of tailRows) {
+      output.push(renderUserTextRow(line, false, width));
+    }
+  }
   const images = entry.images ?? [];
   images.forEach((image, index) => {
+    const prefix = index === 0 ? GUTTER_HEAD : GUTTER_CONT;
+    const bodyWidth = Math.max(1, width - stringWidth(prefix));
+    const rows = imageRows(
+      {
+        imageRef: image.id ?? index + 1,
+        ...(image.localPath ? { path: image.localPath } : {}),
+      },
+      bodyWidth,
+    );
     output.push(
-      ...plainEntryLines(
-        imageRefLink(image.id ?? index + 1, image.localPath),
-        width,
-        index === 0 ? GUTTER_HEAD : GUTTER_CONT,
-        Color.muted,
-        Color.text,
+      ...prefixBodyRows(
+        prefix,
+        { color: Color.muted },
+        rows.map((row) => renderTextWithStyles(row, { color: Color.text })),
       ),
     );
   });

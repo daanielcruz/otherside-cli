@@ -1,9 +1,10 @@
 import { afterEach, describe, expect, it } from "bun:test";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import { registerRuntimeModel, resetRuntimeModelsForTests } from "@/engine/model/catalog.ts";
-import { parseArgs, permissionModeToWire } from "@/modes/args.ts";
+import { removeScratch } from "@/kernel/std/testing/remove-scratch.ts";
+import { parseArgs } from "@/modes/args.ts";
 
 // parseArgs mirrors CLI flags into process.env; clean up after each case.
 afterEach(() => {
@@ -106,8 +107,8 @@ describe("print-mode G7 flags", () => {
       expect(mode.prompt).toBe("hi");
       expect(process.env.OTHERSIDE_CLI_ADD_DIRS).toBe(JSON.stringify([dirA, dirB]));
     } finally {
-      rmSync(dirA, { recursive: true, force: true });
-      rmSync(dirB, { recursive: true, force: true });
+      removeScratch(dirA);
+      removeScratch(dirB);
     }
   });
 
@@ -148,7 +149,7 @@ describe("print-mode G7 flags", () => {
         JSON.stringify([file, secondFile, inline]),
       );
     } finally {
-      rmSync(dir, { recursive: true, force: true });
+      removeScratch(dir);
     }
   });
 
@@ -202,7 +203,7 @@ describe("print-mode G7 flags", () => {
       expect(mode.prompt).toBe("hi");
       expect(process.env.OTHERSIDE_CLI_JSON_SCHEMA).toBe(JSON.stringify(schema));
     } finally {
-      rmSync(dir, { recursive: true, force: true });
+      removeScratch(dir);
     }
   });
 
@@ -423,13 +424,5 @@ describe("--tmux flag", () => {
     const off = parseArgs(["bun", "cli", "-p", "hi", "--worktree", "x"]);
     if (off.kind !== "print") throw new Error("expected print");
     expect(off.tmux).toBe(false);
-  });
-});
-
-describe("permissionModeToWire", () => {
-  it("maps internal modes to their camelCase wire values", () => {
-    expect(permissionModeToWire("default")).toBe("default");
-    expect(permissionModeToWire("accept-edits")).toBe("acceptEdits");
-    expect(permissionModeToWire("yolo")).toBe("bypassPermissions");
   });
 });

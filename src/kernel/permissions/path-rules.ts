@@ -4,9 +4,11 @@ import { dirname, isAbsolute, parse, relative, resolve, sep, win32 } from "node:
 import type { RuleSourceScope } from "@/kernel/permissions/types.ts";
 import { configRoot } from "@/kernel/std/fs/paths.ts";
 
-/** Tools whose rules name file paths: `Read` for reading, `Edit` for every tool that writes. */
+export const READ_PATH_TOOLS: ReadonlySet<string> = new Set(["Read", "AnalyzeAudio"]);
+
+/** File readers share Read rules; file writers share Edit rules. */
 export const PATH_RULE_TOOLS: ReadonlySet<string> = new Set([
-  "Read",
+  ...READ_PATH_TOOLS,
   "Edit",
   "Write",
   "MultiEdit",

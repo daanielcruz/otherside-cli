@@ -1,6 +1,7 @@
 import { existsSync } from "node:fs";
 import { extname } from "node:path";
-import { isWindows } from "@/kernel/std/proc/platform.ts";
+import { stopProcessGroup } from "@/kernel/std/proc/process-groups/index.ts";
+import { spawnOwnedProcess } from "@/kernel/std/proc/process-groups/spawn.ts";
 
 interface LspRequest {
   jsonrpc: "2.0";
@@ -82,8 +83,8 @@ const BUILTIN_SERVERS: LspServerSpec[] = [
 
 export interface LspServer {
   spec: LspServerSpec;
-  proc: ReturnType<typeof Bun.spawn>;
-  writer: WritableStreamDefaultWriter<Uint8Array>;
+  proc: ReturnType<typeof spawnOwnedProcess<"pipe", "pipe", "ignore">>;
+  writer: Bun.FileSink;
   initialized: Promise<void>;
   request(method: string, params: unknown): Promise<unknown>;
   notify(method: string, params: unknown): void;
@@ -110,11 +111,9 @@ export function specForFile(
   return null;
 }
 
-async function commandExists(cmd: string): Promise<boolean> {
-  const probe = isWindows() ? ["where.exe", cmd] : ["which", cmd];
-  const proc = Bun.spawn(probe, { stdout: "pipe", stderr: "ignore" });
-  const exitCode = await proc.exited;
-  return exitCode === 0;
+/** Whether a command, by name or by path, is a program this system can start. */
+function commandExists(cmd: string): boolean {
+  return Bun.which(cmd, { PATH: process.env.PATH ?? "" }) !== null;
 }
 
 function serverKey(spec: LspServerSpec, rootDir: string): string {
@@ -137,21 +136,21 @@ export async function getServer(spec: LspServerSpec, rootDir: string): Promise<L
   }
   const spawns = spawnCounts.get(key) ?? 0;
   if (spawns >= MAX_SPAWNS_PER_SERVER) return null;
-  if (!(await commandExists(spec.command))) return null;
+  if (!commandExists(spec.command)) return null;
   spawnCounts.set(key, spawns + 1);
 
-  const spawnOptions: Parameters<typeof Bun.spawn>[1] = {
-    cwd: spec.cwd ?? rootDir,
-    stdin: "pipe",
-    stdout: "pipe",
-    stderr: "ignore",
-  };
-  if (spec.env !== undefined) {
-    spawnOptions.env = { ...process.env, ...spec.env };
-  }
-  const proc = Bun.spawn([spec.command, ...spec.args], spawnOptions);
-  const stdin = proc.stdin as unknown as WritableStream<Uint8Array>;
-  const writer = stdin.getWriter();
+  const proc = spawnOwnedProcess(
+    [spec.command, ...spec.args],
+    {
+      cwd: spec.cwd ?? rootDir,
+      stdin: "pipe",
+      stdout: "pipe",
+      stderr: "ignore",
+      ...(spec.env !== undefined ? { env: { ...process.env, ...spec.env } } : {}),
+    },
+    { kind: "service" },
+  );
+  const writer = proc.stdin;
   let nextId = 1;
   const pending = new Map<number, PendingRequest>();
   let buffer = new Uint8Array(0);
@@ -161,7 +160,12 @@ export async function getServer(spec: LspServerSpec, rootDir: string): Promise<L
     const json = JSON.stringify(value);
     const headers = `Content-Length: ${Buffer.byteLength(json)}\r\n\r\n`;
     const bytes = new TextEncoder().encode(headers + json);
-    writer.write(bytes).catch(() => (closed = true));
+    try {
+      writer.write(bytes);
+      void Promise.resolve(writer.flush()).catch(() => (closed = true));
+    } catch {
+      closed = true;
+    }
   };
 
   const request = (method: string, params: unknown): Promise<unknown> => {
@@ -190,11 +194,9 @@ export async function getServer(spec: LspServerSpec, rootDir: string): Promise<L
     }
     pending.clear();
     try {
-      writer.close().catch(() => {});
+      void Promise.resolve(writer.end()).catch(() => {});
     } catch {}
-    try {
-      proc.kill();
-    } catch {}
+    void stopProcessGroup(proc.pid);
     servers.delete(key);
   };
 

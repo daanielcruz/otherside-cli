@@ -9,6 +9,7 @@ import {
   setGoalDeferral,
   setGoalIdleCheckIns,
 } from "@/engine/queue/state.ts";
+import { clipWithCount } from "@/kernel/std/text/text.ts";
 
 // A goal check-in is a notification that wakes the session to keep working on
 // its goal. It is sent after a turn ended before the goal could be judged, and
@@ -40,6 +41,47 @@ const GOAL_CHECK_IN_REPLAY_KEY = "goal-check-in";
 const IDLE_PAUSE_SUMMARY = " · idle check-ins paused until your next message";
 const IDLE_PAUSE_BODY =
   " The session won't wake for another check-in until the user sends a message, so say clearly where things stand.";
+
+/** Format, private-use, unassigned and default-ignorable characters, and lone surrogates. */
+const INVISIBLE_CHARS = /[\p{Cf}\p{Co}\p{Cn}\p{Cs}\p{Default_Ignorable_Code_Point}]/gu;
+const CONTROL_CHARS = /\p{Cc}/gu;
+/** Characters drawn like the brackets and slash of a tag, and the ASCII each stands in for. */
+const TAG_LOOKALIKES: Readonly<Record<string, string>> = {
+  "\uFF1C": "<",
+  "\uFF1E": ">",
+  "\uFE64": "<",
+  "\uFE65": ">",
+  "\u2329": "<",
+  "\u232A": ">",
+  "\u27E8": "<",
+  "\u27E9": ">",
+  "\u3008": "<",
+  "\u3009": ">",
+  "\u2039": "<",
+  "\u203A": ">",
+  "\u02C2": "<",
+  "\u02C3": ">",
+  "\u1438": "<",
+  "\u1433": ">",
+  "\u276C": "<",
+  "\u276D": ">",
+  "\u276E": "<",
+  "\u276F": ">",
+  "\u2770": "<",
+  "\u2771": ">",
+  "\u29FC": "<",
+  "\u29FD": ">",
+  "\u226E": "<",
+  "\u226F": ">",
+  "\u227A": "<",
+  "\u227B": ">",
+  "\u22D6": "<",
+  "\u22D7": ">",
+  "\uFF0F": "/",
+  "\u2215": "/",
+  "\u2044": "/",
+};
+const TAG_LOOKALIKE_PATTERN = new RegExp(`[${Object.keys(TAG_LOOKALIKES).join("")}]`, "gu");
 
 const idleTimerBySession = new Map<string, ReturnType<typeof setTimeout>>();
 
@@ -73,8 +115,14 @@ export function goalCheckInLead(condition: string): string {
   return `Goal check-in: «${escapeXml(singleLineText(condition))}»`;
 }
 
+/** The goal something was armed for still stands and is not paused. */
 export function isSameGoal(goal: ActiveGoal | undefined, other: ActiveGoal): goal is ActiveGoal {
-  return goal !== undefined && goal.setAt === other.setAt && goal.condition === other.condition;
+  return (
+    goal !== undefined &&
+    goal.paused === undefined &&
+    goal.setAt === other.setAt &&
+    goal.condition === other.condition
+  );
 }
 
 /** Live background work this session owns. */
@@ -112,7 +160,7 @@ export function holdGoalCheck(
   now: number,
 ): string | undefined {
   const interval = goalCheckInIntervalMs();
-  if (interval === 0) return undefined;
+  if (interval === 0 || goal.paused !== undefined) return undefined;
   const wait = currentWait(goal, work, now, interval);
   const waited = now - wait.since;
   if (waited < checkInDueAfter(interval, wait.checkIns)) {
@@ -178,7 +226,7 @@ function fireIdleCheckIn(sessionId: string, armedFor: ActiveGoal): void {
   }
   const work = sessionDeferringWork(sessionId);
   // A finished task's notification is already waiting to wake the session.
-  if (work.length === 0 && emitQueue.hasPendingAutoTurn()) {
+  if (work.length === 0 && emitQueue.hasPendingAutoTurn(sessionId)) {
     scheduleIdleCheckIn(sessionId, goal, MIN_CHECK_IN_DELAY_MS);
     return;
   }
@@ -243,7 +291,12 @@ function backgroundWorkCheckIn(
     };
   }
   const lines = work.map((item) =>
-    escapeXml(clippedLine(`- ${item.id} · ${item.kind} · ${singleLineText(item.description)}`)),
+    escapeXml(
+      clipWithCount(
+        `- ${item.id} · ${item.kind} · ${singleLineText(item.description)}`,
+        WORK_LINE_CHARS,
+      ),
+    ),
   );
   return {
     summary: "Goal check-in: background work still running",
@@ -251,16 +304,18 @@ function backgroundWorkCheckIn(
   };
 }
 
+/**
+ * Text quoted inside a check-in, on one line. Invisible characters go, and
+ * brackets that only look like `<`, `>` or `/` become them, so escaping
+ * leaves nothing that reads as a tag.
+ */
 function singleLineText(text: string): string {
   return text
-    .replace(/[\u0000-\u001F\u007F-\u009F]/g, " ")
+    .replace(INVISIBLE_CHARS, "")
+    .replace(TAG_LOOKALIKE_PATTERN, (char) => TAG_LOOKALIKES[char] ?? char)
+    .replace(CONTROL_CHARS, " ")
     .replace(/\s+/g, " ")
     .trim();
-}
-
-function clippedLine(line: string): string {
-  if (line.length <= WORK_LINE_CHARS) return line;
-  return `${line.slice(0, WORK_LINE_CHARS)}… [+${line.length - WORK_LINE_CHARS} chars]`;
 }
 
 export function _resetGoalCheckInsForTesting(): void {

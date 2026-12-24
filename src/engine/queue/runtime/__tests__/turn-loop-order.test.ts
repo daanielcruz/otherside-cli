@@ -12,12 +12,7 @@ registerAllProviders();
 
 function makeHost(
   messages: { role: "user"; content: ContentBlock[] }[],
-  pendingUserInputDrainer: TurnLoopHost["pendingUserInputDrainer"] = () => [
-    {
-      text: "queued user",
-      blocks: [{ type: "text", text: "queued user" }],
-    },
-  ],
+  pendingUserInputDrainer: TurnLoopHost["pendingUserInputDrainer"],
 ): TurnLoopHost {
   return {
     cancelled: false,
@@ -35,7 +30,7 @@ function makeHost(
       broker: {
         read: () => ({
           provider: "codex",
-          model: "gpt-5.6-terra",
+          model: "gpt-6.1-terra",
           effort: null,
           permissionMode: "default",
           ultracode: false,
@@ -43,17 +38,32 @@ function makeHost(
       } as never,
       config: {
         defaultProvider: "codex",
-        defaultModel: "gpt-5.6-terra",
+        defaultModel: "gpt-6.1-terra",
         memoryRecall: false,
       } as never,
     },
     compactState: {} as never,
     sessionAllowedToolPatterns: new Set(),
-    loadedNestedMemoryPaths: new Set(),
-    nestedMemoryByPath: new Map(),
     pendingUserInputDrainer,
     cancel: () => {},
-    getNestedMemorySnapshot: () => [],
+  };
+}
+
+function makeTextOnlyProvider(requests: string[]): Provider {
+  return {
+    ...providers.get("codex"),
+    id: "codex",
+    startStreamAttempt: (_ctx, body) => {
+      requests.push(JSON.stringify(body));
+      return {
+        events: (async function* () {
+          yield { kind: "message_start", id: `msg-${requests.length}` };
+          yield { kind: "text_delta", text: "TEXT_ONLY_REPLY" };
+          yield { kind: "message_stop", stop_reason: "stop" };
+        })(),
+        abort: () => {},
+      };
+    },
   };
 }
 
@@ -100,35 +110,31 @@ function makeTextOnlyCompletionProvider(requests: string[]): Provider {
   };
 }
 
-describe("turn-start background resume ordering", () => {
-  it("places queued user input before parked background notifications", async () => {
+describe("where a running turn takes queued input in", () => {
+  it("ends a reply without tool calls and leaves queued user input for the next turn", async () => {
     emitQueue._resetForTests();
-    emitQueue.emitForCompletion({
-      class: "deferred_output",
-      ownerId: undefined,
-      isSubagentOwned: false,
-      payload: {
-        kind: "task_notification_xml",
-        text: "<task-notification>done</task-notification>",
-        summary: "done",
-      },
-      replayKey: "bg:t1",
-    });
+    const requests: string[] = [];
+    providers.register(makeTextOnlyProvider(requests));
+    let asked = 0;
+    const events: { kind: string }[] = [];
+    const spawnSync = Bun.spawnSync;
+    Bun.spawnSync = (() => ({
+      stdout: new Uint8Array(),
+      exitCode: 1,
+    })) as unknown as typeof Bun.spawnSync;
+    try {
+      const host = makeHost([], async () => {
+        asked += 1;
+        return [{ text: "queued user", blocks: [{ type: "text", text: "queued user" }] }];
+      });
+      for await (const event of runTurn(host, "start text-only turn")) events.push(event);
+    } finally {
+      Bun.spawnSync = spawnSync;
+    }
 
-    const messages: { role: "user"; content: ContentBlock[] }[] = [];
-    const iterator = runTurn(makeHost(messages), "")[Symbol.asyncIterator]();
-    await iterator.next();
-    await iterator.return?.(undefined as never);
-
-    expect(messages).toHaveLength(2);
-    const firstText = messages[0]?.content
-      .map((block) => (block.type === "text" ? block.text : ""))
-      .join("\n");
-    const secondText = messages[1]?.content
-      .map((block) => (block.type === "text" ? block.text : ""))
-      .join("\n");
-    expect(firstText).toContain("queued user");
-    expect(secondText).toContain("<task-notification>done</task-notification>");
+    expect(requests).toHaveLength(1);
+    expect(asked).toBe(0);
+    expect(events.some((event) => event.kind === "queued_input_drained")).toBe(false);
   });
 
   it("re-invokes after a text-only response when a completion arrives mid-turn", async () => {
@@ -145,7 +151,7 @@ describe("turn-start background resume ordering", () => {
     })) as unknown as typeof Bun.spawnSync;
     try {
       for await (const event of runTurn(
-        makeHost([], () => []),
+        makeHost([], async () => []),
         "start text-only turn",
       )) {
         events.push(event);

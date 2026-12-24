@@ -370,6 +370,13 @@ describe("lasting rules cover the next similar call", () => {
     expect(coversNext("WebSearch", { query: "bun test docs" }, { query: "bun build" })).toBe(true);
   });
 
+  test("an image generation rule covers every prompt", () => {
+    const first = { prompt: "a green frog sticker", transparent: true };
+    const next = { prompt: "a blue robot waving", size: "1536x1024" };
+    expect(permissionKeyForCall("GenerateImage", first)).toBe("GenerateImage");
+    expect(coversNext("GenerateImage", first, next)).toBe(true);
+  });
+
   test("a skill rule names the skill, whatever its arguments", () => {
     expect(permissionKeyForCall("Skill", { skill: "loop", args: "5m x" })).toBe("Skill(loop)");
     expect(

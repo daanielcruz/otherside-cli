@@ -1,10 +1,10 @@
 import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
+import { codexServiceModel } from "@/engine/providers/codex/models.ts";
 import type { PermissionMode } from "@/kernel/std/types/permission-mode.ts";
 import type { RequestContext } from "@/kernel/std/types/request.ts";
 
-export type ThreadSource = "user" | "subagent";
 export type RequestKind = "prewarm" | "turn";
 
 export interface WorkspaceEntry {
@@ -67,7 +67,12 @@ export interface TurnMetadata {
   window_number: number;
   context_window_id: string;
   request_kind: RequestKind;
-  thread_source: ThreadSource;
+  history_initialization?: string;
+  root_turn_id?: string;
+  thread_source?: "subagent";
+  analytics_enabled: false;
+  model?: string;
+  reasoning_effort?: string;
   sandbox: string;
   sandbox_mode: SandboxMode;
   auto_review_enabled: boolean;
@@ -96,7 +101,8 @@ export interface CodexRequestMetadataOptions {
   ctx: Pick<
     RequestContext,
     "cwd" | "permissionMode" | "turnId" | "agentOwnerId" | "subagentLabel" | "parentThreadId"
-  >;
+  > &
+    Partial<Pick<RequestContext, "model" | "effort" | "historyOrigin">>;
   installationId: string;
   mainSessionId: string;
   mainThreadId: string;
@@ -110,11 +116,13 @@ export function buildCodexRequestMetadata(
   const { ctx } = options;
   const identity = requestIdentityForContext(ctx);
   const subagent = ctx.subagentLabel !== undefined;
-  const threadSource: ThreadSource = subagent ? "subagent" : "user";
+  const workspace = options.requestKind === "prewarm" ? workspaceEntryForCwd(ctx.cwd) : null;
   const sessionId = subagent
-    ? deriveUuid(identity.forkId, "subagent-session")
+    ? deriveCodexId(identity.forkId, "subagent-session")
     : options.mainSessionId;
-  const threadId = subagent ? deriveUuid(identity.forkId, "subagent-thread") : options.mainThreadId;
+  const threadId = subagent
+    ? deriveCodexId(identity.forkId, "subagent-thread")
+    : options.mainThreadId;
   const windowGeneration = subagent ? 0 : options.windowGeneration;
   const windowId = `${threadId}:${windowGeneration}`;
   const turnMetadata: TurnMetadata = {
@@ -125,17 +133,23 @@ export function buildCodexRequestMetadata(
     turn_id: options.requestKind === "prewarm" || subagent ? "" : identity.turnId,
     window_id: windowId,
     window_number: windowGeneration,
-    context_window_id: deriveUuid(windowId, "context-window"),
+    context_window_id: deriveCodexId(windowId, "context-window"),
     request_kind: options.requestKind,
-    thread_source: threadSource,
+    ...(ctx.historyOrigin && !subagent ? { history_initialization: ctx.historyOrigin } : {}),
+    ...(!subagent && options.requestKind === "turn" ? { root_turn_id: identity.turnId } : {}),
+    ...(subagent ? { thread_source: "subagent" as const } : {}),
     sandbox: ctx.permissionMode === "yolo" ? "none" : sandboxLabel(),
     sandbox_mode: sandboxMode(ctx.permissionMode),
     auto_review_enabled: false,
     node_repl_auto_review_required: true,
     node_repl_disabled: false,
-    ...(options.requestKind === "prewarm"
-      ? { workspaces: workspacesForCwd(ctx.cwd) }
-      : { turn_started_at_unix_ms: identity.turnStartedAtUnixMs }),
+    ...(workspace ? { workspaces: { [ctx.cwd]: workspace } } : {}),
+    ...(options.requestKind === "turn"
+      ? { turn_started_at_unix_ms: identity.turnStartedAtUnixMs }
+      : {}),
+    analytics_enabled: false,
+    ...(ctx.model ? { model: codexServiceModel(ctx.model) } : {}),
+    ...(ctx.effort ? { reasoning_effort: ctx.effort } : {}),
   };
   const turnMetadataHeader = JSON.stringify(turnMetadata);
   const sharedMetadata: Record<string, string> = {
@@ -162,6 +176,10 @@ export function buildCodexRequestMetadata(
     headerMetadata: { "session-id": sessionId, "thread-id": threadId, ...sharedMetadata },
     clientMetadata: {
       session_id: sessionId,
+      thread_id: threadId,
+      turn_id: turnMetadata.turn_id,
+      ...(ctx.model ? { guardian_credits_requested: "true" } : {}),
+      ...(turnMetadata.root_turn_id ? { root_turn_id: turnMetadata.root_turn_id } : {}),
       "x-codex-installation-id": options.installationId,
       ...sharedMetadata,
     },
@@ -206,11 +224,6 @@ export function workspaceEntryForCwd(cwd: string): WorkspaceEntry | null {
   return entry;
 }
 
-function workspacesForCwd(cwd: string): Record<string, WorkspaceEntry> {
-  const workspace = workspaceEntryForCwd(cwd);
-  return workspace ? { [cwd]: workspace } : {};
-}
-
 function sandboxLabel(): string {
   switch (process.platform) {
     case "darwin":
@@ -222,7 +235,7 @@ function sandboxLabel(): string {
   }
 }
 
-function deriveUuid(seed: string, salt: string): string {
+export function deriveCodexId(seed: string, salt: string): string {
   const bytes = Buffer.from(
     createHash("sha256").update(`${seed}:${salt}`).digest().subarray(0, 16),
   );

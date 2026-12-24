@@ -1,28 +1,43 @@
-import type { ContentBlock, Message } from "@/kernel/std/types/message.ts";
+import { projectPromptSubmitContexts } from "@/harness/reminders/prompt-submit-context.ts";
+import {
+  type ContentBlock,
+  type Message,
+  type ToolResultContentBlock,
+  toolReferenceText,
+} from "@/kernel/std/types/message.ts";
 
 export function sanitizeMessages(
   messages: Message[],
-  options?: { preserveToolReferences?: boolean; declaredToolNames?: ReadonlySet<string> },
+  options?: {
+    preserveToolReferences?: boolean;
+    declaredToolNames?: ReadonlySet<string>;
+    preservePromptSubmitContext?: boolean;
+  },
 ): Message[] {
   const declared = collectDeclaredToolUseIds(messages);
   const filtered = filterUnknownToolResults(messages, declared);
   // A tool_reference block is validated against THIS request's declared
-  // toolset at the provider boundary, so preserving may only keep references
-  // whose tool is actually declared for this request. An inherited transcript
-  // (e.g. a context-inheriting fork) can carry references to tools the child
-  // never declares (fork-disallowed or not re-announced); those must be
-  // stripped from the outgoing body — the persisted transcript is untouched.
-  const keepReference = options?.preserveToolReferences
-    ? (name: string) => options.declaredToolNames?.has(name) ?? true
-    : () => false;
-  const providerSafe = filterToolReferenceContent(filtered, keepReference);
+  // toolset at the provider boundary, so only a reference whose tool is
+  // declared for this request survives. An inherited transcript (e.g. a
+  // context-inheriting fork) can carry references to tools the child never
+  // declares (fork-disallowed or not re-announced); those are stripped from
+  // the outgoing body — the persisted transcript is untouched. A provider that
+  // does not expand references gets the load spelled out instead, or the
+  // model reads a successful search as an empty one.
+  const providerSafe = rewriteToolReferences(filtered, {
+    preserve: options?.preserveToolReferences === true,
+    isDeclared: (name) => options?.declaredToolNames?.has(name) ?? true,
+  });
   const repaired = injectOrphanInterrupts(providerSafe);
   const grouped = coalesceConsecutiveSameRole(repaired);
   const withoutOrphanThinking = dropThinkingOnlyAssistants(grouped);
   const withoutTrailingThinking = dropTrailingThinkingFromLastAssistant(withoutOrphanThinking);
   const withoutWhitespace = dropWhitespaceOnlyAssistants(withoutTrailingThinking);
   const withContent = fillEmptyNonFinalAssistants(withoutWhitespace);
-  return coalesceConsecutiveSameRole(withContent);
+  const coalesced = coalesceConsecutiveSameRole(withContent);
+  return options?.preservePromptSubmitContext === true
+    ? coalesced
+    : projectPromptSubmitContexts(coalesced);
 }
 
 // The API rejects any thinking block in the latest assistant message that no
@@ -79,20 +94,24 @@ function fillEmptyNonFinalAssistants(messages: Message[]): Message[] {
   });
 }
 
-function filterToolReferenceContent(
+function rewriteToolReferences(
   messages: Message[],
-  keepReference: (toolName: string) => boolean,
+  policy: { preserve: boolean; isDeclared: (toolName: string) => boolean },
 ): Message[] {
+  const rewritePart = (part: ToolResultContentBlock): ToolResultContentBlock[] => {
+    if (part.type !== "tool_reference") return [part];
+    if (!policy.isDeclared(part.tool_name)) return [];
+    if (policy.preserve) return [part];
+    return [{ type: "text", text: toolReferenceText(part.tool_name) }];
+  };
   return messages.map((msg) => {
     let changed = false;
     const content = msg.content.map((block) => {
       if (block.type !== "tool_result" || !Array.isArray(block.content)) return block;
-      const kept = block.content.filter(
-        (part) => part.type !== "tool_reference" || keepReference(part.tool_name),
-      );
-      if (kept.length === block.content.length) return block;
+      if (!block.content.some((part) => part.type === "tool_reference")) return block;
       changed = true;
-      return { ...block, content: kept.length > 0 ? kept : "" };
+      const rewritten = block.content.flatMap(rewritePart);
+      return { ...block, content: rewritten.length > 0 ? rewritten : "" };
     });
     return changed ? { ...msg, content } : msg;
   });

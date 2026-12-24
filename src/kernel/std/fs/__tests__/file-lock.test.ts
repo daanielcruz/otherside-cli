@@ -1,8 +1,9 @@
 import { expect, test } from "bun:test";
-import { mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { withFileLock } from "@/kernel/std/fs/file-lock.ts";
+import { removeScratch } from "@/kernel/std/testing/remove-scratch.ts";
 
 test("keeps a live process lock beyond the stale-file window", async () => {
   const home = mkdtempSync(join(tmpdir(), "otherside-file-lock-test-"));
@@ -26,7 +27,7 @@ test("keeps a live process lock beyond the stale-file window", async () => {
         await holdFirst;
         order.push("first:end");
       },
-      { staleAfterMs: 50, updateMs: 5 },
+      { staleAfterMs: 500, updateMs: 20 },
     );
     await entered;
 
@@ -35,16 +36,16 @@ test("keeps a live process lock beyond the stale-file window", async () => {
       () => {
         order.push("second");
       },
-      { retryMs: 1, maxWaitMs: 500, staleAfterMs: 50, updateMs: 5 },
+      { retryMs: 5, maxWaitMs: 3_000, staleAfterMs: 500, updateMs: 20 },
     );
-    await Bun.sleep(80);
+    await Bun.sleep(800);
 
     expect(order).toEqual(["first:start"]);
     releaseFirst();
     await Promise.all([first, second]);
     expect(order).toEqual(["first:start", "first:end", "second"]);
   } finally {
-    rmSync(home, { recursive: true, force: true });
+    removeScratch(home);
   }
 });
 
@@ -91,6 +92,6 @@ test("reports a compromised lease without deleting its replacement", async () =>
       pid: process.pid,
     });
   } finally {
-    rmSync(home, { recursive: true, force: true });
+    removeScratch(home);
   }
 });

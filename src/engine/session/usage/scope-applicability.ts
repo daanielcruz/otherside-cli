@@ -1,5 +1,5 @@
+import { baseModelId } from "@/engine/model/facts/base-model-id.ts";
 import { isFableModel } from "@/engine/model/facts/model-family.ts";
-import { baseModelId } from "@/engine/model/tier/tiers.ts";
 import type { ProviderAllocation, ScopeApplicability } from "@/kernel/channels/usage-limits.ts";
 import type { ProviderId, ProviderModelRoute } from "@/kernel/std/types/provider-ids.ts";
 
@@ -30,6 +30,11 @@ function familyForRoute(route: ProviderModelRoute): string | null {
 
 function normalizeRouteModelId(route: ProviderModelRoute): string {
   return baseModelId(route.model).trim();
+}
+
+/** The scope that gates exactly one model of a provider. */
+export function modelScopeApplicability(route: ProviderModelRoute): ScopeApplicability {
+  return { type: "model", id: normalizeRouteModelId(route) };
 }
 
 /**

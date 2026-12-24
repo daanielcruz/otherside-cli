@@ -1,28 +1,36 @@
-// Session-scoped sticky-on latches for wire fingerprint beta headers.
-// Once a beta is first activated, keep sending the header for the rest of the session so toggles do not bust the prompt cache.
+import { type SessionSignIn, signInKey } from "@/engine/accounts/session-sign-in.ts";
 
-let fastModeLatched = false;
-let afkLatched = false;
+// Sticky-on latches for wire fingerprint beta headers, one set per sign-in.
+// Once a beta is first activated, keep sending the header from then on so toggles do not bust the prompt cache.
 
-export function latchFastModeIf(active: boolean): boolean {
-  if (active && !fastModeLatched) fastModeLatched = true;
-  return fastModeLatched;
+const fastModeLatched = new Set<string>();
+const afkLatched = new Set<string>();
+
+function latchKey(signIn: SessionSignIn | null): string {
+  return signIn === null ? "" : signInKey(signIn);
 }
 
-export function getFastModeLatched(): boolean {
-  return fastModeLatched;
+export function latchFastModeIf(signIn: SessionSignIn | null, active: boolean): boolean {
+  const key = latchKey(signIn);
+  if (active) fastModeLatched.add(key);
+  return fastModeLatched.has(key);
 }
 
-export function latchAfkIf(active: boolean): boolean {
-  if (active && !afkLatched) afkLatched = true;
-  return afkLatched;
+export function getFastModeLatched(signIn: SessionSignIn | null): boolean {
+  return fastModeLatched.has(latchKey(signIn));
 }
 
-export function getAfkLatched(): boolean {
-  return afkLatched;
+export function latchAfkIf(signIn: SessionSignIn | null, active: boolean): boolean {
+  const key = latchKey(signIn);
+  if (active) afkLatched.add(key);
+  return afkLatched.has(key);
+}
+
+export function getAfkLatched(signIn: SessionSignIn | null): boolean {
+  return afkLatched.has(latchKey(signIn));
 }
 
 export function _resetWireLatchesForTests(): void {
-  fastModeLatched = false;
-  afkLatched = false;
+  fastModeLatched.clear();
+  afkLatched.clear();
 }

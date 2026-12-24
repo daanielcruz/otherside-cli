@@ -40,10 +40,10 @@ describe("reserved keys", () => {
 describe("the defaults respect the reserved set", () => {
   /**
    * A default may USE a refused key — that is how the session stays reachable —
-   * so this pins the exact set we ship. Two of these are the reserved key doing
-   * its own job (`ctrl+c` cancels), one is the readline meaning `ctrl+d` has had
-   * for decades, and `transcript/ctrl+d` is the pager's half-page scroll. Adding
-   * to this list is a decision, not an accident; the test is here to force it.
+   * so this pins the exact set we ship: `ctrl+c` doing its own job (cancel or
+   * leave) wherever it is bound, and the readline meaning `ctrl+d` has had for
+   * decades. Adding to this list is a decision, not an accident; the test is here
+   * to force it.
    */
   test("the defaults bind a refused key only where they are pinned to", () => {
     const offenders: string[] = [];
@@ -58,7 +58,6 @@ describe("the defaults respect the reserved set", () => {
       "historySearch/ctrl+c",
       "prompt/ctrl+c",
       "transcript/ctrl+c",
-      "transcript/ctrl+d",
     ]);
   });
 });

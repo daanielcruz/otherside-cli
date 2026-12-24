@@ -1,4 +1,4 @@
-import { registerMainAgent } from "@/engine/agents/inbox.ts";
+import { registerMainInbox } from "@/engine/agents/main-inbox.ts";
 import { dispatchSubagent } from "@/engine/background/subagents/dispatcher.ts";
 import {
   type CompactOrchestrationDeps,
@@ -9,32 +9,43 @@ import {
 } from "@/engine/queue/runtime/compact/orchestration.ts";
 import { makeRequestContext } from "@/engine/queue/runtime/request-context.ts";
 import { runTurn as runTurnImpl, type TurnLoopHost } from "@/engine/queue/runtime/turn/loop.ts";
-import type { AgentDeps } from "@/engine/queue/runtime/turn/types.ts";
-import {
-  canonicalizeWorkingDirectory,
-  readCliWorkingDirectories,
-} from "@/engine/queue/runtime/working-directories.ts";
+import type { AgentDeps, TurnDirective } from "@/engine/queue/runtime/turn/types.ts";
 import { clearLastUsage } from "@/engine/session/compact/last-usage.ts";
 import { appendRecord, nowIso } from "@/engine/session/index.ts";
+import {
+  closeSystemInjections,
+  type SystemInjectionClosing,
+} from "@/engine/session/system-injection-store.ts";
 import { makeQueue } from "@/harness/composer/queue.ts";
 import type { UserConfig } from "@/kernel/config/config.ts";
 import { registerAgentHookRunner } from "@/kernel/hooks/exec.ts";
 import { fireDirectoryAddedHooksInBackground } from "@/kernel/hooks/handler.ts";
+import {
+  canonicalizeWorkingDirectory,
+  readCliWorkingDirectories,
+} from "@/kernel/std/fs/working-directories.ts";
 import type { AgentEvent, DrainedQueuedMessage } from "@/kernel/std/types/events.ts";
 import type { ContentBlock } from "@/kernel/std/types/message.ts";
+import type { PromptPosition } from "@/kernel/std/types/prompt-position.ts";
 
 export type { AgentDeps } from "@/engine/queue/runtime/turn/types.ts";
 
 export class Agent {
-  readonly injections = makeQueue();
+  private mainInbox: { sessionId: string; unregister: () => void } | null = null;
+  private readonly unregisterHookRunner: () => void;
+  // Side-store injections waiting in the queue; the store hears once how they left it.
+  private persistedInjectionsQueued = 0;
+  readonly injections = makeQueue({
+    delivered: () => this.closePersistedInjections("delivered"),
+    withdrawn: () => this.closePersistedInjections("withdrawn"),
+  });
   readonly sessionAllowedToolPatterns = new Set<string>();
   cancelled = false;
   currentTurnId: string | null = null;
+  currentPromptPosition?: PromptPosition;
   activeAbortController: AbortController | null = null;
   readonly activeToolAbortControllers = new Set<AbortController>();
-  readonly loadedNestedMemoryPaths = new Set<string>();
-  readonly nestedMemoryByPath = new Map<string, string>();
-  pendingUserInputDrainer: (() => DrainedQueuedMessage[]) | null = null;
+  pendingUserInputDrainer: (() => Promise<DrainedQueuedMessage[]>) | null = null;
   compactState: CompactState = {
     rapidRefillBreakerOpen: false,
     rapidRefillCount: 0,
@@ -64,30 +75,47 @@ export class Agent {
         cwd: deps.session.cwd,
       });
     }
-    registerMainAgent(deps.session.id);
-    registerAgentHookRunner(deps.session.id, async ({ entry, prompt, timeoutMs }) => {
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), timeoutMs);
-      try {
-        const result = await dispatchSubagent(
-          {
-            subagentType: "general-purpose",
-            description: "Evaluate hook condition",
-            prompt: `${prompt}\n\nReturn only a JSON object with an ok boolean and an optional reason string.`,
-            ...(entry.model !== undefined ? { modelOverride: entry.model } : {}),
-          },
-          { ...makeRequestContext(deps), abortSignal: controller.signal },
-        );
-        if (result.isError) return { ok: true };
-        return agentHookVerdict(result.structured ?? result.output) ?? { ok: true };
-      } finally {
-        clearTimeout(timer);
-      }
-    });
+    this.rebindSessionIdentity();
+    this.unregisterHookRunner = registerAgentHookRunner(
+      deps.session.id,
+      async ({ entry, prompt, timeoutMs }) => {
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), timeoutMs);
+        try {
+          const result = await dispatchSubagent(
+            {
+              subagentType: "general-purpose",
+              description: "Evaluate hook condition",
+              prompt: `${prompt}\n\nReturn only a JSON object with an ok boolean and an optional reason string.`,
+              ...(entry.model !== undefined ? { modelOverride: entry.model } : {}),
+            },
+            { ...makeRequestContext(deps), abortSignal: controller.signal },
+          );
+          if (result.isError) return { ok: true };
+          return agentHookVerdict(result.structured ?? result.output) ?? { ok: true };
+        } finally {
+          clearTimeout(timer);
+        }
+      },
+    );
+  }
+
+  rebindSessionIdentity(): void {
+    const sessionId = this.deps.session.id;
+    this.mainInbox?.unregister();
+    this.mainInbox = { sessionId, unregister: registerMainInbox(sessionId, this.deps.session) };
+  }
+
+  dispose(): void {
+    this.cancel();
+    this.mainInbox?.unregister();
+    this.mainInbox = null;
+    this.unregisterHookRunner();
   }
 
   pushInjection(text: string): void {
     this.injections.push(text);
+    this.persistedInjectionsQueued += 1;
     appendRecord(this.deps.session, {
       type: "injection_queued",
       ts: nowIso(),
@@ -100,7 +128,28 @@ export class Agent {
     this.injections.push(text);
   }
 
-  setPendingUserInputDrainer(fn: (() => DrainedQueuedMessage[]) | null): void {
+  /** Queues again a persisted injection a resumed or rewound conversation still owes. */
+  restorePersistedInjection(text: string): void {
+    this.injections.push(text);
+    this.persistedInjectionsQueued += 1;
+  }
+
+  /**
+   * Empties the queue for a conversation about to rebuild it from its records. The
+   * side store already accounts for what it hands back, so nothing is recorded.
+   */
+  discardInjections(): void {
+    this.persistedInjectionsQueued = 0;
+    this.injections.clear();
+  }
+
+  private closePersistedInjections(kind: SystemInjectionClosing): void {
+    if (this.persistedInjectionsQueued === 0) return;
+    this.persistedInjectionsQueued = 0;
+    closeSystemInjections(this.deps.session, kind).catch(() => {});
+  }
+
+  setPendingUserInputDrainer(fn: (() => Promise<DrainedQueuedMessage[]>) | null): void {
     this.pendingUserInputDrainer = fn;
   }
 
@@ -137,13 +186,9 @@ export class Agent {
 
   async *runTurn(
     userInput: string | ContentBlock[],
-    keywordText?: string,
+    directive?: TurnDirective,
   ): AsyncIterable<AgentEvent> {
-    yield* runTurnImpl(this as TurnLoopHost, userInput, keywordText);
-  }
-
-  getNestedMemorySnapshot(): { path: string; content: string }[] {
-    return [...this.nestedMemoryByPath.entries()].map(([path, content]) => ({ path, content }));
+    yield* runTurnImpl(this as TurnLoopHost, userInput, directive);
   }
 
   private compactDeps(): CompactOrchestrationDeps {
@@ -156,11 +201,8 @@ export class Agent {
         this.activeAbortController = ctrl;
       },
       injections: this.injections,
-      makeCtx: () => makeRequestContext(this.deps, this.currentTurnId ?? undefined),
-      clearNestedMemory: () => {
-        this.loadedNestedMemoryPaths.clear();
-        this.nestedMemoryByPath.clear();
-      },
+      makeCtx: () =>
+        makeRequestContext(this.deps, this.currentTurnId ?? undefined, this.currentPromptPosition),
     };
   }
 }

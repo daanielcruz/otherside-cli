@@ -1,12 +1,15 @@
-import { discoverAuthServer } from "./discovery.ts";
+import { discoverAuthServer, discoveryStateFor } from "./discovery.ts";
+import { describeMcpError } from "./errors.ts";
 import { InvalidGrantError, refreshAccessToken } from "./token-endpoint.ts";
 import {
   authorizationHeader,
   isExpired,
   loadOAuthRecord,
+  mcpOAuthRecordKey,
   type OAuthDiscoveryState,
   patchOAuthRecord,
   saveOAuthToken,
+  withOAuthRefreshLease,
 } from "./token-store.ts";
 
 export type CredentialResult =
@@ -16,18 +19,8 @@ export type CredentialResult =
 
 const refreshLocks = new Map<string, Promise<CredentialResult>>();
 
-function sameOrigin(a: string, b: string): boolean {
-  try {
-    return new URL(a).origin === new URL(b).origin;
-  } catch {
-    return false;
-  }
-}
-
 export function tokenBoundToServer(serverName: string, serverUrl: string): boolean {
-  const boundResource = loadOAuthRecord(serverName).discovery?.resource;
-  if (boundResource === undefined) return false;
-  return sameOrigin(boundResource, serverUrl);
+  return loadOAuthRecord(serverName, serverUrl).token !== undefined;
 }
 
 export async function resolveAuthHeader(options: {
@@ -35,73 +28,104 @@ export async function resolveAuthHeader(options: {
   serverUrl: string;
 }): Promise<CredentialResult> {
   const { serverName, serverUrl } = options;
-  const record = loadOAuthRecord(serverName);
+  const record = loadOAuthRecord(serverName, serverUrl);
   const token = record.token;
   if (!token) return { kind: "none" };
-  if (!tokenBoundToServer(serverName, serverUrl)) return { kind: "none" };
   if (!isExpired(token)) return { kind: "header", value: authorizationHeader(token) };
   if (!token.refreshToken) {
     return { kind: "needs-auth", reason: "access token expired and no refresh token available" };
   }
-  return refreshWithLock(serverName);
+  return refreshWithLock(serverName, serverUrl);
 }
 
-export async function refreshWithLock(serverName: string): Promise<CredentialResult> {
-  const existing = refreshLocks.get(serverName);
+/**
+ * A fresh credential for the server. Without `rejectedAuthorization` the token is
+ * refreshed only once it has expired; with it, the refresh is forced while the stored
+ * token is still the one the server just rejected, and skipped once it was replaced.
+ */
+export async function refreshWithLock(
+  serverName: string,
+  serverUrl?: string,
+  rejectedAuthorization?: string,
+): Promise<CredentialResult> {
+  const key = `${mcpOAuthRecordKey(serverName, serverUrl)}\u0000${rejectedAuthorization ?? ""}`;
+  const existing = refreshLocks.get(key);
   if (existing) return existing;
-  const pending = performRefresh(serverName).finally(() => refreshLocks.delete(serverName));
-  refreshLocks.set(serverName, pending);
+  const pending = performRefresh(serverName, serverUrl, rejectedAuthorization).finally(() =>
+    refreshLocks.delete(key),
+  );
+  refreshLocks.set(key, pending);
   return pending;
 }
 
-async function performRefresh(serverName: string): Promise<CredentialResult> {
-  const record = loadOAuthRecord(serverName);
+/**
+ * The read, the expiry decision, the refresh and the save happen under one lease
+ * shared by every process using this store, reading the record only once it is held.
+ */
+async function performRefresh(
+  serverName: string,
+  serverUrl: string | undefined,
+  rejectedAuthorization: string | undefined,
+): Promise<CredentialResult> {
+  try {
+    return await withOAuthRefreshLease(serverName, serverUrl, () =>
+      refreshHeldRecord(serverName, serverUrl, rejectedAuthorization),
+    );
+  } catch (e) {
+    return { kind: "needs-auth", reason: describeMcpError(serverName, e) };
+  }
+}
+
+async function refreshHeldRecord(
+  serverName: string,
+  serverUrl: string | undefined,
+  rejectedAuthorization: string | undefined,
+): Promise<CredentialResult> {
+  const record = loadOAuthRecord(serverName, serverUrl);
   const token = record.token;
   if (!token) return { kind: "none" };
-  if (!isExpired(token)) return { kind: "header", value: authorizationHeader(token) };
+  const current = authorizationHeader(token);
+  if (!isExpired(token) && current !== rejectedAuthorization) {
+    return { kind: "header", value: current };
+  }
   if (!token.refreshToken || !record.client) {
     return { kind: "needs-auth", reason: "missing refresh token or client registration" };
   }
-  const discovery = await ensureDiscovery(serverName, record.discovery);
+  const discovery = await ensureDiscovery(serverName, record.discovery, serverUrl);
   if (!discovery) {
     return { kind: "needs-auth", reason: "could not resolve token endpoint for refresh" };
   }
   try {
+    const resource = serverUrl ?? discovery.resource;
     const refreshed = await refreshAccessToken({
       tokenEndpoint: discovery.tokenEndpoint,
       client: record.client,
       refreshToken: token.refreshToken,
-      ...(discovery.resource ? { resource: discovery.resource } : {}),
+      ...(resource ? { resource } : {}),
       ...(token.scope ? { scope: token.scope } : {}),
     });
-    await saveOAuthToken(serverName, refreshed);
+    await saveOAuthToken(serverName, refreshed, serverUrl);
     return { kind: "header", value: authorizationHeader(refreshed) };
   } catch (e) {
     if (e instanceof InvalidGrantError) {
       return { kind: "needs-auth", reason: "refresh token rejected — re-authentication required" };
     }
-    return { kind: "needs-auth", reason: e instanceof Error ? e.message : String(e) };
+    return { kind: "needs-auth", reason: describeMcpError(serverName, e) };
   }
 }
 
 async function ensureDiscovery(
   serverName: string,
   cached: OAuthDiscoveryState | undefined,
+  serverUrl?: string,
 ): Promise<OAuthDiscoveryState | null> {
   if (cached) return cached;
-  const resource = loadOAuthRecord(serverName).discovery?.resource;
+  const resource = serverUrl ?? loadOAuthRecord(serverName).discovery?.resource;
   if (!resource) return null;
   try {
     const metadata = await discoverAuthServer({ serverUrl: resource });
-    const discovery: OAuthDiscoveryState = {
-      tokenEndpoint: metadata.tokenEndpoint,
-      authorizationEndpoint: metadata.authorizationEndpoint,
-      ...(metadata.registrationEndpoint
-        ? { registrationEndpoint: metadata.registrationEndpoint }
-        : {}),
-      resource,
-    };
-    await patchOAuthRecord(serverName, { discovery });
+    const discovery = discoveryStateFor(metadata, resource);
+    await patchOAuthRecord(serverName, { discovery }, serverUrl);
     return discovery;
   } catch {
     return null;

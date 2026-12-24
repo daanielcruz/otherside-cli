@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { SlashCommand } from "@/commands/index.ts";
@@ -7,6 +7,7 @@ import type { Agent } from "@/engine/queue/index.ts";
 import { Session } from "@/engine/session/index.ts";
 import type { TranscriptEntry } from "@/engine/session/record/types.ts";
 import { makeMacrotaskBatch } from "@/kernel/std/perf/macrotask-batch.ts";
+import { removeScratch } from "@/kernel/std/testing/remove-scratch.ts";
 import type { Broker } from "@/store/app-store/broker.ts";
 import { createApplySlashResult } from "@/ui/app/dispatch/slash-result.ts";
 
@@ -33,7 +34,7 @@ beforeEach(() => {
 afterEach(() => {
   if (savedConfigDir === undefined) delete process.env.OTHERSIDE_CONFIG_DIR;
   else process.env.OTHERSIDE_CONFIG_DIR = savedConfigDir;
-  rmSync(base, { recursive: true, force: true });
+  removeScratch(base);
 });
 
 function applier(running: boolean, submissions: Submission[], skillRuns: SkillRun[] = []) {
@@ -42,11 +43,11 @@ function applier(running: boolean, submissions: Submission[], skillRuns: SkillRu
   const broker = {
     read: () => ({
       provider: "codex",
-      model: "gpt-5.6-terra",
+      model: "gpt-6.1-terra",
       effort: "high",
       fastMode: false,
       permissionMode: "default",
-      orchestrationMode: "disabled",
+      multiProvider: false,
     }),
   } as unknown as Broker;
   return createApplySlashResult({
@@ -68,6 +69,7 @@ function applier(running: boolean, submissions: Submission[], skillRuns: SkillRu
     transcriptBatch: makeMacrotaskBatch(),
     session: new Session("slash-query-text-session", base),
     broker,
+    afterTurn: (work) => work(),
   });
 }
 
@@ -148,6 +150,23 @@ describe("who runs a command that stands in for a prompt", () => {
       { name: "ultraplan", args: "the migration", raw: "/ultraplan the migration" },
     ]);
     expect(submissions).toEqual([]);
+  });
+
+  test("sends the arguments a command resolved in place of the typed ones", async () => {
+    const submissions: Submission[] = [];
+    const skillRuns: SkillRun[] = [];
+    const apply = applier(false, submissions, skillRuns);
+    const quorum = { name: "quorum", kind: "skill", description: "" } as const;
+
+    await apply(
+      { kind: "skill", command: quorum as unknown as SlashCommand, skillArgs: '{"size":3}' },
+      "/quorum which cache layer?",
+    );
+
+    // The typed line stays the visible message; the resolved arguments ride with it.
+    expect(skillRuns).toEqual([
+      { name: "quorum", args: '{"size":3}', raw: "/quorum which cache layer?" },
+    ]);
   });
 
   test("reads the arguments off an alias too, where the name is not in the line", async () => {

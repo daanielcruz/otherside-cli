@@ -1,29 +1,69 @@
 import { emitPushEvent } from "@/backend/index.ts";
-import { autoRoutesNonVision, canSendNatively } from "@/engine/model/facts/capabilities-runtime.ts";
+import { runAsMainAgent } from "@/engine/agents/agent-context.ts";
+import { localWindowTurn } from "@/engine/computer-use/access.ts";
+import { isWindowTaskContinuation } from "@/engine/computer-use/mission.ts";
+import { forgetSpeech } from "@/engine/contract/defaults/speech-audio.ts";
 import { extractBodyMessage } from "@/engine/providers/_shared/retry.ts";
 import {
+  hasPendingMetaMessages,
+  markPreTurnMetaEntriesRecorded,
+  peekPreTurnMetaEntries,
+} from "@/engine/queue/meta-messages.ts";
+import { makeRequestContext } from "@/engine/queue/runtime/request-context.ts";
+import type { TurnReservation } from "@/engine/queue/runtime/turn/guard.ts";
+import { userContentParts } from "@/engine/queue/runtime/user-content-seam.ts";
+import {
+  type BashInputRun,
   bashRunResultMeta,
   bashTurnBlocks,
   bashTurnText,
+  detachedCommandOf,
   promptInputModeOf,
-  runBashInput,
+  startDetachedCommand,
   stripBashPrefix,
 } from "@/engine/queue/turn/bash-input.ts";
-import { extractPastedImages, resolveNonVisionImageBlocks } from "@/engine/queue/turn/input.ts";
+import {
+  extractPastedImages,
+  readsImages,
+  resolveNonVisionImageBlocks,
+} from "@/engine/queue/turn/input.ts";
 import { runSessionTurn } from "@/engine/queue/turn/run-session.ts";
-import { makeTuiTurnObserver } from "@/engine/queue/turn/tui-observer.ts";
+import {
+  drainedUserRecord,
+  drainedUserRow,
+  makeTuiTurnObserver,
+} from "@/engine/queue/turn/tui-observer.ts";
+import { createTurnErrorSink } from "@/engine/queue/turn/turn-error.ts";
+import { runTypedCommand, type TypedCommandRun } from "@/engine/queue/turn/typed-command.ts";
+import {
+  CONVERSATION_ENDED_MESSAGE,
+  conversationEnded,
+} from "@/engine/session/conversation-end.ts";
 import {
   appendAiTitle,
   appendRecord,
+  appendRecords,
   composeSessionTitle,
+  LOCAL_COMMAND_CAVEAT,
   nowIso,
-  revokeLastUnansweredUserMessage,
   type UserMessageRecord,
+  unansweredUserSubmissionId,
 } from "@/engine/session/index.ts";
+import { markLastClient } from "@/engine/session/last-client.ts";
+import { metaEntryRecords, metaMessageRecord } from "@/engine/session/meta-message.ts";
+import type { TranscriptEntry } from "@/engine/session/record/types.ts";
 import { mergeContextUsageSnapshot } from "@/engine/session/usage/snapshot.ts";
 import { classifyError, classifyProviderError } from "@/engine/transport/errors.ts";
-import type { ContentBlock } from "@/kernel/std/types/message.ts";
-import type { ProviderId } from "@/kernel/std/types/provider-ids.ts";
+import { spokenRowText } from "@/engine/voice/voice-chat.ts";
+import { emitQueuedInputDrained } from "@/kernel/channels/session-events.ts";
+import { RequestRetryExhaustedError } from "@/kernel/std/types/error-meta.ts";
+import {
+  type ContentBlock,
+  isSpeechBlock,
+  type Message,
+  type ToolResultMeta,
+  withoutSpeech,
+} from "@/kernel/std/types/message.ts";
 import { setActiveRewindTurn } from "@/kernel/storage/file-history.ts";
 import {
   dispatch,
@@ -32,19 +72,15 @@ import {
   sessionTitleStore,
 } from "@/store/index.ts";
 import { setLiveOutputTokens } from "@/store/live-tokens/index.ts";
-import { promptStore, setPromptKeywordDismissed } from "@/store/prompt/index.ts";
+import { getTranscriptEntries } from "@/store/transcript/index.ts";
 import {
   freezeObserverRef,
   generatorActiveRef,
+  type HandleSlash,
   turnSeedRef,
   turnStartedAtRef,
 } from "@/store/turn-run/index.ts";
-import {
-  compactTerminalRef,
-  errorPanelActiveForTurnRef,
-  pendingErrorRevokeRef,
-  quotaHandledForTurnRef,
-} from "@/store/turn-status/index.ts";
+import { compactTerminalRef, quotaHandledForTurnRef } from "@/store/turn-status/index.ts";
 import {
   activeToolsRef,
   agentModelByCallIdRef,
@@ -57,8 +93,16 @@ import {
   turnHadVisibleOutputRef,
 } from "@/store/turn-tracking/index.ts";
 import { createPromoteContinuation } from "@/ui/app/dispatch/promote-continuation.ts";
+import { withHookContext } from "@/ui/app/dispatch/prompt-hook-gate.ts";
+import { screeningFingerprint } from "@/ui/app/dispatch/prompt-screening.ts";
 import type { DispatchLoop, DispatchLoopDeps } from "@/ui/app/dispatch/types.ts";
-import { pickVerbForTurn, turnCompletionText } from "@/ui/chrome/progress/index.ts";
+import { queuedEntryWithdrawal } from "@/ui/app/drain/queue.ts";
+import { runningBackgroundLabel } from "@/ui/app/status-text.ts";
+import {
+  pickVerbForTurn,
+  stillRunningSuffix,
+  turnCompletionText,
+} from "@/ui/chrome/progress/index.ts";
 import { expandToContentBlocks } from "@/ui/input/paste/references.ts";
 import {
   askAnswerEntry,
@@ -66,22 +110,6 @@ import {
 } from "@/ui/transcript/records/entry-builders.ts";
 import { SILENT_TOOL_NAMES } from "@/ui/transcript/records/from-records.ts";
 import { estimateTokens } from "@/ui/transcript/stats.ts";
-
-function applyAdditionalContext(
-  blocks: ContentBlock[],
-  additionalContext: string[],
-): ContentBlock[] {
-  if (additionalContext.length === 0) return blocks;
-  return [
-    {
-      type: "text",
-      text: additionalContext
-        .map((ctx) => `<system-reminder>${ctx}</system-reminder>`)
-        .join("\n\n"),
-    },
-    ...blocks,
-  ];
-}
 
 /**
  * A turn that ran to its end closes with the line naming how long it took, once it
@@ -93,6 +121,14 @@ export function turnEndsWithCompletionLine(turn: {
   showedOutput: boolean;
 }): boolean {
   return turn.unflushedText.trim().length > 0 || turn.showedOutput;
+}
+
+/** A turn whose input was accepted, as the bookkeeping that ends it needs it. */
+interface AcceptedTurn {
+  generation: number;
+  /** The user row a rewind would cut at, while the turn runs. */
+  rewindTurnId: string | null;
+  flushUsage: () => void;
 }
 
 function formatTurnError(err: unknown): string {
@@ -107,15 +143,53 @@ function formatTurnError(err: unknown): string {
   return status !== null ? `HTTP ${status}: ${message}` : message;
 }
 
+// A paired device's `!` line is never a shell command on this machine: it reaches
+// the model as the text it sent, whether it arrived idle or waited in the queue.
+// Work a voice model hands over is never one either.
+function isTypedHere(opts: Parameters<DispatchLoop["runSubmittedTurn"]>[1]): boolean {
+  if (opts?.isRemote || opts?.fromVoice) return false;
+  return !opts?.queuedEntries?.some((entry) => entry.origin === "paired-device");
+}
+
+function bashInputRow(id: string, command: string, resultMeta: ToolResultMeta): TranscriptEntry {
+  return { id, kind: "bash_input", text: command, resultMeta };
+}
+
+// The row a `!` command opened while it ran settles in place.
+function settleRow(entries: readonly TranscriptEntry[], row: TranscriptEntry): TranscriptEntry[] {
+  const index = entries.findIndex((entry) => entry.id === row.id);
+  if (index === -1) return [...entries, row];
+  const next = [...entries];
+  next[index] = row;
+  return next;
+}
+
+function withLiveOutput(
+  entries: readonly TranscriptEntry[],
+  id: string,
+  text: string,
+): readonly TranscriptEntry[] {
+  const index = entries.findIndex((entry) => entry.id === id);
+  const entry = entries[index];
+  if (entry === undefined || entry.resultMeta !== undefined || entry.liveOutput === text) {
+    return entries;
+  }
+  const next = [...entries];
+  next[index] = { ...entry, liveOutput: text };
+  return next;
+}
+
 export function createRunSubmittedTurn(
   deps: DispatchLoopDeps,
-  wiring: { handleSlash: (rawText: string) => boolean; requestBackgroundResume: () => void },
+  wiring: {
+    handleSlash: HandleSlash;
+    requestBackgroundResume: () => void;
+  },
 ): DispatchLoop["runSubmittedTurn"] {
   const {
     session,
     broker,
     agent,
-    runtimeConfig,
     transcript,
     turnGuard,
     turnLifecycle,
@@ -139,9 +213,8 @@ export function createRunSubmittedTurn(
     setMainLastContext,
     setProgressInputTokens,
     setProgressStartedAt,
-    setTasksExpanded,
     setContextWarningSuppressed,
-    showErrorPanel,
+    showDismissibleError,
     handleQuotaExhausted,
     showUnsupportedImageInput,
     flushDeferredPersistence,
@@ -176,304 +249,607 @@ export function createRunSubmittedTurn(
     });
   };
 
-  const runSubmittedTurn = async (
-    text: string,
-    opts?: {
-      suppressUserTranscript?: boolean;
-      additionalContext?: string[];
-      blocks?: ContentBlock[];
-      isRemote?: boolean;
-      restoreEntryId?: string;
-    },
-  ): Promise<void> => {
-    // Claim the guard before anything else — including the await right below and
-    // the session/transcript mutation further down — so a second concurrent
-    // dispatch (another wake source racing this one) is rejected here, before it
-    // touches shared state, rather than discovering the loss deep inside the try
-    // block below. A no-op when a caller (queue promotion, the background-resume
-    // wake) already reserved on this dispatch's behalf.
-    if (!turnGuard.claim()) return;
-    // Between here and begin() below, any throw or early return must release
-    // the claim (cancelReservation), or the guard sticks in `dispatching` and
-    // the wake driver's reserve() stays blocked until the next user dispatch.
-    await flushDeferredPersistence().catch((err) => {
-      turnGuard.cancelReservation();
-      throw err;
+  // A command with no reply coming, one left running in the background or one the
+  // user stopped, joins the conversation for the model's next turn instead of
+  // starting one. Like a local command, it is led by the caveat so the model does
+  // not answer it unasked. Answers whether it joined.
+  const recordUnansweredCommand = async (
+    command: string,
+    run: BashInputRun,
+    accept: () => boolean,
+    opts: Parameters<DispatchLoop["runSubmittedTurn"]>[1],
+  ): Promise<boolean> => {
+    const ts = nowIso();
+    const commandRecords = [LOCAL_COMMAND_CAVEAT, bashTurnText(command, run)].map((content) =>
+      metaMessageRecord(content, ts, broker.read()),
+    );
+    const withdrawals = (opts?.queuedEntries ?? []).map(queuedEntryWithdrawal);
+    let accepted = false;
+    await appendRecords(session, [...withdrawals, ...commandRecords], {
+      accept: () => {
+        accepted = accept();
+        return accepted;
+      },
     });
-    void import("@/backend/index.ts").then((r) => r.setSessionStatus("streaming")).catch(() => {});
-    dispatch({ type: "view/setRetryStatus", status: null });
-    const turnState = broker.read();
-    const isResume = text.length === 0;
-    if (isResume) {
-      const pendingInjections = agent.injections.peek();
-      for (const injection of pendingInjections) {
-        if (injection.trimStart().startsWith("<task-notification>")) {
-          const noticeId = nextTranscriptId("notice");
-          setTranscript((t) => [
-            ...t,
-            {
-              id: noticeId,
-              kind: "task_notice",
-              text: taskNoticeTextFromNotification(injection),
-              isError: /<status>(?:error|failed)<\/status>/.test(injection),
-            },
-          ]);
+    if (!accepted) return false;
+    session.messages.push(
+      ...commandRecords.map(
+        (record): Message => ({ role: "user", content: [{ type: "text", text: record.content }] }),
+      ),
+    );
+    return true;
+  };
+
+  // A command still running in the background has nothing to answer yet.
+  const recordBackgroundCommand = async (
+    command: string,
+    run: BashInputRun,
+    row: TranscriptEntry,
+    reservation: TurnReservation,
+    opts: Parameters<DispatchLoop["runSubmittedTurn"]>[1],
+  ): Promise<boolean> => {
+    const accepted = await recordUnansweredCommand(
+      command,
+      run,
+      () => {
+        if (!turnGuard.owns(reservation)) return false;
+        if (opts?.canAccept && !opts.canAccept()) return false;
+        opts?.onAccepted?.();
+        return true;
+      },
+      opts,
+    );
+    if (!accepted) return false;
+    setTranscript((entries) => settleRow(entries, row));
+    turnGuard.cancelReservation(reservation);
+    deps.onTurnSettled?.(turnGuard.generation);
+    requestBackgroundResume();
+    return true;
+  };
+
+  // A command the user stopped ran as far as it got, so its queued line never runs
+  // again. The stop already let the next turn start: what it printed waits for no
+  // turn to be running before it joins the conversation.
+  const recordStoppedCommand = (
+    command: string,
+    typed: TypedCommandRun,
+    rowId: string,
+    opts: Parameters<DispatchLoop["runSubmittedTurn"]>[1],
+  ): Promise<void> => {
+    opts?.onAccepted?.();
+    setTranscript((entries) => settleRow(entries, bashInputRow(rowId, command, typed.resultMeta)));
+    return turnGuard.afterTurn(async () => {
+      if (await recordUnansweredCommand(command, typed.run, () => true, opts)) {
+        requestBackgroundResume();
+      }
+    });
+  };
+
+  // While a `!` command runs it is the running turn: the background key and the
+  // interrupt reach it, and its row shows its progress the way a Bash call's does.
+  const runTypedCommandRow = async (command: string, rowId: string): Promise<TypedCommandRun> => {
+    const startedAt = Date.now();
+    setTranscript((entries) => [
+      ...entries,
+      { id: rowId, kind: "bash_input", text: command, startedAt },
+    ]);
+    turnLifecycle.beginTurn("turn", { startedAt });
+    let ended = false;
+    // Work begun since, the reply this command hands over to or a turn started
+    // once the user stopped it, owns the running state from then on.
+    const end = (): void => {
+      if (ended) return;
+      ended = true;
+      if (turnStartedAtRef.current === startedAt && turnGuard.runningGeneration === null) {
+        turnLifecycle.endTurn("turn");
+      }
+    };
+    try {
+      return await runTypedCommand(command, makeRequestContext(agent.deps), {
+        callId: crypto.randomUUID(),
+        onProgress: (text) => setTranscript((entries) => withLiveOutput(entries, rowId, text)),
+        onInterrupt: end,
+      });
+    } finally {
+      end();
+    }
+  };
+
+  const runClaimedTurn = async (
+    text: string,
+    opts?: Parameters<DispatchLoop["runSubmittedTurn"]>[1],
+  ): Promise<void> => {
+    const reservation = turnGuard.claim(opts?.reservation);
+    if (!reservation) return;
+    // Set by acceptance and the setup after it; once a generation is accepted,
+    // every exit, a throw included, ends the turn it began.
+    let acceptedGeneration: number | null = null;
+    let activeRewindTurnId: string | null = null;
+    let flushTurnUsage: () => void = () => {};
+    // The row a `!` command opened, until it settles; input that never joins the
+    // conversation leaves no row behind.
+    let openBashRowId: string | null = null;
+    try {
+      if (conversationEnded(session)) {
+        setTranscript((entries) => [
+          ...entries,
+          { id: nextTranscriptId("notice"), kind: "system", text: CONVERSATION_ENDED_MESSAGE },
+        ]);
+        return;
+      }
+      await flushDeferredPersistence();
+      if (!turnGuard.owns(reservation)) return;
+      dispatch({ type: "view/setRetryStatus", status: null });
+      const turnState = broker.read();
+      const isResume = text.length === 0 && !opts?.queuedEntries?.length;
+      const submissionId = isResume ? unansweredUserSubmissionId(session) : crypto.randomUUID();
+      if (isResume) {
+        const pendingInjections = agent.injections.peek();
+        for (const injection of pendingInjections) {
+          if (injection.trimStart().startsWith("<task-notification>")) {
+            const noticeId = nextTranscriptId("notice");
+            setTranscript((t) => [
+              ...t,
+              {
+                id: noticeId,
+                kind: "task_notice",
+                text: taskNoticeTextFromNotification(injection),
+                isError: /<status>(?:error|failed)<\/status>/.test(injection),
+              },
+            ]);
+          }
         }
       }
-    }
-    const userId = nextTranscriptId("u");
-    turnHadVisibleOutputRef.current = false;
-    quotaHandledForTurnRef.current = false;
-    if (!isResume) {
-      errorPanelActiveForTurnRef.current = false;
-      compactTerminalRef.current = false;
-    }
-    // A `!` bash-mode submission runs the command locally first; the turn then
-    // proceeds as a normal model turn whose user message carries the wrapped
-    // command/stdout/stderr blocks (runBashInput never throws — spawn failures
-    // arrive as stderr, so the guard claimed above stays safe across the await).
-    const bashCommand =
-      !isResume && !opts?.blocks && promptInputModeOf(text) === "bash"
-        ? stripBashPrefix(text)
-        : null;
-    const bashRun = bashCommand !== null ? await runBashInput(bashCommand) : null;
-    const expanded =
-      bashCommand !== null && bashRun !== null
-        ? { blocks: bashTurnBlocks(bashCommand, bashRun), text: bashTurnText(bashCommand, bashRun) }
-        : opts?.blocks
+      const userId = nextTranscriptId("u");
+      turnHadVisibleOutputRef.current = false;
+      quotaHandledForTurnRef.current = false;
+      if (!isResume) {
+        compactTerminalRef.current = false;
+      }
+      // A `!` bash-mode submission typed here runs the command locally first. One
+      // that finishes in the foreground then proceeds as a normal model turn whose
+      // user message carries the wrapped command/stdout/stderr blocks; one moved to
+      // the background or stopped starts no reply. The command never throws (a
+      // failure to start arrives as stderr), so the guard claimed above stays safe
+      // across the await.
+      const bashCommand =
+        !isResume && !opts?.blocks && isTypedHere(opts) && promptInputModeOf(text) === "bash"
+          ? stripBashPrefix(text)
+          : null;
+      let typedCommand: TypedCommandRun | null = null;
+      if (bashCommand !== null) {
+        const detached = detachedCommandOf(bashCommand);
+        if (detached !== null) {
+          const run = startDetachedCommand(detached);
+          const row = bashInputRow(nextTranscriptId("u"), bashCommand, bashRunResultMeta(run));
+          await recordBackgroundCommand(bashCommand, run, row, reservation, opts);
+          return;
+        }
+        openBashRowId = userId;
+        const typed = await runTypedCommandRow(bashCommand, userId);
+        if (typed.outcome === "interrupted") {
+          openBashRowId = null;
+          await recordStoppedCommand(bashCommand, typed, userId, opts);
+          return;
+        }
+        if (!turnGuard.owns(reservation)) return;
+        if (typed.outcome === "backgrounded") {
+          const row = bashInputRow(userId, bashCommand, typed.resultMeta);
+          if (await recordBackgroundCommand(bashCommand, typed.run, row, reservation, opts)) {
+            openBashRowId = null;
+          }
+          return;
+        }
+        typedCommand = typed;
+      }
+      const queuedMessages = opts?.queuedEntries?.map((entry) => {
+        let content = entry.blocks
+          ? { blocks: entry.blocks, text: entry.expanded }
+          : expandToContentBlocks(entry.expanded, pasteStoreRef.current, session.id);
+        if (bashCommand !== null && typedCommand !== null) {
+          content = {
+            blocks: bashTurnBlocks(bashCommand, typedCommand.run),
+            text: bashTurnText(bashCommand, typedCommand.run),
+          };
+        }
+        const pastedImages =
+          entry.pastedImages ??
+          extractPastedImages(entry.expanded, pasteStoreRef.current).pastedImages;
+        return {
+          text: content.text,
+          blocks: withHookContext(content.blocks, entry.hookContext ?? []),
+          queueId: entry.id,
+          pastedImages,
+          remotePayload: entry.remotePayload,
+        };
+      });
+      const queuedParts = userContentParts(queuedMessages?.map((message) => message.blocks) ?? []);
+      let expanded: { blocks: ContentBlock[]; text: string };
+      if (queuedMessages?.length) {
+        // Each queued prompt is its own message, joined into one request.
+        expanded = {
+          blocks: queuedParts.flat(),
+          text: queuedMessages.map((message) => message.text).join("\n"),
+        };
+      } else if (bashCommand !== null && typedCommand !== null) {
+        expanded = {
+          blocks: bashTurnBlocks(bashCommand, typedCommand.run),
+          text: bashTurnText(bashCommand, typedCommand.run),
+        };
+      } else {
+        expanded = opts?.blocks
           ? { blocks: opts.blocks, text }
-          : expandToContentBlocks(text, pasteStoreRef.current);
-    const inlineImageBlocks = expanded.blocks.filter((b: ContentBlock) => b.type === "image");
-    const handlesImageInput =
-      canSendNatively(turnState.provider, turnState.model) ||
-      autoRoutesNonVision(turnState.provider) ||
-      Boolean(runtimeConfig.imageParserProvider);
-    if (inlineImageBlocks.length > 0 && !handlesImageInput) {
-      showUnsupportedImageInput(turnState.provider);
-      // Release the claim taken at the top — no begin() will follow, and a
-      // claim left in `dispatching` blocks the wake driver's reserve() until
-      // the next user dispatch self-heals it.
-      turnGuard.cancelReservation();
-      return;
-    }
-    const expandedText = expanded.text.length > 0 ? expanded.text : text;
-    if (opts?.restoreEntryId !== undefined) {
-      currentTurnPromptRef.current = expandedText;
-      currentTurnUserIdRef.current = opts.restoreEntryId;
-    } else {
-      currentTurnPromptRef.current = isResume ? null : expandedText;
-      currentTurnUserIdRef.current = isResume ? null : userId;
-    }
-    if (!isResume) {
-      session.append("user_input", { text: expandedText });
-      const { pastedImages, imagePasteIds } = extractPastedImages(text, pasteStoreRef.current);
-      const userRecord: UserMessageRecord = {
-        type: "user_message",
-        ts: nowIso(),
-        content: expandedText,
-        provider: turnState.provider,
-        model: turnState.model,
-        permissionMode: turnState.permissionMode,
-        ...(pastedImages.length > 0 ? { pastedImages, imagePasteIds } : {}),
-        ...(inlineImageBlocks.length > 0 ? { inlineImages: inlineImageBlocks } : {}),
-        ...(opts?.isRemote ? { isRemote: true } : {}),
+          : opts?.fromVoice
+            ? { blocks: [{ type: "text", text }], text }
+            : expandToContentBlocks(text, pasteStoreRef.current, session.id);
+      }
+      const inlineImageBlocks = expanded.blocks.filter((b: ContentBlock) => b.type === "image");
+      const handlesImageInput = readsImages(turnState, agent.deps.config);
+      if (inlineImageBlocks.length > 0 && !handlesImageInput) {
+        showUnsupportedImageInput(turnState.provider);
+        turnGuard.cancelReservation(reservation);
+        return;
+      }
+      const expandedText = expanded.text.length > 0 ? expanded.text : text;
+      if (opts?.restoreEntryId !== undefined) {
+        currentTurnPromptRef.current = expandedText;
+        currentTurnUserIdRef.current = opts.restoreEntryId;
+      } else {
+        currentTurnPromptRef.current = isResume ? null : expandedText;
+        currentTurnUserIdRef.current = isResume ? null : userId;
+      }
+      // Every refusal comes before the generation is claimed, so refused input
+      // leaves no turn behind.
+      const accept = (): boolean => {
+        if (!turnGuard.owns(reservation)) return false;
+        if (opts?.canAccept && !opts.canAccept()) return false;
+        acceptedGeneration = turnGuard.begin(reservation);
+        if (acceptedGeneration === null) return false;
+        opts?.onAccepted?.();
+        markLastClient(session);
+        return true;
       };
-      await appendRecord(session, userRecord).catch((err) => {
-        turnGuard.cancelReservation();
-        throw err;
-      });
-      if (currentTurnUserIdRef.current === userId && !opts?.suppressUserTranscript) {
-        setTranscript((t) => [
-          ...t,
-          bashCommand !== null && bashRun !== null
-            ? {
-                id: userId,
-                kind: "bash_input" as const,
-                text: bashCommand,
-                resultMeta: bashRunResultMeta(bashRun),
-                ...(typeof userRecord.uuid === "string" ? { anchor: userRecord.uuid } : {}),
-              }
-            : {
-                id: userId,
-                kind: "user" as const,
-                text: expandedText,
-                ...(typeof userRecord.uuid === "string" ? { anchor: userRecord.uuid } : {}),
-                ...(pastedImages.length > 0
-                  ? {
-                      images: pastedImages.map((img) => ({
-                        id: img.id,
-                        mediaType: img.mediaType,
-                        ...(img.localPath ? { localPath: img.localPath } : {}),
-                      })),
-                    }
-                  : {}),
-              },
-        ]);
-      }
-      if (!opts?.suppressUserTranscript && bashCommand === null && !expandedText.startsWith("/")) {
-        maybeGenerateSessionTitle(expandedText);
-      }
-    }
-    const activeRewindTurnId = isResume ? null : userId;
-    if (activeRewindTurnId !== null) setActiveRewindTurn(session.id, activeRewindTurnId);
-
-    const startId = `a_${session.eventSeq}_0`;
-    setStreamingId(startId);
-    setStreamingText("");
-    setStreamingThinking("");
-    setStreamingCommittedLen(0);
-    dispatch({
-      type: "view/setTurnVerb",
-      verb: pickVerbForTurn(turnSeedRef.current),
-    });
-    dispatch({ type: "view/setTurnTipIndex", index: turnSeedRef.current });
-    turnSeedRef.current += 1;
-    const turnStartedAt = Date.now();
-    turnStartedAtRef.current = turnStartedAt;
-    const turnInputEstimate = isResume
-      ? 0
-      : estimateTokens([...transcript, { id: userId, kind: "user", text: expandedText }], "");
-    setProgressInputTokens(0);
-    setLiveOutputTokens(0);
-    dispatch({ type: "view/setSpinnerMode", mode: "requesting" });
-    activeToolsRef.current = 0;
-    resetThinkingStatus();
-    turnLifecycle.beginTurn("turn", { startedAt: turnStartedAt });
-
-    let flushTurnUsage: () => void = () => {};
-    // Claim this turn's generation. begin() inside the try guarantees the finally
-    // settles it even if setup throws. claim() above already reserved the guard,
-    // so this should always succeed — null stays possible only if something
-    // outside this gate (e.g. a skill run) called begin() directly and won the
-    // race; the reads and settle below then treat this turn as not-live rather
-    // than settling a generation it does not own.
-    let generation: number | null = null;
-    try {
-      generation = turnGuard.begin();
-      if (generation === null) return;
-      generatorActiveRef.current = true;
-      const {
-        observer: turnObserver,
-        flushAssistant,
-        flushTurnEnd,
-        freeze: freezeObserver,
-        snapshot,
-      } = makeTuiTurnObserver({
-        startId,
-        session,
-        broker,
-        turnState,
-        recordProviderUsage,
-        mergeContextUsageSnapshot,
-        setStreamingText,
-        setStreamingThinking,
-        setStreamingCommittedLen,
-        setStreamingId,
-        setTranscript,
-        transcriptBatch,
-        setProgressInputTokens,
-        setProgressStartedAt,
-        setTasksExpanded,
-        setCodexUsage,
-        setMainTokenTotals,
-        setMainLastContext,
-        setContextWarningSuppressed,
-        setAgentNested,
-        setAgentBackgrounded,
-        agentModelByCallIdRef,
-        activeToolsRef,
-        forkActionRef,
-        currentAgentCallIdRef,
-        forkToCallIdRef,
-        turnHadVisibleOutputRef,
-        turnSeedRef,
-        endThinkingStatus,
-        beginThinkingStatus,
-        handleQuotaExhausted,
-        showErrorPanel,
-        agentBlockText,
-        askAnswerEntry,
-        silentToolNames: SILENT_TOOL_NAMES,
-        dispatch,
-        setLiveOutputTokens,
-        emitPushEvent,
-      });
-      flushTurnUsage = flushTurnEnd;
-      freezeObserverRef.current = freezeObserver;
-      agent.setPendingUserInputDrainer(pendingInputDrainer);
-      const resolvedBlocks = await resolveNonVisionImageBlocks({
-        blocks: expanded.blocks,
-        text,
-        turnState,
-        session: { id: session.id, cwd: session.cwd },
-        imageParserProvider: runtimeConfig.imageParserProvider as ProviderId | undefined,
-      });
-      const turnBlocks = applyAdditionalContext(resolvedBlocks, opts?.additionalContext ?? []);
-      // A dismissed keyword is not passed along: with no keyword text the turn
-      // reads no request, which is exactly what dismissing it meant.
-      const keywordText = promptStore.getState().keywordDismissed ? undefined : text;
-      await runSessionTurn(agent.runTurn(turnBlocks, keywordText), turnObserver);
-      setPromptKeywordDismissed(false);
-      generatorActiveRef.current = false;
-      const { acc, accThinking, sawUsageEvent, progressState } = snapshot();
-      if (!sawUsageEvent && turnGuard.generation === generation) {
-        const estimatedOutputTokens = Math.round(progressState.responseChars / 4);
-        recordProviderUsage(
-          turnState.provider,
-          turnState.model,
-          turnInputEstimate,
-          estimatedOutputTokens,
-          0,
-          0,
-          0,
-          { estimated: true },
+      if (queuedMessages?.length) {
+        const records = queuedMessages.map((message, index) => ({
+          ...drainedUserRecord(message, turnState),
+          modelContent: queuedParts[index] ?? [],
+          ...(submissionId ? { submissionId } : {}),
+        }));
+        // Withdrawals go first, so the batch's records stay the last unanswered input
+        // a retry from the error panel re-sends with its submission identity.
+        const withdrawals = (opts?.withdrawnEntries ?? []).map(queuedEntryWithdrawal);
+        await appendRecords(session, [...withdrawals, ...records], { accept });
+        if (acceptedGeneration === null || turnGuard.generation !== acceptedGeneration) return;
+        const rows = queuedMessages.map((message, index) => {
+          session.append("user_input", { text: message.text });
+          const id = index === 0 ? userId : nextTranscriptId("u");
+          const anchor = records[index]?.uuid;
+          if (bashCommand !== null && typedCommand !== null) {
+            return {
+              ...bashInputRow(id, bashCommand, typedCommand.resultMeta),
+              ...(anchor ? { anchor } : {}),
+            };
+          }
+          return drainedUserRow(id, message, anchor);
+        });
+        setTranscript((entries) => rows.reduce(settleRow, entries));
+        openBashRowId = null;
+        emitQueuedInputDrained(queuedMessages);
+      } else if (!isResume) {
+        session.append("user_input", { text: expandedText });
+        const extracted = opts?.fromVoice
+          ? { pastedImages: [], imagePasteIds: [] }
+          : extractPastedImages(text, pasteStoreRef.current);
+        const pastedImages = opts?.pastedImages ?? extracted.pastedImages;
+        const imagePasteIds =
+          opts?.pastedImages?.map((image) => image.id) ?? extracted.imagePasteIds;
+        const deliveredBlocks = withHookContext(
+          withoutSpeech(expanded.blocks),
+          opts?.additionalContext ?? [],
         );
-      }
-      if (
-        turnEndsWithCompletionLine({
-          unflushedText: acc + accThinking,
-          showedOutput: turnHadVisibleOutputRef.current,
-        }) &&
-        turnGuard.generation === generation
-      ) {
-        await flushAssistant();
-        const startedAt = turnStartedAtRef.current;
-        const elapsedMs = startedAt !== null ? Date.now() - startedAt : 0;
-        const durationId = nextTranscriptId("turn_done");
-        setTranscript((t) => [
-          ...t,
-          {
-            id: durationId,
-            kind: "compact_done",
-            text: turnCompletionText(elapsedMs, new Date()),
-            muted: true,
-          },
-        ]);
-      }
-    } catch (err) {
-      generatorActiveRef.current = false;
-      if (turnGuard.generation === generation) {
-        const msg = formatTurnError(err);
-        emitPushEvent("error", JSON.stringify({ message: msg }));
-        const detailed = classifyProviderError(err, { attempt: 1 });
-        const meta = classifyError({
-          err,
-          decision: detailed,
+        const matchesPlainText =
+          deliveredBlocks.length === 1 &&
+          deliveredBlocks[0]?.type === "text" &&
+          deliveredBlocks[0].text === expandedText &&
+          deliveredBlocks[0].reminder_type === undefined &&
+          inlineImageBlocks.length === 0;
+        const userRecord: UserMessageRecord = {
+          type: "user_message",
+          ts: nowIso(),
+          content: expandedText,
+          ...(matchesPlainText ? {} : { modelContent: deliveredBlocks }),
+          ...(submissionId ? { submissionId } : {}),
           provider: turnState.provider,
           model: turnState.model,
-          attempt: 1,
-          source: "stream-retry",
+          permissionMode: turnState.permissionMode,
+          ...(pastedImages.length > 0 ? { pastedImages, imagePasteIds } : {}),
+          ...(inlineImageBlocks.length > 0 ? { inlineImages: inlineImageBlocks } : {}),
+          ...(opts?.isRemote ? { isRemote: true } : {}),
+          ...(opts?.fromVoice ? { fromVoice: true } : {}),
+          ...(opts?.queueId ? { queueId: opts.queueId } : {}),
+          ...(expanded.blocks.some(isSpeechBlock) ? { speechAttached: true } : {}),
+        };
+        const preTurnEntries = peekPreTurnMetaEntries(session.id);
+        if (preTurnEntries.length > 0) {
+          const preTurnRecords = metaEntryRecords(preTurnEntries, userRecord.ts, turnState);
+          await appendRecords(session, [...preTurnRecords, userRecord], { accept });
+        } else {
+          await appendRecord(session, userRecord, { accept });
+        }
+        if (acceptedGeneration === null || turnGuard.generation !== acceptedGeneration) return;
+        if (preTurnEntries.length > 0) {
+          markPreTurnMetaEntriesRecorded(session.id, preTurnEntries.length);
+        }
+        if (currentTurnUserIdRef.current === userId && !opts?.suppressUserTranscript) {
+          const row: TranscriptEntry =
+            bashCommand !== null && typedCommand !== null
+              ? {
+                  ...bashInputRow(userId, bashCommand, typedCommand.resultMeta),
+                  ...(typeof userRecord.uuid === "string" ? { anchor: userRecord.uuid } : {}),
+                }
+              : {
+                  id: userId,
+                  kind: "user" as const,
+                  text: opts?.fromVoice ? spokenRowText(expandedText) : expandedText,
+                  ...(typeof userRecord.uuid === "string" ? { anchor: userRecord.uuid } : {}),
+                  ...(pastedImages.length > 0
+                    ? {
+                        images: pastedImages.map((img) => ({
+                          id: img.id,
+                          mediaType: img.mediaType,
+                          ...(img.localPath ? { localPath: img.localPath } : {}),
+                        })),
+                      }
+                    : {}),
+                };
+          setTranscript((t) => settleRow(t, row));
+          openBashRowId = null;
+        }
+        if (
+          !opts?.suppressUserTranscript &&
+          bashCommand === null &&
+          !expandedText.startsWith("/")
+        ) {
+          maybeGenerateSessionTitle(expandedText);
+        }
+      }
+      if (isResume && !accept()) return;
+      if (acceptedGeneration === null) return;
+      activeRewindTurnId = isResume ? null : userId;
+      if (activeRewindTurnId !== null) setActiveRewindTurn(session.id, activeRewindTurnId);
+
+      const startId = `a_${session.eventSeq}_0`;
+      setStreamingId(startId);
+      setStreamingText("");
+      setStreamingThinking("");
+      setStreamingCommittedLen(0);
+      dispatch({
+        type: "view/setTurnVerb",
+        verb: pickVerbForTurn(turnSeedRef.current),
+      });
+      dispatch({ type: "view/setTurnTipIndex", index: turnSeedRef.current });
+      turnSeedRef.current += 1;
+      const turnStartedAt = Date.now();
+      turnStartedAtRef.current = turnStartedAt;
+      const turnInputEstimate = isResume
+        ? 0
+        : estimateTokens([...transcript, { id: userId, kind: "user", text: expandedText }], "");
+      setProgressInputTokens(0);
+      setLiveOutputTokens(0);
+      dispatch({ type: "view/setSpinnerMode", mode: "requesting" });
+      activeToolsRef.current = 0;
+      resetThinkingStatus();
+      turnLifecycle.beginTurn("turn", { startedAt: turnStartedAt });
+
+      const generation = acceptedGeneration;
+      void import("@/backend/index.ts")
+        .then((backend) => {
+          if (turnGuard.generation === generation) backend.setSessionStatus("streaming");
+        })
+        .catch(() => {});
+      let settleFailedReply: () => Promise<unknown> = async () => {};
+      let pendingReplyText: () => string = () => "";
+      const reportTurnError = createTurnErrorSink({
+        session,
+        provider: turnState.provider,
+        model: turnState.model,
+        isCurrent: () => turnGuard.generation === generation,
+        settleReply: () => settleFailedReply(),
+        setTranscript,
+        emitPushEvent,
+      });
+      try {
+        generatorActiveRef.current = true;
+        const {
+          observer: turnObserver,
+          flushAssistant,
+          settleLiveReply,
+          flushTurnEnd,
+          freeze: freezeObserver,
+          dropUnstartedRows,
+          snapshot,
+        } = makeTuiTurnObserver({
+          startId,
+          session,
+          broker,
+          turnState,
+          recordProviderUsage,
+          mergeContextUsageSnapshot,
+          setStreamingText,
+          setStreamingThinking,
+          setStreamingCommittedLen,
+          setStreamingId,
+          setTranscript,
+          getTranscriptEntries,
+          transcriptBatch,
+          setProgressInputTokens,
+          setProgressStartedAt,
+          setCodexUsage,
+          setMainTokenTotals,
+          setMainLastContext,
+          setContextWarningSuppressed,
+          setAgentNested,
+          setAgentBackgrounded,
+          agentModelByCallIdRef,
+          activeToolsRef,
+          forkActionRef,
+          currentAgentCallIdRef,
+          forkToCallIdRef,
+          turnHadVisibleOutputRef,
+          turnSeedRef,
+          endThinkingStatus,
+          beginThinkingStatus,
+          handleQuotaExhausted,
+          reportTurnError,
+          agentBlockText,
+          askAnswerEntry,
+          silentToolNames: SILENT_TOOL_NAMES,
+          dispatch,
+          setLiveOutputTokens,
+          emitPushEvent,
         });
-        if (meta.errorClass !== "subagent-background") {
-          showErrorPanel(meta);
-          pendingErrorRevokeRef.current = !turnHadVisibleOutputRef.current;
-        } else if (!turnHadVisibleOutputRef.current) {
-          revokeLastUnansweredUserMessage(session);
+        settleFailedReply = flushAssistant;
+        pendingReplyText = () => {
+          const { acc, accThinking } = snapshot();
+          return acc + accThinking;
+        };
+        flushTurnUsage = flushTurnEnd;
+        freezeObserverRef.current = freezeObserver;
+        agent.setPendingUserInputDrainer(() =>
+          pendingInputDrainer({
+            session,
+            turnState,
+            settleLiveReply,
+            isCurrent: () => turnGuard.generation === generation,
+          }),
+        );
+        if (turnGuard.generation !== generation) return;
+        // Image preparation is part of the accepted turn: its input is durable and
+        // visible, and cancellation and retry feedback have the same owner as the reply.
+        const inputController = new AbortController();
+        agent.activeAbortController = inputController;
+        let resolvedBlocks: ContentBlock[];
+        try {
+          resolvedBlocks = await resolveNonVisionImageBlocks({
+            blocks: expanded.blocks,
+            text: expandedText,
+            turnState,
+            session: { id: session.id, cwd: session.cwd },
+            config: agent.deps.config,
+            abortSignal: inputController.signal,
+            onRetryStatus: (event) => {
+              if (turnGuard.generation === generation && !inputController.signal.aborted)
+                return turnObserver.retry_status?.(event);
+            },
+          });
+        } finally {
+          if (agent.activeAbortController === inputController) agent.activeAbortController = null;
+        }
+        if (turnGuard.generation !== generation || inputController.signal.aborted) return;
+        dispatch({ type: "view/setRetryStatus", status: null });
+        const turnBlocks = withHookContext(resolvedBlocks, opts?.additionalContext ?? []);
+        const directive = opts?.workflowRequested
+          ? { workflowRequested: true as const }
+          : undefined;
+        session.pendingUserSubmissionId = submissionId;
+        try {
+          await runSessionTurn(agent.runTurn(turnBlocks, directive), turnObserver);
+        } finally {
+          if (turnGuard.generation === generation) dropUnstartedRows();
+          if (session.pendingUserSubmissionId === submissionId)
+            session.pendingUserSubmissionId = null;
+          forgetSpeech(session.messages);
+        }
+        if (turnGuard.generation === generation) generatorActiveRef.current = false;
+        const { sawUsageEvent, progressState } = snapshot();
+        if (!sawUsageEvent && turnGuard.generation === generation) {
+          const estimatedOutputTokens = Math.round(progressState.responseChars / 4);
+          recordProviderUsage(
+            turnState.provider,
+            turnState.model,
+            turnInputEstimate,
+            estimatedOutputTokens,
+            0,
+            0,
+            0,
+            { estimated: true },
+          );
+        }
+      } catch (err) {
+        if (turnGuard.generation === generation) {
+          generatorActiveRef.current = false;
+          const msg = formatTurnError(err);
+          const detailed = classifyProviderError(err, {
+            attempt: 1,
+            provider: turnState.provider,
+            model: turnState.model,
+          });
+          const meta =
+            err instanceof RequestRetryExhaustedError
+              ? err.meta
+              : classifyError({
+                  err,
+                  decision: detailed,
+                  provider: turnState.provider,
+                  model: turnState.model,
+                  attempt: 1,
+                  source: "stream-retry",
+                });
+          dispatch({ type: "view/setRetryStatus", status: null });
+          await reportTurnError({ message: msg, meta });
+          if (meta.errorClass !== "subagent-background") turnHadVisibleOutputRef.current = true;
+        }
+      } finally {
+        if (
+          turnGuard.generation === generation &&
+          turnEndsWithCompletionLine({
+            unflushedText: pendingReplyText(),
+            showedOutput: turnHadVisibleOutputRef.current,
+          })
+        ) {
+          await settleFailedReply();
+          if (turnGuard.generation === generation) {
+            const startedAt = turnStartedAtRef.current;
+            const elapsedMs = startedAt !== null ? Date.now() - startedAt : 0;
+            setTranscript((entries) => [
+              ...entries,
+              {
+                id: nextTranscriptId("turn_done"),
+                kind: "compact_done",
+                text:
+                  turnCompletionText(elapsedMs, new Date()) +
+                  stillRunningSuffix(runningBackgroundLabel()),
+                muted: true,
+                endsTurn: true,
+              },
+            ]);
+          }
         }
       }
     } finally {
-      flushTurnUsage();
-      freezeObserverRef.current = null;
+      const unsettledRowId = openBashRowId;
+      if (unsettledRowId !== null) {
+        setTranscript((entries) => entries.filter((entry) => entry.id !== unsettledRowId));
+      }
+      turnGuard.cancelReservation(reservation);
+      if (acceptedGeneration !== null) {
+        await endAcceptedTurn({
+          generation: acceptedGeneration,
+          rewindTurnId: activeRewindTurnId,
+          flushUsage: flushTurnUsage,
+        });
+      }
+    }
+  };
+
+  // The one way an accepted turn ends, however it got there: completed, failed,
+  // cancelled, or thrown out of its setup. The guard settles even when clearing
+  // the turn's state throws, so the next prompt or queued batch never waits for Esc.
+  const endAcceptedTurn = async (turn: AcceptedTurn): Promise<void> => {
+    const { generation } = turn;
+    try {
+      turn.flushUsage();
+      if (turnGuard.generation === generation) freezeObserverRef.current = null;
       // Ownership check: if the generation has moved on, a NEWER turn is already
       // live (a stalled cancelled-turn teardown raced a promotion) — clearing
       // these here would clobber ITS streaming state. A cancelled turn's own
@@ -492,67 +868,74 @@ export function createRunSubmittedTurn(
       // Turns are serialised and the loop has stopped by the finally, so any
       // remainder is dead — clear it. (forkToCallIdRef is left alone: a
       // backgrounded fork keeps its entry until its own fork_complete.)
-      agentModelByCallIdRef.current.clear();
-      forkActionRef.current.clear();
-      if (activeRewindTurnId !== null) setActiveRewindTurn(session.id, null);
-      // settle() is false when this turn was cancelled (abort bumped the
-      // generation) or superseded: the turn's own resume of ITSELF is dropped so
-      // the cancel is not undone by a racing re-dispatch (the come-back fix). The
-      // turn's own UI teardown still runs in the else branch below either way.
-      const isLiveTurn = generation !== null && turnGuard.settle(generation);
-      // Bug B (force-promote on cancel): even a cancelled/superseded turn must
-      // drain the queue so OTHER messages queued behind it are not stranded — but
-      // only if it can atomically claim the guard. reserve() (idle→dispatching)
-      // loses to a real new turn that already began (running), in which case we
-      // leave the queue for that turn. The promoted messages are DIFFERENT from
-      // the cancelled prompt (that stays gated on settle above → no come-back);
-      // the runSubmittedTurn dispatch below consumes the reservation via begin().
-      const promoteQueued = !isLiveTurn && getQueueMessages().length > 0 && turnGuard.reserve();
-      let promotionDispatched = false;
-      const continuation =
-        isLiveTurn || promoteQueued
-          ? postTurnDrain()
-          : { nextText: null, nextSuppress: false, nextRestoreEntryId: undefined };
-      if (continuation.nextText !== null) {
-        // Turn-scoped resets + endTurn only for the slash branch: a promoted
-        // slash may not start a new turn at all (a handled command, or a
-        // hook-blocked fallback), so the UI must fall back to idle before it
-        // runs. The text branch skips this and lets the recursive
-        // runSubmittedTurn's own beginTurn overwrite this turn's state directly,
-        // avoiding a busy-false-then-true flicker between the two turns.
-        if (continuation.nextText.trim().startsWith("/")) {
-          currentTurnPromptRef.current = null;
-          currentTurnUserIdRef.current = null;
-          turnHadVisibleOutputRef.current = false;
-          quotaHandledForTurnRef.current = false;
-          turnLifecycle.endTurn("turn");
-        }
-        promotionDispatched = await promoteContinuation(continuation);
-      } else {
+      if (turnGuard.generation === generation || !turnGuard.active) {
+        agentModelByCallIdRef.current.clear();
+        forkActionRef.current.clear();
+        if (turn.rewindTurnId !== null) setActiveRewindTurn(session.id, null);
+      }
+    } finally {
+      const isLiveTurn = turnGuard.settle(generation);
+      deps.onTurnSettled?.(generation);
+      if (!turnGuard.active) {
         currentTurnPromptRef.current = null;
         currentTurnUserIdRef.current = null;
         turnHadVisibleOutputRef.current = false;
         quotaHandledForTurnRef.current = false;
         turnLifecycle.endTurn("turn");
-        void import("@/backend/index.ts").then((r) => r.setSessionStatus("idle")).catch(() => {});
-        requestBackgroundResume();
+        // Queued input whose hooks still run holds the queue: nothing is selected,
+        // and the session is idle until that answer releases it.
+        const continuation = getQueueMessages().length > 0 ? postTurnDrain() : null;
+        if (continuation !== null && continuation.nextText !== null) {
+          await promoteContinuation(continuation);
+        } else if (isLiveTurn) {
+          void import("@/backend/index.ts")
+            .then((backend) => {
+              if (!turnGuard.active) backend.setSessionStatus("idle");
+            })
+            .catch(() => {});
+          requestBackgroundResume();
+        }
       }
-      // A forced promotion that reserved the guard but never dispatched a turn
-      // (queue held only pending-changes, a handled slash, or a hook-blocked
-      // prompt) would otherwise strand the guard in `dispatching`; release it.
-      if (promoteQueued && !promotionDispatched) turnGuard.cancelReservation();
     }
+  };
+
+  // A session turn can be woken from inside a helper agent's async scope (its
+  // completion arms the resume timer); the turn itself always runs as the session.
+  const runSubmittedTurn: DispatchLoop["runSubmittedTurn"] = (text, opts) => {
+    const paired =
+      opts?.isRemote || opts?.queuedEntries?.some((entry) => entry.origin === "paired-device");
+    const windowContinuation =
+      !text.trim() &&
+      !opts?.queuedEntries?.length &&
+      !opts?.suppressUserTranscript &&
+      agent.injections.peek().length === 0 &&
+      !hasPendingMetaMessages(session.id) &&
+      isWindowTaskContinuation(session.id);
+    const local =
+      !paired && (Boolean(text.trim()) || windowContinuation)
+        ? { sessionId: session.id, record: recordProviderUsage }
+        : undefined;
+    return localWindowTurn.run(local, () => runAsMainAgent(() => runClaimedTurn(text, opts)));
   };
 
   // Defined after runSubmittedTurn so it can close over it for recursive
   // promotion; only invoked once module setup completes, so the forward
   // reference is safe.
   const promoteContinuation = createPromoteContinuation({
-    runtimeConfig,
+    session,
+    turnGuard,
+    acknowledgeCommand: (queueId, text) => {
+      void appendRecord(session, { type: "injection_dequeued", ts: nowIso(), text, queueId }).catch(
+        () => {},
+      );
+    },
+    currentConfig: () => agent.deps.config,
+    readScreening: () => screeningFingerprint(agent.deps.config, broker.read().permissionMode),
     setTranscript,
     handleSlash,
     runSubmittedTurn,
     requestBackgroundResume,
+    showDismissibleError,
   });
 
   return runSubmittedTurn;

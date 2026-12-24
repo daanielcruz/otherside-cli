@@ -1,7 +1,7 @@
 import type { ProviderId } from "@/kernel/std/types/provider-ids.ts";
 import { loadFor, saveFor } from "@/kernel/storage/credentials.ts";
 
-const PLAN_PROVIDERS = ["glm", "minimax"] as const;
+const PLAN_PROVIDERS = ["zai", "minimax"] as const;
 type PlanProvider = (typeof PLAN_PROVIDERS)[number];
 const PLAN_PROVIDER_SET: ReadonlySet<string> = new Set(PLAN_PROVIDERS);
 
@@ -17,10 +17,10 @@ export async function currentProviderPlan(provider: ProviderId): Promise<string 
 
 export async function saveProviderPlan(provider: ProviderId, level: string | null): Promise<void> {
   if (!level || !isPlanProvider(provider)) return;
-  if (provider === "glm") {
-    const creds = await loadFor("glm");
+  if (provider === "zai") {
+    const creds = await loadFor("zai");
     if (!creds?.zcodeJwtToken || creds.plan === level) return;
-    await saveFor("glm", { ...creds, plan: level });
+    await saveFor("zai", { ...creds, plan: level });
     return;
   }
   const creds = await loadFor("minimax");

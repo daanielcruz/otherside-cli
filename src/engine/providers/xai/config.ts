@@ -1,11 +1,15 @@
 import type { ApiProvider, ProviderConfig } from "@/engine/contract/types.ts";
 import { composeFlatMessages } from "@/engine/providers/_shared/compose-flat.ts";
+import { isXaiSearchEntitlementError } from "@/engine/providers/_shared/error-rules.ts";
+import { parseWireError } from "@/engine/providers/_shared/error-wire.ts";
 import { markReasoningReplayRejected } from "@/engine/providers/_shared/reasoning-replay-state.ts";
 import { ProviderHttpError } from "@/engine/providers/_shared/retry.ts";
 import { Auth, beginLogin as xaiBeginLogin } from "@/engine/providers/xai/auth.ts";
+import { xaiExtraSignIns } from "@/engine/providers/xai/extra-sign-ins.ts";
 import { fingerprint } from "@/engine/providers/xai/fingerprint.ts";
 import { GROK_MODELS } from "@/engine/providers/xai/models.ts";
 import { xaiPromptAdapter } from "@/engine/providers/xai/prompt-adapter.ts";
+import { disableXSearch } from "@/engine/providers/xai/search/request.ts";
 import { xaiStream } from "@/engine/providers/xai/stream.ts";
 import {
   translateRequestGrok as translateRequest,
@@ -13,6 +17,7 @@ import {
 } from "@/engine/providers/xai/translate.ts";
 import { classifyProviderError } from "@/engine/transport/_infra/classify/classify.ts";
 import { providerDisplayName } from "@/kernel/std/types/provider-ids.ts";
+import type { RequestContext } from "@/kernel/std/types/request.ts";
 
 // xAI's chat proxy is the OpenAI Responses protocol, so grok rides the
 // `codex-responses` Api tag. There is no runtime dispatch on the Api literal —
@@ -29,6 +34,9 @@ const PROVIDER: ApiProvider<"codex-responses"> = {
 // Soft 429s on this surface settle or become hard limits quickly; two attempts
 // (one retry) is the local budget — not the shared DEFAULT_MAX_ATTEMPTS=10.
 const XAI_RATE_LIMIT_MAX_ATTEMPTS = 2;
+const recoveredSearchRequests = new WeakSet<RequestContext>();
+const X_SEARCH_UNAVAILABLE_NOTICE =
+  "X search is unavailable for this account; continuing with web search only.";
 
 // A replayed encrypted-reasoning blob whose chain was broken (provider switch)
 // is rejected by the chat proxy. xAI rides the same Responses protocol as codex,
@@ -67,6 +75,7 @@ export const config: ProviderConfig<"codex-responses"> = {
   },
   defaultModelId: "grok-4.7",
   fallbackEfforts: { levels: ["low", "medium", "high", "xhigh"], default: "high" },
+  hostedSearchOnly: true,
   // WebSearch is served by the hosted web_search tool the translator injects, so
   // keep it out of the client catalog (no local DuckDuckGo fallback for xai).
   deferredOverrides: {
@@ -77,6 +86,16 @@ export const config: ProviderConfig<"codex-responses"> = {
   promptAdapter: xaiPromptAdapter,
   recoverableError: (err, ctx, attempt) => {
     const body = err instanceof ProviderHttpError ? err.body : "";
+    if (isXaiSearchEntitlementError(parseWireError(body)) && !recoveredSearchRequests.has(ctx)) {
+      recoveredSearchRequests.add(ctx);
+      const firstDenial = disableXSearch(ctx);
+      return {
+        kind: "retry",
+        delayMs: 0,
+        reason: X_SEARCH_UNAVAILABLE_NOTICE,
+        ...(firstDenial ? { notice: X_SEARCH_UNAVAILABLE_NOTICE } : {}),
+      };
+    }
     if (
       carriesEncryptedReasoningRejection(err, body) &&
       markReasoningReplayRejected(ctx.sessionId, ctx.provider)
@@ -104,6 +123,6 @@ export const config: ProviderConfig<"codex-responses"> = {
     return decision;
   },
   usageDetails: { sourceLabel: "SuperGrok OAuth" },
-  beginLogin: { kind: "oauth_pkce", begin: xaiBeginLogin },
+  beginLogin: { kind: "oauth_pkce", begin: xaiBeginLogin, extraSignIns: xaiExtraSignIns() },
   composeMessages: composeFlatMessages,
 };

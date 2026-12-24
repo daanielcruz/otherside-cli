@@ -1,7 +1,15 @@
 import { existsSync, readdirSync, statSync } from "node:fs";
 import { basename, dirname, extname, isAbsolute, join } from "node:path";
+import {
+  type BackgroundTaskKind,
+  get as getBackgroundTask,
+} from "@/engine/background/tasks/background.ts";
 import { isTaskOutputPath, taskIdFromOutputPath } from "@/engine/background/tasks/output-files.ts";
 import { canSendNatively } from "@/engine/model/facts/capabilities-runtime.ts";
+import {
+  bytesPerTokenByExtension,
+  estimateFileTokens,
+} from "@/engine/session/compact/token-count.ts";
 import { readNotebookBlocks } from "@/engine/tools/_infra/notebook-read.ts";
 import {
   isNetworkSharePath,
@@ -22,24 +30,14 @@ import {
   tooManyTokensMessage,
 } from "./limits.ts";
 import { readImageBranch, readPdfBranch } from "./read-media.ts";
-import { readScopeKey, readSetInsert, readState } from "./state.ts";
+import { type LineRange, readScopeKey, readSetInsert, readState, recordFileView } from "./state.ts";
 
 export function getReadToolDescription(opts: { lean?: boolean } = {}): string {
   return opts.lean ? ReadSchema.description.lean : ReadSchema.description.full;
 }
 
-const DEFAULT_LIMIT = 2000;
-const MAX_LINE_CHARS = 2000;
 export const FILE_UNCHANGED_STUB =
   "File unchanged since last read. The content from the earlier Read tool_result in this conversation is still current — refer to that instead of re-reading.";
-
-function bytesPerTokenForExt(ext: string): number {
-  return ext === "json" || ext === "jsonl" || ext === "jsonc" ? 2 : 4;
-}
-
-function roughTokenCount(content: string, ext: string): number {
-  return Math.round(content.length / bytesPerTokenForExt(ext));
-}
 
 /**
  * The limits one read runs under. allow_large raises them up to the room left in
@@ -59,7 +57,7 @@ class ReadBudget {
       this.room =
         this.ctx.contextRoom === undefined
           ? undefined
-          : liftedRoom(this.ctx.contextRoom, bytesPerTokenForExt(this.ext));
+          : liftedRoom(this.ctx.contextRoom, bytesPerTokenByExtension(this.ext));
     }
     return this.room;
   }
@@ -79,13 +77,21 @@ class ReadBudget {
   }
 }
 
-function tokenCapError(toolUseId: string, tokenCount: number, budget: ReadBudget): ToolResult {
+function tokenCapError(
+  toolUseId: string,
+  tokenCount: number,
+  budget: ReadBudget,
+  lines?: number,
+): ToolResult {
+  const { maxTokens } = budget.limits();
+  const fitting = lines === undefined ? 0 : linesWithinTokens(lines, tokenCount, maxTokens);
   return err(
     toolUseId,
     tooManyTokensMessage(
       tokenCount,
-      budget.limits().maxTokens,
+      maxTokens,
       budget.hint({ tokens: tokenCount }),
+      fitting > 0 ? fitting : undefined,
     ),
   );
 }
@@ -208,6 +214,22 @@ function err(toolUseId: string, msg: string): ToolResult {
   return { tool_use_id: toolUseId, content: msg, is_error: true };
 }
 
+// Logs can outlive their task's entry in the background registry.
+function taskKindFromPrefix(taskId: string): BackgroundTaskKind | undefined {
+  if (taskId.startsWith("b")) return "shell";
+  if (taskId.startsWith("a")) return "agent";
+  return undefined;
+}
+
+function readLabel(filePath: string): string {
+  const taskId = taskIdFromOutputPath(filePath);
+  if (taskId === null) return "Read";
+  const kind = getBackgroundTask(taskId)?.kind ?? taskKindFromPrefix(taskId);
+  if (kind === "shell") return "Read Bash output";
+  if (kind === "agent") return "Read agent output";
+  return "Read task output";
+}
+
 function readSuffix(obj: Record<string, unknown>): string {
   const offset = typeof obj.offset === "number" ? obj.offset : null;
   const limit = typeof obj.limit === "number" ? obj.limit : null;
@@ -231,13 +253,12 @@ export const Read: ToolHandler = {
     userFacingLabel(input) {
       const obj = (input ?? {}) as Record<string, unknown>;
       const fp = typeof obj.file_path === "string" ? obj.file_path : "";
-      return taskIdFromOutputPath(fp) !== null ? "Read agent output" : "Read";
+      return readLabel(fp);
     },
     summarizeArgSegments(input) {
       const obj = (input ?? {}) as Record<string, unknown>;
       const fp = typeof obj.file_path === "string" ? obj.file_path : "";
-      const taskId = taskIdFromOutputPath(fp);
-      if (taskId !== null) return [{ kind: "text", text: taskId }];
+      if (fp.length === 0 || taskIdFromOutputPath(fp) !== null) return [];
       const segments: ToolArgSegment[] = [filePathSegment(fp)];
       const suffix = readSuffix(obj);
       if (suffix.length > 0) segments.push({ kind: "text", text: suffix });
@@ -313,22 +334,16 @@ export const Read: ToolHandler = {
       );
     }
 
-    const offset =
-      typeof args.offset === "number" && Number.isFinite(args.offset)
-        ? Math.max(0, Math.floor(args.offset))
-        : 0;
-    const limit =
-      typeof args.limit === "number" && Number.isFinite(args.limit) && args.limit > 0
-        ? Math.floor(args.limit)
-        : DEFAULT_LIMIT;
+    const range = requestedReadRange(args);
 
     const scope = readScopeKey(ctx);
     const existing = readState(scope, filePath);
     if (
       existing &&
-      existing.offset !== undefined &&
-      existing.offset === offset &&
-      existing.limit === limit
+      existing.partialView !== true &&
+      existing.notInContext !== true &&
+      existing.startLine === range.startLine &&
+      existing.limit === range.limit
     ) {
       try {
         const currentMtime = statSync(filePath).mtimeMs;
@@ -340,31 +355,40 @@ export const Read: ToolHandler = {
 
     let numbered: NumberedLines;
     let stateContent: string;
+    let fullText = "";
     if (oversizedBytes > 0) {
       try {
-        numbered = await numberLinesFromStream(filePath, { offset, limit });
+        numbered = await numberLinesFromStream(filePath, range, budget.limits().maxTokens);
       } catch (e) {
         return err(call.id, `failed to read file: ${(e as Error).message}`);
       }
       // The read-state keeps only what the model saw — never the oversized file.
       stateContent = numbered.rawContent;
     } else {
-      let fullText = "";
       try {
         fullText = await Bun.file(filePath).text();
       } catch {}
-      numbered = formatNumberedLines(fullText, { offset, limit });
+      numbered = formatNumberedLines(fullText, range);
       stateContent = fullText;
     }
-    const { output, rawContent, emitted, totalLines } = numbered;
-    const startLine = offset + 1;
 
-    const tokenCount = roughTokenCount(rawContent, ext);
-    if (tokenCount > budget.limits().maxTokens) return tokenCapError(call.id, tokenCount, budget);
+    const tokenCount = estimateFileTokens(numbered.rawContent, ext);
+    if (tokenCount > budget.limits().maxTokens) {
+      if (hasExplicitRange) return tokenCapError(call.id, tokenCount, budget, numbered.emitted);
+      return firstPageResult(call.id, scope, filePath, {
+        fullText,
+        ext,
+        tokenCount,
+        lines: numbered.emitted,
+        budget,
+      });
+    }
     budget.claim(tokenCount);
+    const { output, emitted, totalLines } = numbered;
 
-    readSetInsert(scope, filePath, stateContent, offset, limit);
+    recordFileView(scope, filePath, { content: stateContent, ...range });
 
+    const { startLine } = range;
     if (emitted === 0) {
       const warning =
         totalLines === 0
@@ -385,6 +409,111 @@ export const Read: ToolHandler = {
   },
 };
 
+/**
+ * The lines a Read call asks for. Its offset is the line number to start from,
+ * counted from 1; 0 also starts at the first line. The limit is the most to show;
+ * without one the range runs to the end of the file.
+ */
+export function requestedReadRange(input: { offset?: unknown; limit?: unknown }): LineRange {
+  const startLine =
+    typeof input.offset === "number" && Number.isFinite(input.offset)
+      ? Math.max(1, Math.floor(input.offset))
+      : 1;
+  if (typeof input.limit !== "number" || !Number.isFinite(input.limit) || input.limit <= 0)
+    return { startLine };
+  return { startLine, limit: Math.floor(input.limit) };
+}
+
+/** Opens the notice on a whole-file Read that came back as only its first page. */
+export const PARTIAL_VIEW_MARKER = "[Truncated: partial view of ";
+// Each retry keeps this share of the lines, until the page fits.
+const PAGE_SHRINK_RATIO = 0.7;
+// The first guess aims below the limit, since the token estimate is not exact.
+const PAGE_FIRST_GUESS_SHARE = 0.85;
+
+interface FirstPageInput {
+  fullText: string;
+  ext: string;
+  tokenCount: number;
+  lines: number;
+  budget: ReadBudget;
+}
+
+/** About how many of the lines fit under the token limit; 0 when not even one does. */
+function linesWithinTokens(lines: number, tokenCount: number, maxTokens: number): number {
+  return Math.min(
+    lines,
+    Math.floor(((lines * maxTokens) / Math.max(1, tokenCount)) * PAGE_FIRST_GUESS_SHARE),
+  );
+}
+
+interface FirstPage extends NumberedLines {
+  /** Set when the first line alone is over the limit: how much of the file's text is shown. */
+  shownChars?: number;
+}
+
+/** The leading lines of a file that fit the standard token limit, or the start of a longer first line. */
+function firstPageWithinTokens(input: FirstPageInput): FirstPage {
+  const { maxTokens } = STANDARD_READ_LIMITS;
+  const fits = (page: NumberedLines): boolean =>
+    estimateFileTokens(page.rawContent, input.ext) <= maxTokens;
+  let lines = Math.max(1, linesWithinTokens(input.lines, input.tokenCount, maxTokens));
+  let page = formatNumberedLines(input.fullText, { limit: lines });
+  while (lines > 1 && !fits(page)) {
+    lines = Math.max(1, Math.floor(lines * PAGE_SHRINK_RATIO));
+    page = formatNumberedLines(input.fullText, { limit: lines });
+  }
+  if (fits(page)) return page;
+  const { totalLines } = page;
+  let chars = Math.floor(
+    ((input.fullText.length * maxTokens) / input.tokenCount) * PAGE_FIRST_GUESS_SHARE,
+  );
+  let start = leadingText(input.fullText, chars);
+  while (!fits(formatNumberedLines(start))) {
+    chars = Math.floor(chars * PAGE_SHRINK_RATIO);
+    start = leadingText(input.fullText, chars);
+  }
+  return { ...formatNumberedLines(start), totalLines, shownChars: start.length };
+}
+
+/** The first characters of a text, never half of a surrogate pair. */
+function leadingText(text: string, chars: number): string {
+  const cut = text.slice(0, chars);
+  return /[\uD800-\uDBFF]$/.test(cut) ? cut.slice(0, -1) : cut;
+}
+
+/**
+ * A whole-file Read over the token limit returns its first page instead of
+ * failing. The page is recorded as cut short, so it does not count as having
+ * read the file before an Edit or Write.
+ */
+function firstPageResult(
+  toolUseId: string,
+  scope: string,
+  filePath: string,
+  input: FirstPageInput,
+): ToolResult {
+  const page = firstPageWithinTokens(input);
+  input.budget.claim(estimateFileTokens(page.rawContent, input.ext));
+  recordFileView(scope, filePath, {
+    content: page.rawContent,
+    startLine: 1,
+    limit: page.emitted,
+    partialView: true,
+  });
+  const size = `${input.tokenCount} tokens, over the ${input.budget.limits().maxTokens}-token limit`;
+  const shown =
+    page.shownChars === undefined
+      ? `showing lines 1-${page.emitted} of ${page.totalLines} (${size}). Read with offset=${page.emitted + 1} and limit=${page.emitted} for the next page, or search for the section you need.`
+      : `showing the first ${page.shownChars} of ${input.fullText.length} characters (${size}); its lines are too long to page through. Search for the section you need.`;
+  const notice = `${PARTIAL_VIEW_MARKER}${filePath}: ${shown}${input.budget.hint({ tokens: input.tokenCount })} Do not answer from this page alone if the answer may be further in the file.]`;
+  return {
+    tool_use_id: toolUseId,
+    content: `<system-reminder>${notice}</system-reminder>\n\n${page.output}`,
+    meta: { kind: "read", numLines: page.emitted, startLine: 1, totalLines: page.totalLines },
+  };
+}
+
 interface NumberedLines {
   output: string;
   rawContent: string;
@@ -394,82 +523,70 @@ interface NumberedLines {
 
 export function formatNumberedLines(
   fullText: string,
-  range: { offset?: number; limit?: number } = {},
+  range: Partial<LineRange> = {},
 ): NumberedLines {
-  const offset = range.offset ?? 0;
-  const limit = range.limit ?? DEFAULT_LIMIT;
+  const { startLine = 1, limit = Number.POSITIVE_INFINITY } = range;
   const lines = fullText.split("\n");
-  const sourceLines =
-    lines.length > 0 && lines[lines.length - 1] === "" ? lines.slice(0, -1) : lines;
-  const totalLines = sourceLines.length;
-  const numbered: string[] = [];
-  let rawContent = "";
-  let emitted = 0;
-  for (let i = offset; i < sourceLines.length && emitted < limit; i++) {
-    const lineText = sourceLines[i] ?? "";
-    numbered.push(`${i + 1}\t${truncateLine(lineText)}`);
-    rawContent += `${truncateLine(lineText)}\n`;
-    emitted++;
-  }
-  return { output: numbered.join("\n"), rawContent, emitted, totalLines };
+  if (lines.at(-1) === "") lines.pop();
+  const shown = lines.slice(startLine - 1, startLine - 1 + limit);
+  return {
+    output: shown.map((line, index) => `${startLine + index}\t${line}`).join("\n"),
+    rawContent: shown.map((line) => `${line}\n`).join(""),
+    emitted: shown.length,
+    totalLines: lines.length,
+  };
 }
 
-function truncateLine(lineText: string): string {
-  const chars = Array.from(lineText);
-  return chars.length > MAX_LINE_CHARS ? `${chars.slice(0, MAX_LINE_CHARS).join("")} …` : lineText;
-}
+// No text this long per allowed token can fit, whatever it holds.
+const MAX_CHARS_PER_TOKEN = 128;
 
-// A carried line fragment past this never renders more than MAX_LINE_CHARS,
-// so the rest of an oversized single line can be dropped while streaming.
-const CARRY_CAP_CHARS = MAX_LINE_CHARS + 8;
-
-// Range read for files above the size limit: lines outside offset/limit are
-// counted and discarded, so memory stays bounded to a chunk plus one line.
+/**
+ * Numbers a range of a file too large to hold whole. Lines outside the range are
+ * counted and discarded, and a selection that cannot fit the token limit ends the
+ * read early, so memory stays bounded whatever the file or its lines weigh.
+ */
 export async function numberLinesFromStream(
   filePath: string,
-  range: { offset: number; limit: number },
+  range: LineRange,
+  maxTokens: number,
 ): Promise<NumberedLines> {
+  const { startLine, limit = Number.POSITIVE_INFINITY } = range;
   const decoder = new TextDecoder();
-  let carry = "";
-  let lineIndex = 0;
-  let emitted = 0;
   const numbered: string[] = [];
   let rawContent = "";
+  let openLine = "";
+  let hasOpenLine = false;
+  let totalLines = 0;
 
-  const emitLine = (lineText: string): void => {
-    if (lineIndex >= range.offset && emitted < range.limit) {
-      const truncated = truncateLine(lineText);
-      numbered.push(`${lineIndex + 1}\t${truncated}`);
-      rawContent += `${truncated}\n`;
-      emitted++;
+  const isSelected = (): boolean => totalLines + 1 >= startLine && numbered.length < limit;
+  const endLine = (): void => {
+    if (isSelected()) {
+      numbered.push(`${totalLines + 1}\t${openLine}`);
+      rawContent += `${openLine}\n`;
     }
-    lineIndex++;
+    openLine = "";
+    hasOpenLine = false;
+    totalLines += 1;
   };
-
-  const consume = (incoming: string): void => {
-    let text = incoming;
-    while (text.length > 0) {
-      const nl = text.indexOf("\n");
-      if (nl === -1) {
-        if (carry.length < CARRY_CAP_CHARS) carry += text.slice(0, CARRY_CAP_CHARS - carry.length);
-        return;
-      }
-      if (carry.length < CARRY_CAP_CHARS) {
-        carry += text.slice(0, Math.min(nl, CARRY_CAP_CHARS - carry.length));
-      }
-      emitLine(carry);
-      carry = "";
-      text = text.slice(nl + 1);
+  const consume = (text: string): void => {
+    for (let from = 0; from < text.length; ) {
+      const newline = text.indexOf("\n", from);
+      const to = newline === -1 ? text.length : newline;
+      if (isSelected()) openLine += text.slice(from, to);
+      hasOpenLine = true;
+      if (newline !== -1) endLine();
+      from = to + 1;
     }
   };
 
   for await (const chunk of Bun.file(filePath).stream()) {
     consume(decoder.decode(chunk, { stream: true }));
+    if (rawContent.length + openLine.length > maxTokens * MAX_CHARS_PER_TOKEN) break;
   }
   consume(decoder.decode());
-  if (carry.length > 0) emitLine(carry);
+  if (hasOpenLine) endLine();
 
-  return { output: numbered.join("\n"), rawContent, emitted, totalLines: lineIndex };
+  return { output: numbered.join("\n"), rawContent, emitted: numbered.length, totalLines };
 }
 
 function readNotebookBranch(
@@ -489,7 +606,7 @@ function readNotebookBranch(
     );
   }
 
-  const tokenCount = roughTokenCount(result.serialized, "ipynb");
+  const tokenCount = estimateFileTokens(result.serialized, "ipynb");
   if (tokenCount > budget.limits().maxTokens) return tokenCapError(call.id, tokenCount, budget);
   budget.claim(tokenCount);
 

@@ -7,6 +7,7 @@ export interface WorkflowCancellableTimers {
   setTimeout: (callback: () => void, ms: number) => number;
   clearTimeout: (id: number) => void;
   bindVMInvoke: (invoke: (callback: () => void) => void) => void;
+  dispose: () => void;
 }
 
 export function createCancellableTimers(
@@ -15,6 +16,7 @@ export function createCancellableTimers(
 ): WorkflowCancellableTimers {
   const handles = new Map<number, ReturnType<typeof setTimeout>>();
   let sequence = 0;
+  let disposed = false;
   let invoke = (callback: () => void): void => callback();
   const clearAll = (): void => {
     for (const handle of handles.values()) clearTimeout(handle);
@@ -22,8 +24,13 @@ export function createCancellableTimers(
   };
   signal?.addEventListener("abort", clearAll, { once: true });
   return {
+    dispose: () => {
+      disposed = true;
+      clearAll();
+      signal?.removeEventListener("abort", clearAll);
+    },
     setTimeout: wrapSyncForVm((callback: () => void, ms: number): number => {
-      if (signal?.aborted) return 0;
+      if (disposed || signal?.aborted) return 0;
       const id = sequence + 1;
       sequence = id;
       const handle = setTimeout(() => {

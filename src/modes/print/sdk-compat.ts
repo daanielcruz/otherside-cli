@@ -19,6 +19,7 @@ export function isProviderEvent(event: AgentEvent): event is ProviderEvent {
     case "usage":
     case "usage_limits":
     case "text_delta":
+    case "text_phase":
     case "thinking_delta":
     case "thinking_signature":
     case "tool_call_start":
@@ -33,4 +34,11 @@ export function isProviderEvent(event: AgentEvent): event is ProviderEvent {
     default:
       return false;
   }
+}
+
+/** The event as a print client reads it: which account its quota is filed under stays in the process. */
+export function printedProviderEvent(event: ProviderEvent): object {
+  if (event.kind !== "usage_limits" && event.kind !== "quota_exhausted") return event;
+  const { account: _, ...printed } = event;
+  return printed;
 }

@@ -33,9 +33,12 @@ import { renderWorkflowDetail } from "@/ui/panels/workflows/detail.ts";
 import { workflowDetailKey } from "@/ui/panels/workflows/detail-keys.ts";
 import {
   agentStatusLabel,
+  canResumeWorkflow,
   isPromptExpandable,
   mergedPhases,
   mergeItems,
+  readWorkflowsPanelProps,
+  recoverableWorkflowAgents,
   type WorkflowListItem,
 } from "@/ui/panels/workflows/items.ts";
 import { renderWorkflowList, workflowListPageSize } from "@/ui/panels/workflows/list.ts";
@@ -51,6 +54,8 @@ import {
 } from "@/ui/panels/workflows/save.ts";
 import { Color } from "@/ui/theme/theme.ts";
 
+import { WorkflowRecoveryPicker } from "./recovery.ts";
+
 const POLL_MS = 1000;
 
 type ViewMode =
@@ -60,12 +65,7 @@ type ViewMode =
   | { mode: "saved"; path: string }
   | { mode: "save-error"; itemId: string; path: string };
 
-export type WorkflowsPanelProps = {
-  sessionId?: string;
-  cwd?: string;
-  /** Open straight on this workflow's detail; leaving it closes the panel. */
-  initialDetailItemId?: string;
-};
+export type { WorkflowsPanelProps } from "./items.ts";
 
 /**
  * Live workflow manager on the string model. Subscribes to the workflow task store,
@@ -94,6 +94,7 @@ class WorkflowsPanel implements StringViewPanel {
   private agentFilter: AgentFilter = "all";
   private expandedPrompts = new Set<string>();
   private autoOpened = false;
+  private recovery: WorkflowRecoveryPicker | undefined;
   private readonly directDetail: boolean;
   private readonly sessionIdHint: string | undefined;
   private readonly cwdHint: string | undefined;
@@ -103,7 +104,7 @@ class WorkflowsPanel implements StringViewPanel {
     private readonly close: () => void,
     props?: unknown,
   ) {
-    const p = narrowProps(props);
+    const p = readWorkflowsPanelProps(props);
     this.sessionIdHint = p.sessionId;
     this.cwdHint = p.cwd;
     this.projectRoot = findGitRoot(this.cwd()) ?? this.cwd();
@@ -140,6 +141,7 @@ class WorkflowsPanel implements StringViewPanel {
   }
 
   unmount(): void {
+    this.recovery?.dispose();
     this.unsub?.();
     this.unsub = undefined;
     if (this.timer) clearInterval(this.timer);
@@ -147,16 +149,13 @@ class WorkflowsPanel implements StringViewPanel {
     this.ctx = undefined;
   }
 
-  /**
-   * The detail is a document about one run, so it takes the screen; the list is a
-   * chooser and stays in the footer, where the conversation and the prompt remain
-   * in view behind it.
-   */
+  /** Run detail owns the screen; the chooser keeps the conversation visible. */
   fullscreen(): boolean {
     return this.view.mode === "detail";
   }
 
   render(width: number): string[] {
+    if (this.recovery) return this.recovery.render(width, this.terminalRows());
     const items = this.items();
     this.maybeAutoOpen(items);
     this.clampListCursor(items.length);
@@ -202,12 +201,16 @@ class WorkflowsPanel implements StringViewPanel {
       this.agentListStart = detail.agentListStart;
       return detail.lines;
     }
-    const list = { items, cursor: this.cursor, loading: this.loading, terminalRows: rows };
+    const list = { items, cursor: this.cursor, loading: this.loading, terminalRows: rows, width };
     this.pageRows = workflowListPageSize(list);
-    return renderWorkflowList({ ...list, width });
+    return renderWorkflowList(list);
   }
 
   handleKey(key: KeyEventData): void {
+    if (this.recovery) {
+      this.recovery.handleKey(key);
+      return;
+    }
     const items = this.items();
     this.clampListCursor(items.length);
 
@@ -318,7 +321,7 @@ class WorkflowsPanel implements StringViewPanel {
   private handleDetailKey(key: KeyEventData, item: WorkflowListItem, itemCount: number): void {
     const phases = mergedPhases(item);
     const phase = phases[clamp(this.phaseCursor, 0, Math.max(0, phases.length - 1))];
-    const workflowActive = item.status === "running";
+    const workflowActive = item.live && item.status === "running";
     // Keys act on the row the reader sees, so they address the filtered set the
     // render drew — never the phase's full roster behind it.
     const agents = filterAgents({
@@ -329,12 +332,36 @@ class WorkflowsPanel implements StringViewPanel {
     const agent = agents[clamp(this.agentCursor, 0, Math.max(0, agents.length - 1))];
     const agentStatus = agent ? agentStatusLabel({ agent, workflowActive }) : undefined;
 
+    const failed = agent?.state === "error" && !agent.skipped && !agent.stopped && !!agent.taskId;
+    if (
+      !key.ctrl &&
+      !key.meta &&
+      ((key.sequence === "d" && recoverableWorkflowAgents(item).length > 0) ||
+        (failed && this.detailLevel !== "phases" && ["m", "k", "r"].includes(key.sequence ?? "")))
+    ) {
+      this.recovery = new WorkflowRecoveryPicker(
+        item,
+        () => this.ctx?.requestRender(),
+        () => {
+          this.recovery = undefined;
+          this.ctx?.requestRender();
+        },
+        (id) => {
+          this.recovery = undefined;
+          this.openDetail(id);
+        },
+        agent?.taskId,
+      );
+      if (key.sequence !== "d") this.recovery.handleKey(key);
+      this.ctx?.requestRender();
+      return;
+    }
     const action = workflowDetailKey(key, {
       detailLevel: this.detailLevel,
       agent,
       phaseHasAgents: (phase?.agents.length ?? 0) > 0,
       workflowActive,
-      canResume: item.status === "paused" && item.scriptPath !== undefined,
+      canResume: canResumeWorkflow(item),
       canControlAgent:
         workflowActive &&
         this.detailLevel === "agent" &&
@@ -543,7 +570,7 @@ class WorkflowsPanel implements StringViewPanel {
       runId: item.runId,
       args: item.args,
     });
-    const prompt = `Resume the paused workflow: ${call}`;
+    const prompt = `Resume the workflow, preserving completed results: ${call}`;
     const existing = getPromptText();
     setPromptText(existing.length > 0 ? `${prompt}\n${existing}` : prompt);
     this.close();
@@ -566,18 +593,6 @@ class WorkflowsPanel implements StringViewPanel {
     }
     this.cursor = Math.max(0, Math.min(total - 1, this.cursor));
   }
-}
-
-function narrowProps(props: unknown): WorkflowsPanelProps {
-  if (!props || typeof props !== "object") return {};
-  const record = props as Record<string, unknown>;
-  const out: WorkflowsPanelProps = {};
-  if (typeof record.sessionId === "string") out.sessionId = record.sessionId;
-  if (typeof record.cwd === "string") out.cwd = record.cwd;
-  if (typeof record.initialDetailItemId === "string") {
-    out.initialDetailItemId = record.initialDetailItemId;
-  }
-  return out;
 }
 
 export function createWorkflowsPanel(close: () => void, props?: unknown): StringViewPanel {

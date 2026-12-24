@@ -1,4 +1,4 @@
-import { killBackground, listBackground } from "@/engine/tools/builtins/bash.ts";
+import { listBackground, stopBackgroundShell } from "@/engine/tools/builtins/background.ts";
 import type { KeyEventData } from "@/terminal-runtime/input/key-decoder.js";
 import type { StringViewContext } from "@/terminal-runtime/string-view/component.js";
 import { renderTextWithStyles } from "@/terminal-runtime/text/color-codes.js";
@@ -81,7 +81,12 @@ class BashesPanel implements StringViewPanel {
     }
     if (key.sequence === "x") {
       const selected = shells[this.cursor];
-      if (selected) killBackground(selected.id);
+      if (selected) {
+        stopBackgroundShell(selected.id, {
+          reason: "Killed by user",
+          userInitiated: true,
+        });
+      }
       this.ctx?.requestRender();
     }
   }

@@ -1,16 +1,19 @@
 import { emitQueue } from "@/engine/queue/emit.ts";
-import { type ActiveGoal, clearActiveGoal, getActiveGoal } from "@/engine/queue/state.ts";
 import {
-  appendRecord,
-  goalStatusAttachment,
-  nowIso,
-  type Session,
-} from "@/engine/session/index.ts";
+  type ActiveGoal,
+  clearActiveGoal,
+  type GoalStateRecord,
+  getActiveGoal,
+  resumeGoalFromRecords,
+  resumePausedGoal,
+} from "@/engine/queue/state.ts";
+import { appendRecord, goalEndedMarker, nowIso, type Session } from "@/engine/session/index.ts";
 import { getRuntimeKind } from "@/kernel/std/proc/runtime-mode.ts";
 import { truncateEllipsis } from "@/kernel/std/text/text.ts";
 import type { RequestFailure } from "@/kernel/std/types/error-meta.ts";
 import type { AgentEvent } from "@/kernel/std/types/events.ts";
 import {
+  cancelGoalIdleCheckIn,
   deliverGoalCheckIn,
   goalCheckInIntervalMs,
   goalCheckInLead,
@@ -26,11 +29,18 @@ import { turnNotice } from "./turn-notice.ts";
 // writes again, or cleared when no retry can succeed. Each is announced once
 // per goal and cause; a message from the user starts the count over.
 
-type RetryCause = "api_unavailable" | "unclassified" | "unreadable_tool_call" | "goal_check";
+type RetryCause =
+  | "api_unavailable"
+  | "unclassified"
+  | "output_limit"
+  | "image_unsendable"
+  | "unreadable_tool_call"
+  | "goal_check";
 
 type PauseCause =
   | "request_rejected"
   | "turn_error"
+  | "hook_stopped"
   | "goal_check_timeout"
   | "goal_check_capped"
   | "rate_limited"
@@ -52,6 +62,8 @@ type GoalTurnAction =
 const RETRY_LABELS: Record<RetryCause, string> = {
   api_unavailable: "the API was unavailable or the connection dropped",
   unclassified: "the API returned an unexpected response",
+  output_limit: "the response hit the output token limit",
+  image_unsendable: "an image could not be sent",
   unreadable_tool_call: "the model's tool call could not be read",
   goal_check: "the goal check could not complete",
 };
@@ -60,12 +72,18 @@ const PAUSE_NOTICES: Record<PauseCause, string> = {
   request_rejected:
     "Goal paused · the API rejected the last request · send a message to continue, or run /goal clear",
   turn_error: "Goal paused · the last turn could not finish · send a message to continue",
+  hook_stopped: "Goal paused · a hook ended the turn · send a message to continue",
   goal_check_timeout: "Goal paused · the goal check timed out · send a message to continue",
   goal_check_capped:
     "Goal paused · goal checks kept finding it unmet this turn · send a message to continue",
   rate_limited: "Goal paused · the request was rate limited · send a message to retry",
   usage_limit: "Goal paused · usage limit reached · send a message after it resets to continue",
 };
+
+/** What the user sees when the model paused the goal, with the reason it gave. */
+export function goalPauseNotice(reason: string): string {
+  return `Goal paused · send a message to continue, or run /goal clear\nThe model's reason: ${reason}`;
+}
 
 const CLEAR_LABELS: Record<ClearCause, string> = {
   auth: "authentication failed",
@@ -91,10 +109,32 @@ interface GoalInterruption {
 const interruptionBySession = new Map<string, GoalInterruption>();
 const retryTimerBySession = new Map<string, ReturnType<typeof setTimeout>>();
 
-/** The user wrote: retries start over and idle check-ins may run again. */
+/** The user wrote: a paused goal resumes, retries start over and idle check-ins may run again. */
 export function goalHeardFromUser(sessionId: string): void {
+  resumePausedGoal(sessionId);
   forgetGoalInterruption(sessionId);
   resetGoalIdleCheckIns(sessionId);
+}
+
+/**
+ * The conversation the goal belongs to is gone (cleared, or another session
+ * took its place): the goal goes, and nothing armed for it can wake whatever
+ * conversation comes next.
+ */
+export function retireSessionGoal(sessionId: string): void {
+  forgetGoalInterruption(sessionId);
+  cancelGoalIdleCheckIn(sessionId);
+  clearActiveGoal(sessionId);
+}
+
+/** Another session takes over: the previous goal retires and the resumed one starts its counts over. */
+export function resumeSessionGoal(switchover: {
+  from: string;
+  to: string;
+  records: ReadonlyArray<GoalStateRecord>;
+}): void {
+  retireSessionGoal(switchover.from);
+  resumeGoalFromRecords(switchover.to, switchover.records);
 }
 
 function forgetGoalInterruption(sessionId: string): void {
@@ -174,12 +214,18 @@ function goalTurnAction(ending: TurnEnding): GoalTurnAction {
       return goalCheckAction(ending.goalCheck);
     case "cancelled":
       return { kind: "none" };
+    case "hook_stopped":
+      return { kind: "pause", cause: "hook_stopped" };
     case "context_full":
       return { kind: "clear", cause: "context_limit" };
     case "model_failed":
       return { kind: "pause", cause: "turn_error" };
     case "tool_call_unreadable":
       return { kind: "retry", cause: "unreadable_tool_call" };
+    case "output_limit":
+      return { kind: "retry", cause: "output_limit" };
+    case "image_unsendable":
+      return { kind: "retry", cause: "image_unsendable" };
     case "request_failed":
       return requestFailureAction(ending.failure);
   }
@@ -231,7 +277,7 @@ function* clearGoal(session: Session, goal: ActiveGoal, cause: ClearCause): Gene
   appendRecord(session, {
     type: "attachment",
     ts: nowIso(),
-    attachment: goalStatusAttachment(goal.condition, { met: true }),
+    attachment: goalEndedMarker(goal.condition),
   }).catch(() => {});
   yield turnNotice(
     session,

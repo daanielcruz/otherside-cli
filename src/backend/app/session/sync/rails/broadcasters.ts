@@ -1,4 +1,4 @@
-import { listPeers } from "@/backend/app/peers.ts";
+import { remoteRecipients } from "@/backend/app/remote-audience.ts";
 import { getSessionSyncStatus } from "@/backend/app/session/sync/session-status.ts";
 import type { Device } from "@/backend/shared/device.ts";
 import type { RealtimeChannel } from "@/backend/shared/realtime.ts";
@@ -17,7 +17,7 @@ import {
   buildSessionLiveBroadcast,
 } from "./broadcast.ts";
 import { buildPresenceBroadcast } from "./presence.ts";
-import { compileAvailableModels, sessionLivePayload } from "./snapshot.ts";
+import { compileAvailableModels, compilePanelCommands, sessionLivePayload } from "./snapshot.ts";
 
 const ENC = new TextEncoder();
 const SALT_LEN = 32;
@@ -36,33 +36,40 @@ export function createBroadcasters(
   device: Device,
   session: Session,
   broker: Broker,
+  sessionId = session.id,
 ): Broadcasters {
   const availableModels = async (): Promise<void> => {
     const channel = getChannel();
-    if (!channel) return;
-    const peers = listPeers();
-    if (peers.length === 0) return;
+    if (!channel || session.id !== sessionId) return;
+    const recipients = remoteRecipients();
+    if (recipients.length === 0) return;
     const credentials = await loadCredentials();
+    if (session.id !== sessionId) return;
+    const liveChannel = getChannel();
+    if (!liveChannel) return;
     const frame = buildAvailableModelsBroadcast({
       providers: compileAvailableModels(credentials),
-      peers,
+      panelCommands: compilePanelCommands(),
+      recipients,
       senderPriv: device.priv,
       senderDeviceId: device.id,
       salt: crypto.getRandomValues(new Uint8Array(SALT_LEN)),
     });
-    channel.send(frame);
+    liveChannel.send(frame);
   };
   const sessionLive = (op: "upsert" | "end"): void => {
     const channel = getChannel();
     if (!channel) return;
-    const peers = listPeers();
-    if (peers.length === 0) return;
+    if (op === "upsert" && session.id !== sessionId) return;
+    const recipients = remoteRecipients();
+    if (recipients.length === 0) return;
     const payload =
       op === "end"
-        ? { id: session.id }
+        ? { id: sessionId }
         : sessionLivePayload({
             device,
             session,
+            sessionId,
             broker,
             sessionSyncStatus: getSessionSyncStatus(),
           });
@@ -70,7 +77,7 @@ export function createBroadcasters(
       buildSessionLiveBroadcast({
         op,
         session: payload,
-        peers,
+        recipients,
         senderPriv: device.priv,
         senderDeviceId: device.id,
         salt: crypto.getRandomValues(new Uint8Array(SALT_LEN)),
@@ -79,9 +86,9 @@ export function createBroadcasters(
   };
   const sessionStats = (): void => {
     const channel = getChannel();
-    if (!channel) return;
-    const peers = listPeers();
-    if (peers.length === 0) return;
+    if (!channel || session.id !== sessionId) return;
+    const recipients = remoteRecipients();
+    if (recipients.length === 0) return;
     const snap = latestContextUsageSnapshotFromSessionRecords(
       session.records,
       undefined,
@@ -97,10 +104,7 @@ export function createBroadcasters(
           snap.outputTokens;
     const plaintext = ENC.encode(
       JSON.stringify({
-        // session_id disambiguates concurrent sessions on one device — the env
-        // channel is device-scoped, so device-keyed stats flicker between
-        // sessions on every heartbeat.
-        session_id: session.id,
+        session_id: sessionId,
         input: snap.inputTokens,
         output: snap.outputTokens,
         cacheRead: snap.cacheReadInputTokens,
@@ -110,7 +114,7 @@ export function createBroadcasters(
     );
     channel.send(
       buildEncryptedEnvBroadcast("session_stats", plaintext, {
-        peers,
+        recipients,
         senderPriv: device.priv,
         senderDeviceId: device.id,
         salt: crypto.getRandomValues(new Uint8Array(SALT_LEN)),
@@ -119,16 +123,22 @@ export function createBroadcasters(
   };
   const providerQuota = async (): Promise<void> => {
     const channel = getChannel();
-    if (!channel) return;
-    const peers = listPeers();
-    if (peers.length === 0) return;
+    if (!channel || session.id !== sessionId) return;
+    const recipients = remoteRecipients();
+    if (recipients.length === 0) return;
     const currentUsage = usageByProviderFromRecords([...session.records, ...session.usageRecords]);
-    const snapshot = await fetchUsageSnapshot(currentUsage);
-    channel.send(
+    const snapshot = await fetchUsageSnapshot(currentUsage, {
+      sessionId: session.id,
+      cwd: session.cwd,
+    });
+    if (session.id !== sessionId) return;
+    const liveChannel = getChannel();
+    if (!liveChannel) return;
+    liveChannel.send(
       buildProviderQuotaBroadcast({
         snapshot,
-        sessionId: session.id,
-        peers,
+        sessionId,
+        recipients,
         senderPriv: device.priv,
         senderDeviceId: device.id,
         salt: crypto.getRandomValues(new Uint8Array(SALT_LEN)),
@@ -138,14 +148,14 @@ export function createBroadcasters(
   const presence = (online: boolean): void => {
     const channel = getChannel();
     if (!channel) return;
-    const peers = listPeers();
-    if (peers.length === 0) return;
+    const recipients = remoteRecipients();
+    if (recipients.length === 0) return;
     try {
       channel.send(
         buildPresenceBroadcast({
           kind: "cli",
           online,
-          peers,
+          recipients,
           senderPriv: device.priv,
           senderDeviceId: device.id,
           salt: crypto.getRandomValues(new Uint8Array(SALT_LEN)),
@@ -156,13 +166,13 @@ export function createBroadcasters(
   const agentProgress = (plaintext: string): Promise<void> => {
     const channel = getChannel();
     if (!channel) return Promise.resolve();
-    const peers = listPeers();
-    if (peers.length === 0) return Promise.resolve();
+    const recipients = remoteRecipients();
+    if (recipients.length === 0) return Promise.resolve();
     try {
       channel.send(
         buildAgentProgressBroadcast({
           plaintext: ENC.encode(plaintext),
-          peers,
+          recipients,
           senderPriv: device.priv,
           senderDeviceId: device.id,
           salt: crypto.getRandomValues(new Uint8Array(SALT_LEN)),

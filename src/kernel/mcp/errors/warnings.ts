@@ -1,4 +1,4 @@
-import { hasProjectMcpServers, isProjectMcpTrusted } from "@/kernel/mcp/config.ts";
+import { pendingProjectMcpServers } from "@/kernel/mcp/config.ts";
 import type { McpConnectivityReport } from "@/kernel/mcp/runtime/manager.ts";
 import { probeMcpConnectivity } from "@/kernel/mcp/runtime/manager.ts";
 import { pluralize } from "@/kernel/std/text/pluralize.ts";
@@ -24,7 +24,8 @@ export interface McpStartupReport {
 export async function mcpStartupNotices(cwd: string = process.cwd()): Promise<McpStartupReport> {
   const report = await probeMcpConnectivity(cwd);
   const notices = mcpConnectivityNotices(report);
-  if ((await hasProjectMcpServers(cwd)) && !(await isProjectMcpTrusted(cwd))) {
+  // Only a server still waiting for an answer: one the person approved or rejected needs no review.
+  if ((await pendingProjectMcpServers(cwd)).length > 0) {
     notices.push("Project MCP servers found — review and trust via /mcp");
   }
   return { notices, failedCount: report.failed.length };

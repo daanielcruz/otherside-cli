@@ -107,7 +107,7 @@ function clearStaleToolResults(args: {
         type: "tool_result",
         tool_use_id: block.tool_use_id,
         content: MICRO_COMPACT_CLEARED_MESSAGE,
-        ...(block.is_error ? { is_error: true } : {}),
+        ...(block.is_error !== undefined ? { is_error: block.is_error } : {}),
       };
       cleared += 1;
       clearedToolUseIds.push(block.tool_use_id);

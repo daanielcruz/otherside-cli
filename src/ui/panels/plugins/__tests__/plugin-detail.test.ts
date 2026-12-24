@@ -87,3 +87,34 @@ describe("installed plugin detail colours", () => {
     );
   });
 });
+
+describe("installed plugin detail facts", () => {
+  it("reads each fact as Label: value, with the description set apart from the rest", () => {
+    const plugin: LoadedPlugin = {
+      ...probePlugin(),
+      manifest: {
+        name: "detail-probe",
+        version: "2.0.0",
+        description: "Probes the detail layout",
+        author: { name: "Probe Author" },
+      },
+    };
+    const lines = pluginDetailView({
+      plugin,
+      contentWidth: CONTENT_WIDTH,
+      actions: [{ id: "back", label: "Back to plugin list" }],
+      actionIndex: 0,
+      notice: null,
+    }).body.map(stripAnsi);
+
+    expect(lines.slice(0, 7)).toEqual([
+      "detail-probe @ probe-marketplace",
+      "Scope: user",
+      "Version: 2.0.0",
+      "Probes the detail layout",
+      "",
+      "Author: Probe Author",
+      expect.stringMatching(/^Status: (Enabled|Disabled)/),
+    ]);
+  });
+});

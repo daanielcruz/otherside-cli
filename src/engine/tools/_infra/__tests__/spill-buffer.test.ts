@@ -1,7 +1,8 @@
 import { afterEach, describe, expect, it } from "bun:test";
-import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { removeScratch } from "@/kernel/std/testing/remove-scratch.ts";
 import { SpillBuffer } from "../spill-buffer.ts";
 
 const dirs: string[] = [];
@@ -17,7 +18,7 @@ function makeBuffer(tailLimit?: number): SpillBuffer {
 
 afterEach(() => {
   for (const dir of dirs.splice(0)) {
-    rmSync(dir, { recursive: true, force: true });
+    removeScratch(dir);
   }
 });
 

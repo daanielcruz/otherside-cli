@@ -1,4 +1,7 @@
 import { providerEndpoint } from "@/devtools/config.ts";
+import type { QuotaSubject } from "@/engine/accounts/quota-account.ts";
+import { type SessionSignIn, STANDARD_SIGN_IN } from "@/engine/accounts/session-sign-in.ts";
+import { signInConnectionInit } from "@/engine/providers/_shared/connection.ts";
 import { usageFetchSignal } from "@/engine/providers/_shared/usage-fetch.ts";
 import { refreshProviderQuota } from "@/engine/providers/quota-refresh.ts";
 import { applyQuotaWarning, type QuotaCandidate } from "@/engine/session/usage/quota-warning.ts";
@@ -34,9 +37,12 @@ export interface KimiUsage {
   extraUsage?: KimiExtraUsage | null | undefined;
 }
 
-export async function fetchKimiUsage(): Promise<KimiUsage | null> {
-  const apiKey = await currentApiKey();
+export async function fetchKimiUsage(
+  signIn: SessionSignIn = STANDARD_SIGN_IN,
+): Promise<KimiUsage | null> {
+  const apiKey = await currentApiKey(signIn);
   const resp = await fetch(API_USAGE_URL, {
+    ...signInConnectionInit("kimi", signIn),
     method: "GET",
     headers: {
       Accept: "application/json",
@@ -178,13 +184,17 @@ function intValue(value: unknown): number | null {
   return Number.isFinite(parsed) ? Math.floor(parsed) : null;
 }
 
-export async function refreshKimiQuotaWarning(): Promise<void> {
-  await refreshProviderQuota("kimi");
+/** Refreshes the quota of the account `signIn` names, under the shared refresh cooldown. */
+export async function refreshKimiQuotaWarning(signIn: SessionSignIn): Promise<void> {
+  await refreshProviderQuota("kimi", { signIn });
 }
 
-export function applyKimiQuotaWarning(usage: KimiUsage | null): void {
+export function applyKimiQuotaWarning(
+  usage: KimiUsage | null,
+  subject: QuotaSubject = "kimi",
+): void {
   if (!usage) {
-    applyQuotaWarning("kimi", []);
+    applyQuotaWarning(subject, []);
     return;
   }
   const candidates: QuotaCandidate[] = [];
@@ -192,7 +202,7 @@ export function applyKimiQuotaWarning(usage: KimiUsage | null): void {
   for (const row of usage.limits) {
     pushKimiCandidate(candidates, row, kimiRowLabel(row.label));
   }
-  applyQuotaWarning("kimi", candidates);
+  applyQuotaWarning(subject, candidates);
 }
 
 function pushKimiCandidate(
@@ -205,6 +215,7 @@ function pushKimiCandidate(
   out.push({
     label,
     utilization,
+    utilizationPct: utilization,
     resetsAt: kimiResetIso(row),
     provider: "kimi",
     trackingStatus: "tracked",

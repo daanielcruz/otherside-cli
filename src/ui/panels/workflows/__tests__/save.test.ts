@@ -1,7 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { removeScratch } from "@/kernel/std/testing/remove-scratch.ts";
 import { stripAnsi } from "@/terminal-runtime/text/presentation-sequences.js";
 import type { WorkflowListItem } from "@/ui/panels/workflows/items.ts";
 import {
@@ -22,7 +23,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
-  rmSync(projectRoot, { recursive: true, force: true });
+  removeScratch(projectRoot);
 });
 
 function item(overrides: Partial<WorkflowListItem> = {}): WorkflowListItem {

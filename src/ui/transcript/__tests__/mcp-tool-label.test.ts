@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
+import { stripVTControlCharacters } from "node:util";
 import type { TranscriptEntry } from "@/engine/session/record/types.ts";
 import { register, unregister } from "@/engine/tools/registry.ts";
 import { makeMcpRenderHooks } from "@/kernel/mcp/index.ts";
@@ -74,6 +75,19 @@ describe("MCP header rendering", () => {
 
   test("a call recorded without an identity renders as it always did", () => {
     expect(headOf(base)).toContain(WIRE_LABEL);
+  });
+
+  test("the detailed header wraps long arguments without dropping their tail", () => {
+    registerServingTool();
+    const input = { function: `${"Argument words ".repeat(40)}END` };
+    const data = buildToolEntryData({ ...base, input: JSON.stringify(input) });
+    if (!data) throw new Error("Missing tool entry");
+    const rows = formatHeadRows(data, 100, "detailed").map(stripVTControlCharacters);
+    expect(rows.length).toBeGreaterThan(1);
+    expect(rows.join("\n")).toContain('END")');
+    expect(rows.join("\n")).not.toContain("…");
+    expect(rows.every((row) => row.length <= 100)).toBe(true);
+    expect(rows.slice(1).every((row) => row.startsWith("  ") && !row.startsWith("   "))).toBe(true);
   });
 });
 

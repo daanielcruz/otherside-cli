@@ -12,7 +12,7 @@ import {
   CLIPBOARD_IMAGE_COOLDOWN_MS,
   CLIPBOARD_IMAGE_MS,
   DEFAULT_EPHEMERAL_MS,
-  ORCHESTRATION_NOTICE_MS,
+  MULTI_PROVIDER_NOTICE_MS,
   PLUGIN_NOTICE_MS,
   VOICE_ERROR_MS,
 } from "@/store/app-store/slices/right-region.ts";
@@ -32,7 +32,7 @@ export {
   CLIPBOARD_IMAGE_MS,
   DEFAULT_EPHEMERAL_MS,
   GOAL_REFRESH_MS,
-  ORCHESTRATION_NOTICE_MS,
+  MULTI_PROVIDER_NOTICE_MS,
   PLUGIN_NOTICE_MS,
   VOICE_ERROR_MS,
 } from "@/store/app-store/slices/right-region.ts";
@@ -40,7 +40,7 @@ export {
 /** Stable notice keys — producers and invalidation lists share these. */
 export const RightNoticeKey = {
   quota: "quota-warning",
-  orchestration: "orchestration-notice",
+  multiProvider: "multi-provider-notice",
   clipboardImage: "clipboard-image-hint",
   clipboardCopy: "clipboard-copy",
   plugin: "plugin-notice",
@@ -52,9 +52,8 @@ export const RightNoticeKey = {
   mcpFailure: "mcp-failure",
   goal: "goal",
   remote: "remote-session",
-  design: "design-session",
-  remoteDesign: "remote-design-session",
   keyBindings: "key-bindings",
+  transcriptWriter: "transcript-writer-degraded",
 } as const;
 
 export function submitEphemeral(notice: EphemeralNoticeInput, now: number = Date.now()): void {
@@ -112,15 +111,15 @@ export function clearQuotaWarning(): void {
   removeNotice(RightNoticeKey.quota);
 }
 
-// Folding lets a rapid mode change replace a still-visible notice with the
+// Folding lets a rapid toggle replace a still-visible notice with the
 // latest text and a fresh window instead of being dropped as a duplicate key.
-export function submitOrchestrationNotice(text: string): void {
+export function submitMultiProviderNotice(text: string): void {
   submitEphemeral({
-    key: RightNoticeKey.orchestration,
+    key: RightNoticeKey.multiProvider,
     text,
     tone: "warning",
     priority: "immediate",
-    durationMs: ORCHESTRATION_NOTICE_MS,
+    durationMs: MULTI_PROVIDER_NOTICE_MS,
     fold: true,
     restartOnFold: true,
   });

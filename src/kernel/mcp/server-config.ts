@@ -1,65 +1,93 @@
-import type { McpServerConfig, McpServerSpec } from "@/kernel/mcp/index.ts";
+import { z } from "zod";
+import type { McpServerConfig, McpServerSpec } from "@/kernel/mcp/protocol/types.ts";
 import { isRecord } from "@/kernel/std/value-guards.ts";
 
+const stringMap = z.record(z.string(), z.string());
+const timeout = z.number().int().positive().optional();
+const oauth = z.object({
+  clientId: z.string().optional(),
+  callbackPort: z.number().int().min(1).max(65535).optional(),
+  scope: z.string().optional(),
+  scopes: z.string().optional(),
+});
+const remoteFields = {
+  url: z.string().min(1),
+  headers: stringMap.optional(),
+  oauth: oauth.optional(),
+  oauthScopes: z.string().optional(),
+  timeout,
+};
+const serverSchema = z.discriminatedUnion("type", [
+  z.object({
+    type: z.literal("stdio"),
+    command: z.string().min(1, "Command cannot be empty"),
+    args: z.array(z.string()).default([]),
+    env: stringMap.optional(),
+    cwd: z.string().optional(),
+    timeout,
+  }),
+  z.object({ type: z.literal("http"), ...remoteFields }),
+  z.object({ type: z.literal("sse"), ...remoteFields }),
+  z.object({ type: z.literal("ws"), ...remoteFields }),
+]);
+
+/** The same normalized configuration is persisted and handed to every transport. */
+export function validateMcpServerConfig(raw: unknown): McpServerConfig {
+  const normalized = isRecord(raw)
+    ? {
+        ...raw,
+        type:
+          raw.type === "streamable-http"
+            ? "http"
+            : (raw.type ?? (typeof raw.command === "string" ? "stdio" : "http")),
+      }
+    : raw;
+  const result = serverSchema.safeParse(normalized);
+  if (!result.success) {
+    const issues = result.error.issues.map((issue) => `${issue.path.join(".")}: ${issue.message}`);
+    throw new Error(`Invalid configuration: ${issues.join(", ")}`);
+  }
+  const config = result.data;
+  const timing = config.timeout === undefined ? {} : { timeout: config.timeout };
+  if (config.type === "stdio") {
+    return {
+      type: config.type,
+      command: config.command,
+      args: config.args,
+      ...timing,
+      ...(config.env === undefined ? {} : { env: config.env }),
+      ...(config.cwd === undefined ? {} : { cwd: config.cwd }),
+    };
+  }
+  const scopes = config.oauth?.scopes ?? config.oauth?.scope ?? config.oauthScopes;
+  const authorization =
+    config.oauth === undefined
+      ? undefined
+      : {
+          ...(config.oauth.clientId === undefined ? {} : { clientId: config.oauth.clientId }),
+          ...(config.oauth.callbackPort === undefined
+            ? {}
+            : { callbackPort: config.oauth.callbackPort }),
+          ...(config.oauth.scope === undefined ? {} : { scope: config.oauth.scope }),
+          ...(config.oauth.scopes === undefined ? {} : { scopes: config.oauth.scopes }),
+        };
+  return {
+    type: config.type,
+    url: config.url,
+    ...timing,
+    ...(config.headers === undefined ? {} : { headers: config.headers }),
+    ...(authorization === undefined ? {} : { oauth: authorization }),
+    ...(scopes === undefined ? {} : { oauthScopes: scopes }),
+  };
+}
+
 export function parseServer(name: string, raw: unknown): McpServerConfig | null {
-  if (!raw || typeof raw !== "object") {
-    process.stderr.write(`mcp: server "${name}" entry is not an object — skipped\n`);
+  try {
+    return validateMcpServerConfig(raw);
+  } catch {
+    process.stderr.write(`mcp: server "${name}" has an invalid configuration — skipped\n`);
     return null;
   }
-  const obj = raw as Record<string, unknown>;
-  const kind = typeof obj.type === "string" ? obj.type.toLowerCase() : null;
-  const hasCommand = typeof obj.command === "string";
-  const hasUrl = typeof obj.url === "string";
-  if (kind === "stdio" || (kind === null && hasCommand)) {
-    const command = typeof obj.command === "string" ? obj.command : "";
-    if (!command) {
-      process.stderr.write(`mcp: server "${name}" stdio entry missing command — skipped\n`);
-      return null;
-    }
-    const args =
-      Array.isArray(obj.args) && obj.args.every((v) => typeof v === "string")
-        ? (obj.args as string[])
-        : [];
-    const envRaw = obj.env;
-    let env: Record<string, string> | undefined;
-    if (envRaw && typeof envRaw === "object" && !Array.isArray(envRaw)) {
-      const acc: Record<string, string> = {};
-      for (const [k, v] of Object.entries(envRaw as Record<string, unknown>)) {
-        if (typeof v === "string") acc[k] = v;
-      }
-      env = acc;
-    }
-    const cwd = typeof obj.cwd === "string" && obj.cwd.length > 0 ? obj.cwd : undefined;
-    return {
-      type: "stdio",
-      command,
-      args,
-      ...(env ? { env } : {}),
-      ...(cwd ? { cwd } : {}),
-    };
-  }
-  if (kind === "http" || kind === "sse" || (kind === null && hasUrl)) {
-    const transport: "http" | "sse" = kind === "sse" ? "sse" : "http";
-    const url = typeof obj.url === "string" ? obj.url : "";
-    if (!url) {
-      process.stderr.write(`mcp: server "${name}" ${transport} entry missing url — skipped\n`);
-      return null;
-    }
-    const headers = parseHeaders(obj.headers);
-    const oauth =
-      obj.oauth && typeof obj.oauth === "object" && !Array.isArray(obj.oauth)
-        ? (obj.oauth as Record<string, unknown>)
-        : null;
-    const oauthScopes = oauth && typeof oauth.scope === "string" ? oauth.scope : undefined;
-    return {
-      type: transport,
-      url,
-      ...(headers ? { headers } : {}),
-      ...(oauthScopes ? { oauthScopes } : {}),
-    };
-  }
-  process.stderr.write(`mcp: server "${name}" unsupported transport "${obj.type}" — skipped\n`);
-  return null;
 }
 
 export function parseMcpServerSpec(raw: string): McpServerSpec | null {
@@ -80,25 +108,68 @@ export function parseMcpServerSpec(raw: string): McpServerSpec | null {
   return config ? { [name]: config } : null;
 }
 
-function parseHeaders(raw: unknown): Record<string, string> | undefined {
-  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
-  const out: Record<string, string> = {};
-  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
-    if (typeof v === "string") out[k] = v;
-  }
-  return Object.keys(out).length > 0 ? out : undefined;
+const ENVIRONMENT_REFERENCE = /\$\{([^}]+)\}/g;
+
+/** A `${NAME}` or `${NAME:-fallback}` reference, as written in a server's definition. */
+export interface EnvironmentReference {
+  name: string;
+  fallback?: string;
+}
+
+function parseReference(expression: string): EnvironmentReference {
+  const separator = expression.indexOf(":-");
+  if (separator === -1) return { name: expression };
+  return { name: expression.slice(0, separator), fallback: expression.slice(separator + 2) };
+}
+
+export function environmentReferences(value: string): EnvironmentReference[] {
+  return [...value.matchAll(ENVIRONMENT_REFERENCE)].map(([, expression = ""]) =>
+    parseReference(expression),
+  );
 }
 
 function expandEnvironmentValue(value: string): string {
-  return value.replace(/\$\{([^}]+)\}/g, (match, expression: string) => {
-    const separator = expression.indexOf(":-");
-    const name = separator === -1 ? expression : expression.slice(0, separator);
-    const fallback = separator === -1 ? undefined : expression.slice(separator + 2);
+  return value.replace(ENVIRONMENT_REFERENCE, (match, expression: string) => {
+    const { name, fallback } = parseReference(expression);
     return process.env[name] ?? fallback ?? match;
   });
 }
 
+/** Every value of a definition that is expanded when the server starts. */
+function expandedValues(server: McpServerConfig): string[] {
+  if (server.type === "stdio")
+    return [server.command, ...server.args, server.cwd ?? "", ...Object.values(server.env ?? {})];
+  return [
+    server.url,
+    server.oauthScopes ?? "",
+    server.oauth?.clientId ?? "",
+    server.oauth?.scope ?? "",
+    server.oauth?.scopes ?? "",
+    ...Object.values(server.headers ?? {}),
+  ];
+}
+
+/** The variables a definition refers to that the environment does not set and no fallback covers. */
+export function unsetServerVariables(server: McpServerConfig): string[] {
+  const unset = expandedValues(server)
+    .flatMap(environmentReferences)
+    .filter(
+      (reference) => reference.fallback === undefined && process.env[reference.name] === undefined,
+    )
+    .map((reference) => reference.name);
+  return [...new Set(unset)];
+}
+
+const expandedConfigurations = new WeakSet<McpServerConfig>();
+
 export function expandServerEnvironment(server: McpServerConfig): McpServerConfig {
+  if (expandedConfigurations.has(server)) return server;
+  const expanded = expandRawServerEnvironment(server);
+  expandedConfigurations.add(expanded);
+  return expanded;
+}
+
+function expandRawServerEnvironment(server: McpServerConfig): McpServerConfig {
   if (server.type === "stdio") {
     return {
       ...server,
@@ -108,7 +179,10 @@ export function expandServerEnvironment(server: McpServerConfig): McpServerConfi
       ...(server.env
         ? {
             env: Object.fromEntries(
-              Object.entries(server.env).map(([k, v]) => [k, expandEnvironmentValue(v)]),
+              Object.entries(server.env).map(([key, value]) => [
+                key,
+                expandEnvironmentValue(value),
+              ]),
             ),
           }
         : {}),
@@ -117,10 +191,26 @@ export function expandServerEnvironment(server: McpServerConfig): McpServerConfi
   return {
     ...server,
     url: expandEnvironmentValue(server.url),
+    ...(server.oauthScopes ? { oauthScopes: expandEnvironmentValue(server.oauthScopes) } : {}),
+    ...(server.oauth
+      ? {
+          oauth: {
+            ...server.oauth,
+            ...(server.oauth.clientId
+              ? { clientId: expandEnvironmentValue(server.oauth.clientId) }
+              : {}),
+            ...(server.oauth.scope ? { scope: expandEnvironmentValue(server.oauth.scope) } : {}),
+            ...(server.oauth.scopes ? { scopes: expandEnvironmentValue(server.oauth.scopes) } : {}),
+          },
+        }
+      : {}),
     ...(server.headers
       ? {
           headers: Object.fromEntries(
-            Object.entries(server.headers).map(([k, v]) => [k, expandEnvironmentValue(v)]),
+            Object.entries(server.headers).map(([key, value]) => [
+              key,
+              expandEnvironmentValue(value),
+            ]),
           ),
         }
       : {}),

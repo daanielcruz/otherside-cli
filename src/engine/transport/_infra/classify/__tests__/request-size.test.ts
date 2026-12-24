@@ -5,6 +5,7 @@ import { classifyProviderError } from "@/engine/transport/_infra/classify/classi
 import { classifyError } from "@/engine/transport/_infra/classify/error-classifier.ts";
 import {
   assessRequestBody,
+  requestBodyBytes,
   requestTooLargeMessage,
 } from "@/engine/transport/_infra/classify/request-size.ts";
 
@@ -101,5 +102,33 @@ describe("assessRequestBody", () => {
     const assessment = assessRequestBody({ messages: [imageBlock(10)] }, "codex");
     expect(assessment.limitBytes).toBeUndefined();
     expect(requestTooLargeMessage(assessment)).not.toContain("max");
+  });
+});
+
+describe("requestBodyBytes", () => {
+  it("is the UTF-8 size of the serialized body, media and multibyte text included", () => {
+    const body = {
+      contents: [
+        {
+          role: "user",
+          parts: [
+            { text: "Transcreva — integralmente." },
+            { inlineData: { mimeType: "audio/mpeg", data: "QUJD".repeat(64 * 1024) } },
+          ],
+        },
+      ],
+    };
+    expect(requestBodyBytes(body)).toBe(Buffer.byteLength(JSON.stringify(body), "utf8"));
+  });
+
+  it("takes a body that is already text as sent", () => {
+    expect(requestBodyBytes('{"text":"ação"}')).toBe(Buffer.byteLength('{"text":"ação"}', "utf8"));
+  });
+
+  it("is zero for a body that cannot be serialized", () => {
+    const circular: Record<string, unknown> = {};
+    circular.self = circular;
+    expect(requestBodyBytes(circular)).toBe(0);
+    expect(requestBodyBytes(undefined)).toBe(0);
   });
 });

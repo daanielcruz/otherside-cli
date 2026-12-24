@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -19,6 +19,7 @@ import {
   stopWatchingSettings,
   watchSettingsFiles,
 } from "@/kernel/config/settings-watch.ts";
+import { removeScratch } from "@/kernel/std/testing/remove-scratch.ts";
 
 // Owned by this file: the suite shares one process, so a config dir another file
 // set is that file's to restore.
@@ -45,8 +46,8 @@ afterEach(() => {
   forgetInternalWrites();
   if (priorConfigDir === undefined) delete process.env.OTHERSIDE_CONFIG_DIR;
   else process.env.OTHERSIDE_CONFIG_DIR = priorConfigDir;
-  rmSync(configDir, { recursive: true, force: true });
-  rmSync(projectDir, { recursive: true, force: true });
+  removeScratch(configDir);
+  removeScratch(projectDir);
 });
 
 interface Watching {

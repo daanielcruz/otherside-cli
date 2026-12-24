@@ -1,8 +1,10 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { saveAuth } from "@/backend/shared/auth.ts";
+import { type IsolatedTestEnv, isolateTestEnv } from "@/kernel/std/testing/isolate-env.ts";
+import { removeScratch } from "@/kernel/std/testing/remove-scratch.ts";
 import {
   setActiveSyncSessionId,
   setSessionRegistered,
@@ -26,10 +28,11 @@ function setFetchMock(
 
 describe("remote session title synchronization", () => {
   let home: string;
+  let isolatedEnv: IsolatedTestEnv | undefined;
 
   beforeEach(() => {
     home = mkdtempSync(join(tmpdir(), "remote-title-test-"));
-    process.env.OTHERSIDE_REMOTE_HOME = home;
+    isolatedEnv = isolateTestEnv({ root: home, configDir: home, remoteHomeDir: home });
     saveAuth({
       accessToken: fakeAccessToken(),
       refreshToken: "refresh-token",
@@ -43,8 +46,9 @@ describe("remote session title synchronization", () => {
     globalThis.fetch = originalFetch;
     setActiveSyncSessionId(null);
     setSessionRegistered(false);
-    delete process.env.OTHERSIDE_REMOTE_HOME;
-    rmSync(home, { recursive: true, force: true });
+    isolatedEnv?.restore();
+    isolatedEnv = undefined;
+    removeScratch(home);
   });
 
   test("reports success only after the backend accepts the title", async () => {

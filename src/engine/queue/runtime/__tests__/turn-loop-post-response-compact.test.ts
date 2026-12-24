@@ -106,11 +106,8 @@ function makeHost(
       lastAutoCompactAttemptTurnId: null,
     },
     sessionAllowedToolPatterns: new Set(),
-    loadedNestedMemoryPaths: new Set(),
-    nestedMemoryByPath: new Map(),
-    pendingUserInputDrainer: () => [],
+    pendingUserInputDrainer: async () => [],
     cancel: () => {},
-    getNestedMemorySnapshot: () => [],
   };
 }
 

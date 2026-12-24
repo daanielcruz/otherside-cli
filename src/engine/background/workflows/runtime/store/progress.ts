@@ -4,6 +4,7 @@ export interface WorkflowProgressSummary {
   done: number;
   failedCount: number;
   stoppedCount: number;
+  skippedCount: number;
   running: boolean;
   total: number;
   complete: boolean;
@@ -17,6 +18,7 @@ export function tallyWorkflowProgress(
   let done = 0;
   let failedCount = 0;
   let stoppedCount = 0;
+  let skippedCount = 0;
   let running = false;
   for (const event of events) {
     if (event.type !== "workflow_agent") continue;
@@ -24,7 +26,9 @@ export function tallyWorkflowProgress(
     if (event.state === "done") {
       done++;
     } else if (event.state === "error") {
-      if (event.stopped === true) {
+      if (event.skipped === true) {
+        skippedCount++;
+      } else if (event.stopped === true) {
         stoppedCount++;
       } else {
         failedCount++;
@@ -34,6 +38,11 @@ export function tallyWorkflowProgress(
     }
   }
   const total = Math.max(agentCount, seen);
-  const complete = !running && seen > 0 && done + failedCount + stoppedCount >= total;
-  return { done, failedCount, stoppedCount, running, total, complete };
+  const complete =
+    !running && seen > 0 && done + skippedCount + failedCount + stoppedCount >= total;
+  return { done, skippedCount, failedCount, stoppedCount, running, total, complete };
+}
+
+export function workflowCountText(done: number, total: number, skipped = 0): string {
+  return `${done}/${total}${skipped > 0 ? ` · ${skipped} skipped` : ""}`;
 }

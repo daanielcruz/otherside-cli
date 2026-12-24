@@ -1,18 +1,23 @@
 import type { RequestFailure } from "@/kernel/std/types/error-meta.ts";
 import type { ParsedWireError } from "./error-wire.ts";
-import type { ProviderErrorClassification } from "./provider-error.ts";
+import type { ProviderErrorClassification, RetrySchedule } from "./provider-error.ts";
 
 /**
  * Classification rule catalog: per-provider wire codes, shared code sets, and
  * message/status patterns that map provider errors onto error classes.
  */
 
-export type ProviderWireRule = Pick<ProviderErrorClassification, "class" | "retryable"> & {
+export type ProviderWireRule = Pick<
+  ProviderErrorClassification,
+  "class" | "retryable" | "retrySchedule"
+> & {
   detailPrefix?: string;
   /** Set when the class alone would misread what the failure means. */
   failure?: RequestFailure;
   /** When the provider names a wait, the request is retried only if the wait is at most this long. */
   retryWithinMs?: number;
+  /** A safety refusal: its wording reaches the user and never a model. */
+  refusal?: true;
 };
 
 export const CONTEXT_PATTERNS: readonly RegExp[] = [
@@ -103,7 +108,10 @@ export const TERMINAL_NETWORK_CODES = new Set([
   "CERT_HAS_EXPIRED",
 ]);
 
+export const SOCKET_OPEN_TIMEOUT = /^Opening handshake has timed out$/i;
+
 export const TRANSIENT_NETWORK_PATTERNS: readonly RegExp[] = [
+  SOCKET_OPEN_TIMEOUT,
   /ECONNRESET/i,
   /EPIPE/i,
   /ETIMEDOUT/i,
@@ -189,14 +197,25 @@ const CAPPED_RATE_RULE: ProviderWireRule = { ...QUOTA_RULE, failure: "rate_limit
 /** The account itself is refused: blocked, on hold, or not allowed to use this client. */
 const ACCOUNT_BLOCKED_RULE: ProviderWireRule = { ...AUTH_RULE, failure: "auth" };
 const VERIFICATION_RULE: ProviderWireRule = { ...AUTH_RULE, failure: "verification" };
+/**
+ * The organization's own settings refuse this use: no retry and no new sign-in
+ * helps, and the provider's message says what its owner must change.
+ */
+const ACCOUNT_POLICY_RULE: ProviderWireRule = { ...INVALID_RULE, failure: "rejected" };
 const MODEL_UNAVAILABLE_RULE: ProviderWireRule = { ...INVALID_RULE, failure: "model_unavailable" };
 /** A request the provider will refuse again exactly as sent. */
 const REJECTED_RULE: ProviderWireRule = { ...INVALID_RULE, failure: "rejected" };
 /** Content the provider's safety filter refused. */
-const REFUSAL_RULE: ProviderWireRule = { ...REJECTED_RULE, detailPrefix: "content filtered" };
+const REFUSAL_RULE: ProviderWireRule = {
+  ...REJECTED_RULE,
+  detailPrefix: "content filtered",
+  refusal: true,
+};
+/** Four attempts in all: retries after about 8s, 16s and 32s, so about a minute end to end. */
+const CAPACITY_BACKOFF: RetrySchedule = { maxAttempts: 4, baseDelayMs: 8_000 };
 
 // Z.AI chat-error codes: the number rides in `error.code` and opens the message as `[13xx]`.
-const ZHIPU_CODE_RULES: Readonly<Record<string, ProviderWireRule>> = {
+const ZAI_CODE_RULES: Readonly<Record<string, ProviderWireRule>> = {
   "1000": AUTH_RULE,
   "1001": AUTH_RULE,
   "1003": AUTH_RULE,
@@ -241,17 +260,31 @@ const MINIMAX_CODE_RULES: Readonly<Record<string, ProviderWireRule>> = {
   "1024": SERVER_RULE,
   "1026": REFUSAL_RULE,
   "1027": REFUSAL_RULE,
+  "1028": QUOTA_RULE,
+  "1030": QUOTA_RULE,
   "1033": SERVER_RULE,
   "1039": CONTEXT_RULE,
   "1041": RATE_LIMIT_RULE,
   "1042": REJECTED_RULE,
+  "1045": RATE_LIMIT_RULE,
+  "1046": REFUSAL_RULE,
   "2013": REJECTED_RULE,
+  "2014": REJECTED_RULE,
+  "2022": MODEL_UNAVAILABLE_RULE,
   "2045": RATE_LIMIT_RULE,
+  "2046": RATE_LIMIT_RULE,
+  "2047": RATE_LIMIT_RULE,
   "2049": AUTH_RULE,
+  "2053": BILLING_RULE,
   "2056": QUOTA_RULE,
+  "2057": ACCOUNT_BLOCKED_RULE,
+  "2061": MODEL_UNAVAILABLE_RULE,
   "2062": RATE_LIMIT_RULE,
   "2064": OVERLOADED_RULE,
+  "2066": SERVER_RULE,
   "2067": QUOTA_RULE,
+  "2068": MODEL_UNAVAILABLE_RULE,
+  "2069": MODEL_UNAVAILABLE_RULE,
 };
 
 const ANTHROPIC_WIRE_RULES: Readonly<Record<string, ProviderWireRule>> = {
@@ -273,21 +306,38 @@ const ANTHROPIC_MESSAGE_RULES: readonly { pattern: RegExp; rule: ProviderWireRul
   { pattern: /oauth token has been revoked/i, rule: AUTH_RULE },
 ];
 
-// A managed Cloud worker reports a failed request as an error kind of its own.
-const CLOUD_WIRE_RULES: Readonly<Record<string, ProviderWireRule>> = {
-  ...ANTHROPIC_WIRE_RULES,
-  account_on_hold: ACCOUNT_BLOCKED_RULE,
-  authentication_failed: AUTH_RULE,
-  cloud_credential_error: SERVER_RULE,
-  invalid_request: REJECTED_RULE,
-  max_output_tokens: SERVER_RULE,
-  model_not_found: MODEL_UNAVAILABLE_RULE,
-  oauth_org_not_allowed: ACCOUNT_BLOCKED_RULE,
+/** Amazon Bedrock names the failure in `x-amzn-errortype` or the stream's `:exception-type`. */
+const BEDROCK_WIRE_RULES: Readonly<Record<string, ProviderWireRule>> = {
+  // An IAM policy that does not grant this model: the credential still works for others.
+  AccessDeniedException: MODEL_UNAVAILABLE_RULE,
+  ExpiredToken: AUTH_RULE,
+  ExpiredTokenException: AUTH_RULE,
+  IncompleteSignatureException: AUTH_RULE,
+  InternalServerException: SERVER_RULE,
+  InvalidSignatureException: AUTH_RULE,
+  ModelErrorException: SERVER_RULE,
+  ModelNotReadyException: RATE_LIMIT_RULE,
+  ModelStreamErrorException: SERVER_RULE,
+  ModelTimeoutException: SERVER_RULE,
+  ResourceNotFoundException: MODEL_UNAVAILABLE_RULE,
+  ServiceQuotaExceededException: CAPPED_RATE_RULE,
+  ServiceUnavailableException: OVERLOADED_RULE,
+  ThrottlingException: RATE_LIMIT_RULE,
+  UnrecognizedClientException: AUTH_RULE,
 };
 
+const BEDROCK_MESSAGE_RULES: readonly { pattern: RegExp; rule: ProviderWireRule }[] = [
+  {
+    pattern: /on-demand throughput isn.t supported|provided model identifier is invalid/i,
+    rule: MODEL_UNAVAILABLE_RULE,
+  },
+];
+
+export const ACCOUNT_SUSPENSION_REASON = "TOS_VIOLATION";
+
 const PROVIDER_WIRE_RULES: Readonly<Record<string, Readonly<Record<string, ProviderWireRule>>>> = {
-  anthropic: ANTHROPIC_WIRE_RULES,
-  "anthropic-cloud": CLOUD_WIRE_RULES,
+  anthropic: { ...ANTHROPIC_WIRE_RULES, ...BEDROCK_WIRE_RULES },
+  "aws-bedrock": BEDROCK_WIRE_RULES,
   antigravity: {
     GENERATIVE_MODEL_NOT_FOUND: MODEL_UNAVAILABLE_RULE,
     INSUFFICIENT_G1_CREDITS_BALANCE: BILLING_RULE,
@@ -296,12 +346,13 @@ const PROVIDER_WIRE_RULES: Readonly<Record<string, Readonly<Record<string, Provi
     PREFILL_QUEUE_OVERLOADED: OVERLOADED_RULE,
     QUOTA_EXHAUSTED: QUOTA_RULE,
     SERVICE_DISABLED: ACCOUNT_BLOCKED_RULE,
-    TOS_VIOLATION: ACCOUNT_BLOCKED_RULE,
+    [ACCOUNT_SUSPENSION_REASON]: ACCOUNT_BLOCKED_RULE,
     UNAVAILABLE: SERVER_RULE,
     VALIDATION_REQUIRED: VERIFICATION_RULE,
   },
   codex: {
     bio_policy: REFUSAL_RULE,
+    codex_byok_restricted_by_api_credit_promo: ACCOUNT_POLICY_RULE,
     credit_balance_exhausted: BILLING_RULE,
     cyber_policy: REFUSAL_RULE,
     insufficient_quota: BILLING_RULE,
@@ -310,12 +361,14 @@ const PROVIDER_WIRE_RULES: Readonly<Record<string, Readonly<Record<string, Provi
     organization_spend_limit_exceeded: BILLING_RULE,
     organization_usage_limit_exceeded: BILLING_RULE,
     project_spend_limit_exceeded: BILLING_RULE,
-    // A model at capacity is retried only when the provider says when to come back.
-    server_is_overloaded: { class: "overloaded", retryable: false, retryWithinMs: Infinity },
+    // A model at capacity backs off on its own schedule: a WebSocket error frame names
+    // no wait, so the retries do not depend on one. A wait the server does name is
+    // honored while it fits the retry budget.
+    server_is_overloaded: { ...OVERLOADED_RULE, retrySchedule: CAPACITY_BACKOFF },
     slow_down: RATE_LIMIT_RULE,
     usage_not_included: { ...QUOTA_RULE, failure: "auth" },
   },
-  glm: ZHIPU_CODE_RULES,
+  zai: ZAI_CODE_RULES,
   kimi: {
     content_filter: REFUSAL_RULE,
     exceeded_current_quota_error: BILLING_RULE,
@@ -323,6 +376,10 @@ const PROVIDER_WIRE_RULES: Readonly<Record<string, Readonly<Record<string, Provi
     resource_not_found_error: MODEL_UNAVAILABLE_RULE,
   },
   minimax: MINIMAX_CODE_RULES,
+  "opencode-go": {
+    "Account.RegionUnavailable": MODEL_UNAVAILABLE_RULE,
+    EntitlementError: ACCOUNT_BLOCKED_RULE,
+  },
   xai: {
     "subscription:free-usage-exhausted": QUOTA_RULE,
     "The service is currently unavailable": SERVER_RULE,
@@ -332,15 +389,24 @@ const PROVIDER_WIRE_RULES: Readonly<Record<string, Readonly<Record<string, Provi
   },
 };
 
+const XAI_SEARCH_ENTITLEMENT_PATTERN =
+  /x[_ -]search.*(?:not[_ -](?:available|enabled|allowed|authorized|permitted|entitled)|(?:access|permission)[_ -]denied|not have access|subscription|entitlement|not supported for (?:this|your) account)|(?:not (?:authorized|permitted)|not have access|subscription|entitlement|access denied).*x[_ -]search/i;
+
 const PROVIDER_MESSAGE_RULES: Readonly<
   Record<string, readonly { pattern: RegExp; rule: ProviderWireRule }[]>
 > = {
-  anthropic: ANTHROPIC_MESSAGE_RULES,
-  "anthropic-cloud": ANTHROPIC_MESSAGE_RULES,
+  anthropic: [...ANTHROPIC_MESSAGE_RULES, ...BEDROCK_MESSAGE_RULES],
+  "aws-bedrock": BEDROCK_MESSAGE_RULES,
   codex: [
     {
+      pattern: /^incomplete response:/i,
+      rule: { class: "server", retryable: false },
+    },
+    // A working account whose declared client version is outdated is refused with the
+    // same message, so the refusal does not prove the model is gone.
+    {
       pattern: /model is not supported when using codex with a chatgpt account/i,
-      rule: MODEL_UNAVAILABLE_RULE,
+      rule: REJECTED_RULE,
     },
   ],
   deepseek: [
@@ -363,6 +429,12 @@ const PROVIDER_MESSAGE_RULES: Readonly<
     { pattern: /insufficient balance/i, rule: BILLING_RULE },
     { pattern: /用量上限|使用上限/, rule: QUOTA_RULE },
   ],
+  "opencode-go": [
+    // HTTP 403 with "Endpoint is unavailable" is a transient gateway outage, never an auth failure.
+    { pattern: /endpoint is unavailable/i, rule: SERVER_RULE },
+    { pattern: /Account\.RegionUnavailable|region\s*unavailable/i, rule: MODEL_UNAVAILABLE_RULE },
+    { pattern: /EntitlementError|active opencode go subscription/i, rule: ACCOUNT_BLOCKED_RULE },
+  ],
   xai: [
     { pattern: /r[au]n out of credits|spending-limit/i, rule: BILLING_RULE },
     { pattern: /violates usage guidelines/i, rule: REFUSAL_RULE },
@@ -384,29 +456,46 @@ const PROVIDER_STATUS_RULES: Readonly<Record<string, Readonly<Record<number, Pro
     kimi: {
       402: BILLING_RULE,
     },
+    "google-cloud": {
+      402: BILLING_RULE,
+    },
     xai: {
       402: QUOTA_RULE,
       403: INVALID_RULE,
     },
   };
 
+export function isXaiSearchEntitlementError(parsed: ParsedWireError): boolean {
+  return [parsed.code, parsed.type, parsed.message].some((value) =>
+    XAI_SEARCH_ENTITLEMENT_PATTERN.test(value),
+  );
+}
+
 export function providerWireRule(
   provider: string,
   parsed: ParsedWireError,
   status: number | null,
+  rawBody = "",
 ): ProviderWireRule | null {
   const family = providerFamily(provider);
+  const messageText = parsed.message || rawBody;
+  const messageRule = PROVIDER_MESSAGE_RULES[family]?.find(({ pattern }) =>
+    pattern.test(messageText),
+  );
   const rules = PROVIDER_WIRE_RULES[family];
   if (rules) {
     for (const value of [parsed.code, parsed.type, parsed.reason, parsed.status]) {
       const rule = rules[value];
-      if (rule) return rule;
+      if (rule) {
+        if (rule.class === "rate_limit" && messageRule?.rule.class === "quota_exhausted") {
+          return messageRule.rule;
+        }
+        return rule;
+      }
     }
   }
-  const messageRule = PROVIDER_MESSAGE_RULES[family]?.find(({ pattern }) =>
-    pattern.test(parsed.message),
-  );
   if (messageRule) return messageRule.rule;
+  if (family === "xai" && isXaiSearchEntitlementError(parsed)) return ACCOUNT_BLOCKED_RULE;
   if (status !== null) {
     const statusRule = PROVIDER_STATUS_RULES[family]?.[status];
     if (statusRule) return statusRule;

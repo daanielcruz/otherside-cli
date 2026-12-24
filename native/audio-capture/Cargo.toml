@@ -3,13 +3,44 @@ name = "otherside-audio-capture"
 version = "0.1.0"
 edition = "2021"
 
+# The addon the cli loads in-process: the Opus codec only, which never touches a device.
 [lib]
 crate-type = ["cdylib"]
+
+# The audio process: every device call (CoreAudio, WASAPI, ALSA) runs in this child, never in
+# the cli, so a hung audio system can only ever hang the child.
+[[bin]]
+name = "audio-process"
+path = "src/bin/audio-process/main.rs"
 
 [dependencies]
 cpal = "0.17"
 napi = { version = "3", default-features = false, features = ["napi8"] }
 napi-derive = "3"
+opusic-sys = { version = "0.7", default-features = false, features = ["bundled"] }
+libc = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+coreaudio-rs = { version = "0.14", default-features = false, features = ["audio_unit", "core_audio"] }
+objc2-audio-toolbox = { version = "0.3", default-features = false, features = ["std", "AUComponent", "AudioUnitProperties"] }
+objc2-core-audio = { version = "0.3", default-features = false, features = ["std", "AudioHardware"] }
+objc2-core-foundation = { version = "0.3", default-features = false, features = ["std", "CFString"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Media_Audio",
+    "Win32_Media_DxMediaObjects",
+    "Win32_Media_MediaFoundation",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Variant",
+    "Win32_UI_Shell_PropertiesSystem",
+] }
+# The COM `implement` macro expands to paths in this crate.
+windows-core = "0.62"
 
 [build-dependencies]
 napi-build = "2"
